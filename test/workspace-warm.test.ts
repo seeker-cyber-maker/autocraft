@@ -61,7 +61,7 @@ await recordWarmBytes(db, KEY, WARM_BYTES);
 const IMAGE = "rust-stable:test";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 // The repo has no CI gate (every gate file is a 404), so its env hash is the stock one.
-const ENV_HASH = workspaceEnvHash({ env: {}, craftFontsRef: null, craftI18nRev: null, cacheVersion: null, cargoLock: null });
+const ENV_HASH = workspaceEnvHash({ env: {}, checkouts: [], cacheVersion: null, cargoLock: null });
 
 type Pod = Omit<KPod, "spec"> & { spec: Record<string, any> };
 const matches = (labels: Record<string, string> | undefined, selector: string) => selector.split(",").every((kv) => labels?.[kv.split("=")[0]!] === kv.split("=")[1]);

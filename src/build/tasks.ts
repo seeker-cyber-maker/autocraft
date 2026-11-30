@@ -14,7 +14,9 @@ import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { toolchainImage } from "./pods.ts";
 import { chooseTasks, claimConfigKeys, satisfies, type ClaimFit } from "./choose.ts";
-import { knownOwner, slugOf } from "../owners.ts";
+import { knownOwners, slugOf } from "../owners.ts";
+import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
+import { gateConfig } from "./gate-settings.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
 
@@ -134,7 +136,7 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
   return (await cloneTasks(db, [id])).get(id)!;
 }
 
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; owners: Record<string, string>; patch?: string; warm?: Warm };
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -144,16 +146,6 @@ export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
  */
 export async function cancelIds(db: Db, envId: string): Promise<number[]> {
   return await loadCancelIds(db, envId, new Date(Date.now() - LOST_AFTER_MS).toISOString());
-}
-
-/** The owners a worker has no database to look up: the task's repo and the repos a pod reads by name (a repo the server does not know is left out). */
-export function ownersFor(repo: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const r of new Set([repo, "craft-fonts", "craft-i18n"])) {
-    const o = knownOwner(r);
-    if (o) out[r] = o;
-  }
-  return out;
 }
 
 const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
@@ -192,11 +184,11 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
   const at = new Date(nowMs).toISOString();
   if (failed.length) await failQueuedTasks(db, failed, at);
   const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
-  const records = won.size ? await loadTasks(db, [...won], { patch: true }) : new Map<number, TaskRecord>();
+  const [records, gate] = won.size ? await Promise.all([loadTasks(db, [...won], { patch: true }), gateConfig(db)]) : [new Map<number, TaskRecord>(), NO_GATE];
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
-      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), owners: ownersFor(t.repo),
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
@@ -222,15 +214,15 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
 
 /** What a build pod's API containers need of their task: the source to fetch, the patch, and each step's name and artifact patterns. */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; owners: Record<string, string>; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
-  const t = await loadWorkerTask(db, envId, id, { patch: true }).catch(mapped);
+  const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), owners: ownersFor(t.repo),
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),
@@ -283,23 +275,19 @@ export function parseResults(v: unknown): TaskResult[] {
   });
 }
 
-const REF_RE = /^[0-9a-f]{40}$/;
 const IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,299}$/;
 const PKG_RE = /^[a-z0-9][a-z0-9+.-]{0,99}$/;
 
-/** The environment a worker reports for a task: image, packages and the craft-fonts / craft-i18n commits. */
+/** The environment a worker reports for a task: image, packages and the extra checkouts' commits (a worker of an earlier release reports them as fields of their own). */
 export function parseSandboxEnv(v: unknown): SandboxEnv | null {
   if (v === undefined || v === null) return null;
   const o = v as Record<string, unknown>;
   if (typeof v !== "object" || Array.isArray(v)) throw new BuildError(400, "environment must be an object");
-  const ref = (x: unknown, name: string): string | null => {
-    if (x === null || x === undefined) return null;
-    if (typeof x !== "string" || !REF_RE.test(x)) throw new BuildError(400, `environment.${name} must be a commit id`);
-    return x;
-  };
+  const checkouts = checkoutsOf(o);
+  if (!checkouts) throw new BuildError(400, "environment.checkouts is not valid");
   if (typeof o.image !== "string" || !IMAGE_RE.test(o.image) || typeof o.baseImage !== "string" || !IMAGE_RE.test(o.baseImage)) throw new BuildError(400, "environment images are not valid");
   if (!Array.isArray(o.packages) || o.packages.length > 100 || o.packages.some((p) => typeof p !== "string" || !PKG_RE.test(p))) throw new BuildError(400, "environment.packages is not valid");
-  return { image: o.image, baseImage: o.baseImage, packages: o.packages as string[], craftFontsRef: ref(o.craftFontsRef, "craftFontsRef"), craftI18nRev: ref(o.craftI18nRev, "craftI18nRev") };
+  return { image: o.image, baseImage: o.baseImage, packages: o.packages as string[], checkouts: checkouts.map((c) => ({ repo: c.repo, ref: c.ref })) };
 }
 
 /** The worker's last word: done when every step exited 0, cancelled when an operator asked, else failed. */

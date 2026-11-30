@@ -6,19 +6,20 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
-  ChatCircleIcon, CheckCircleIcon, CircleDashedIcon, CircleIcon, DiscordLogoIcon, GitPullRequestIcon, HourglassMediumIcon, PauseCircleIcon,
-  PlayIcon, QuestionIcon, RadioButtonIcon, UserIcon, UsersThreeIcon, XCircleIcon, type Icon as PhosphorIcon,
+  ChatCircleIcon, CircleIcon, DiscordLogoIcon, GitPullRequestIcon, HourglassMediumIcon, PauseCircleIcon,
+  PlayIcon, QuestionIcon, RadioButtonIcon, UserIcon, UsersThreeIcon, type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { ItemKey, ItemsRow, TaskKind, ViewLabel } from "../../../api/v2";
+import { STATE_TONE } from "../../../lib/status";
 import { Badge, type Tone } from "../../../ui/atoms/Badge";
+import { CiMark } from "../../../ui/atoms/CiMark";
+import { LabelPill } from "../../../ui/atoms/LabelPill";
+import { SizeChip } from "../../../ui/atoms/SizeChip";
 import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
 import { labelText } from "./StateLine";
 
-const TONE: Record<ViewLabel, Tone> = {
-  "Not started": "neutral", Working: "accent", "Waiting for author": "warn", Waiting: "warn", "Needs answer": "bad", "On hold": "neutral", Backlog: "neutral", Merged: "merged", Closed: "neutral",
-};
 const ICON: Partial<Record<ViewLabel, PhosphorIcon>> = {
   "Not started": CircleIcon, Working: PlayIcon, Waiting: HourglassMediumIcon, "Waiting for author": UserIcon, "Needs answer": QuestionIcon, "On hold": PauseCircleIcon,
 };
@@ -31,19 +32,6 @@ const PHONE_LABELS = 2;
 /** The step a live item is at: its task's kind, or the merge queue. */
 const stepOf = (r: ItemsRow): string | null => (r.task ? t(STEP[r.task.kind]) : r.queue ? t("Merge") : null);
 
-function LabelPill({ name, className }: { name: string; className?: string }) {
-  return (
-    <span title={name} className={cn("relative z-10 inline-flex h-5 max-w-[16rem] items-center rounded-full border border-line-strong px-2 text-2xs leading-none text-ink/80", className)}>
-      <span className="truncate">{name}</span>
-    </span>
-  );
-}
-
-function Ci({ ci }: { ci: NonNullable<ItemsRow["ci"]> }) {
-  const [Icon, cls, label] = ci === "green" ? [CheckCircleIcon, "text-ok", t("CI passed")] : ci === "red" ? [XCircleIcon, "text-bad", t("CI failed")] : [CircleDashedIcon, "text-warn", t("CI running")];
-  return <span role="img" aria-label={label} title={label} className={cn("relative z-10 inline-flex items-center", cls)}><Icon weight="bold" /></span>;
-}
-
 /** The state as a badge with its icon. Wide: "Working · Review"; narrow: icon and a short word, the full text for screen readers. */
 function StateBadge({ r, short }: { r: ItemsRow; short: boolean }) {
   const Icon = ICON[r.label];
@@ -52,7 +40,7 @@ function StateBadge({ r, short }: { r: ItemsRow; short: boolean }) {
   const word = short ? (step && r.label === "Working" ? step : t(SHORT[r.label] ?? r.label)) : full;
   return (
     <span title={r.line} className="relative z-10">
-      <Badge tone={TONE[r.label]} icon={Icon ? <Icon weight="fill" aria-hidden /> : undefined} className={short ? "px-1.5" : undefined}>
+      <Badge tone={STATE_TONE[r.label]} icon={Icon ? <Icon weight="fill" aria-hidden /> : undefined} className={short ? "px-1.5" : undefined}>
         <span aria-hidden={short || undefined}>{word}</span>
         {short && <span className="sr-only">{full}</span>}
       </Badge>
@@ -61,7 +49,6 @@ function StateBadge({ r, short }: { r: ItemsRow; short: boolean }) {
 }
 
 function factsOf(r: ItemsRow, short: boolean, hrefOf: (k: ItemKey) => string) {
-  const size = r.size ? t("Size {s}", { s: r.size }) : "";
   const count = (n: number, Icon: PhosphorIcon, name: string, tip: string) => n > 0 && (
     <span className="relative z-10 inline-flex items-center gap-1" title={tip}>
       <Icon aria-hidden /><span className="num">{n}</span><span className="sr-only">{name}</span>
@@ -72,8 +59,8 @@ function factsOf(r: ItemsRow, short: boolean, hrefOf: (k: ItemKey) => string) {
     state: <StateBadge r={r} short={short} />,
     priority: r.priority && <Badge tone={priorityTone(r.priority)} className={short ? "px-1.5" : undefined}><span className="sr-only">{t("Priority")} </span>{r.priority}</Badge>,
     duplicate: r.duplicate && <Badge tone="warn">{t("Duplicate")}</Badge>,
-    size: r.size && <span role="img" aria-label={size} title={size} className="code relative z-10 inline-flex h-4 items-center rounded-sm border border-line-strong px-1 text-2xs text-ink/80">{r.size}</span>,
-    ci: r.ci && <Ci ci={r.ci} />,
+    size: r.size && <SizeChip size={r.size} />,
+    ci: r.ci && <CiMark ci={r.ci} />,
     comments: count(r.comments, ChatCircleIcon, t("comments"), t("{c} comments, {r} reactions", { c: r.comments, r: r.reactions })),
     discord: count(r.discord, DiscordLogoIcon, t("mentions on Discord"), t("{n} mentions on Discord", { n: r.discord })),
     linked: r.linked !== null && (

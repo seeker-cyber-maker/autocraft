@@ -10,7 +10,7 @@ const by = (via: "github" | "red-main") => ({ login: "mira", at: T, via });
 const row = (o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: 9 }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: by("github"), approved: by("github"),
   acceptedHead: "h", seenHead: "h", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null,
-  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: T, ...o,
+  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: T, ...o,
 });
 const red: Omit<CiFacts, "noNewFailures"> = {
   head: "h", state: "red", total: 1, running: 0, failing: [{ id: "check:test", check: "test" }], failingChecks: ["test"], failingRunIds: ["7"], transient: false,
@@ -23,6 +23,7 @@ const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tr
     kind: "pr", item: r.item, row: r, now: T, question: null, live: { pushing: null, readOnly: [] }, tries: o.tries ?? {},
     runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {}, pods: o.pods ?? { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "h", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null },
     redMain: o.redMain ?? null, ci: o.ci,
     // By default the first step of a PR approved for merge without a full review: no final check covers the head yet.
     review: { headAccepted: true, fullCovered: false, finalCovered: o.finalCovered ?? false, reviewDone: false, lastReviewTaskId: null, recommendation: null },

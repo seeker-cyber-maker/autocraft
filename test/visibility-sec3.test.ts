@@ -93,8 +93,9 @@ test("viewers get a quiet pull request as its label only, and nobody reads an un
   const quiet = (JSON.parse(await reader("/api/v2/items")) as Rows).rows.find((r) => r.item.repo === "open-app" && r.item.number === 2)!;
   assert.equal(quiet.title, "");
   assert.equal(quiet.line, quiet.label);
-  const page = JSON.parse(await reader("/api/v2/items/open-app/2")) as { title: string; history: unknown[]; tasks: unknown[]; questions: unknown[] };
-  assert.deepEqual([page.title, page.history, page.tasks, page.questions], ["", [], [], []]);
+  const page = JSON.parse(await reader("/api/v2/items/open-app/2")) as { title: string; line: string; label: string; parts: unknown[] };
+  assert.deepEqual([page.title, page.line, page.parts], ["", page.label, []]);
+  assert.deepEqual((JSON.parse(await reader("/api/v2/items/open-app/2/events")) as { entries: unknown[] }).entries, []);
   assert.doesNotMatch(await maint("/api/v2/queue"), /oldrepo/);
 });
 

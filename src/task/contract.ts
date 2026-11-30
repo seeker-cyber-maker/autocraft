@@ -66,9 +66,19 @@ export type TaskTrigger = {
   /** A preset of `do` (autorepin). */
   preset?: "autorepin";
   /**
-   * `conflict` of a PR whose branch cannot take the default branch from AutoCraft (a fork the merge would give CI workflow
-   * changes): the resolved merge stays on AutoCraft's side, and a merge batch merges the PR's head with the resolved tree.
-   * Nothing is pushed to the PR's branch. Its failed-twice end asks the author instead of the maintainers (next() 13).
+   * An autorepin's upstream pull request in a tracked repo and the branch its merge must reach (`via`), set where the task is
+   * made: from the command's target, or by next() for a found link. Absent: the target names no tracked repo, or is `off`.
+   */
+  upstream?: ItemKey;
+  via?: string;
+  /**
+   * A task next() started that runs on the runners opted in to this kind's tasks (My tasks), as if it were one: the automatic
+   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts). Without it a `do` runs only on its requester's runner.
+   */
+  routeAs?: Exclude<TaskKind, "do">;
+  /**
+   * `conflict` of a PR whose landing is on AutoCraft's side (PrFacts.landing): its push target is AutoCraft's own branch
+   * (`pushTarget`), and a merge batch merges the PR's head with the resolved tree. Nothing is pushed to the PR's branch.
    */
   batchResolve?: true;
   /** The surface and message a `do` reply goes back to. */
@@ -151,24 +161,18 @@ export type TaskResult = {
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
   /**
-   * `update`, `conflict` (nothing-to-do): the PR's branch is on a fork, and merging the default branch into it brings in these CI
-   * workflow files, which GitHub lets no app push to a fork. Nothing was pushed: the PR merges through a batch, and a conflict
-   * is resolved for that batch on AutoCraft's side (`resolution`). `ci-fix` of the PR's own CI (no failed batch): the same merge kept the session's change to the head, so
-   * the PR's own CI tested a default branch the branch cannot take; the PR merges through a batch, whose failure is its to fix.
+   * `update`, `conflict` (nothing-to-do), `ci-fix`: this try found that the PR's branch cannot take the default branch's merge from
+   * AutoCraft, and recorded it as the head's landing refusal (src/data/landing): the PR goes on through a merge batch. That moves
+   * the item on, so the end is no try without progress.
    */
-  forkWorkflows?: string[];
+  landing?: { why: "fork-workflows" | "push-denied"; detail: string };
   /**
-   * `conflict` (nothing-to-do): the merge of the default branch at `base` that a merge batch takes for the PR's head. `commit`:
-   * the resolved merge commit (parents head and `base`), pushed to AutoCraft's own branch `branch` of `remote` (owner/name; the
-   * base repository on the app identity) and kept in AutoCraft's clone; null when the default branch merged cleanly, so the
-   * batch merges the head as it is.
+   * `conflict` whose push target is AutoCraft's own side: the merge of the default branch at `base` that a merge batch takes for the
+   * PR's head, also recorded in `resolutions`. Outcome `pushed` (no pushed head of the PR): `commit` is the resolved merge commit
+   * (parents head and `base`) on AutoCraft's branch `branch` of `remote` (owner/name) and in AutoCraft's clone. Outcome
+   * `nothing-to-do` (kept): `commit` is null, the default branch merged cleanly and the batch merges the head as it is.
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
-  /**
-   * `update`, `conflict` (nothing-to-do): GitHub refused the push of the merge to the PR's branch for good (a fork that allows
-   * no edits by maintainers, a protected branch); why. The PR merges through a batch, which takes a conflict's resolution.
-   */
-  pushDenied?: string;
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */
@@ -202,17 +206,22 @@ export type Task = {
 
 // ---- runs and their end (3.4, 3.5) ----------------------------------------------------------------------------------------
 
-/**
- * The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5).
- * `harness`: AutoCraft's own fault (a HarnessFault); its health check fails while a fault recorded after the last release
- * stands, and the first item step under a new code version releases it (src/runner/core-health.ts).
- */
-export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint", "harness"] as const;
+/** The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5). */
+export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint"] as const;
 export type InfraLayer = (typeof INFRA_LAYERS)[number];
+/**
+ * What an infra wait and a health check name: a layer, or `harness`, AutoCraft's own code. That is unhealthy while a run
+ * that ended on AutoCraft's own fault (FaultEnd, task_runs.fault) ended after the last release, and the first item step under a
+ * new code version releases it (src/runner/core-health.ts).
+ */
+export type HealthLayer = InfraLayer | "harness";
+export const HEALTH_LAYERS: readonly HealthLayer[] = [...INFRA_LAYERS, "harness"];
 
 /**
- * How a run ended: with one of the five outcomes (design 3.4), or an infra failure (no outcome, not a try). Outcome
- * `failed` is the one encoding of a work failure: it counts as a try and goes to the retry rule.
+ * How a run ended: with one of the five outcomes (design 3.4), an infra failure, or AutoCraft's own fault (neither has an
+ * outcome or counts as a try). Outcome `failed` is the one encoding of a work failure: it counts as a try and goes to the
+ * retry rule. Whose fault a failure was is the run's `fault` (task_runs.fault): `own` for a FaultEnd and a FailedEnd with
+ * `own`, none otherwise.
  */
 export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; result: TaskResult; pushedHead?: string };
 /**
@@ -221,13 +230,39 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  * for a protected path the change needs (rule `protected-file`: the session reports it cannot be done without that file,
  * or the third refusal still names the path), never for a problem the session can fix. With `own`, the failed step was
  * AutoCraft's own and no model's work was judged (the mechanical or dependency check refusing the harness's merge of the
- * default branch, which adds nothing of its own, or the harness failing outside any layer): it counts as a try under the code it failed on, and new code releases it (triesAt).
+ * default branch, which adds nothing of its own): it counts as a try under the code it failed on, and new code releases it
+ * (triesAt).
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */
 export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd;
+/** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
+export type SessionLimit = "idle" | "cap";
+/**
+ * Why a turn's call ended before its reply without ending the run: the harness used every turn it may take (`turns`), or the
+ * Task Runner's harness login had to be renewed (`login`). The run goes on in the same tree in a new harness session with a
+ * note of what the cut one did (src/task/session.ts), and counts as no stop.
+ */
+export type TurnCut = "turns" | "login";
+/** Why a helper ended a turn's call before its reply: a progress limit or a cut (remote_calls.stop). */
+export type TurnStopLimit = SessionLimit | TurnCut;
+/** Cuts of the harness login one task goes on from; the next one is the call's failure. */
+export const LOGIN_CUTS_MAX = 3;
+/**
+ * The try's model session was stopped at its progress limits (design 3.5): neither a work failure nor an infra one. `note`
+ * says what the stopped session did (its last text and the files it changed against the seed), for the try that goes on
+ * from its workspace. `wentOn`, once the task's next run started: whether that run went on from this stop's workspace
+ * (false: the tree or session was gone, and it started at the kind's seed); only stops that went on count toward
+ * STOPS_CONTINUED_MAX. `fromStop`: the run that stopped had itself gone on from an earlier stop's workspace.
+ */
+export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; note: string; wentOn?: boolean; fromStop?: true };
+/**
+ * AutoCraft's own fault outside any layer (a HarnessFault): no try and no infra failure; the task waits for new code, which
+ * releases it (queuedHold, src/runner/core-health.ts).
+ */
+export type FaultEnd = { end: "fault"; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd;
 
 export type TaskRun = {
   id: number;
@@ -241,15 +276,21 @@ export type TaskRun = {
   end: RunEnd | null;
   gate: GateRecord[];
   turns: number;
+  /** The costs its turns reported, in USD. */
   cost: number;
+  /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
+  costUnreported?: number;
   transcript: string | null;
 };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
   | { type: "retry-now"; try: number; note: string }
+  /** A progress stop of a task with no stop that went on: the task goes on in the stopped run's session and workspace, as the same try. */
+  | { type: "continue" }
   | { type: "backoff"; until: string; infraFailures: number }
   | { type: "infra"; layer: InfraLayer; infraFailures: number }
+  | { type: "fault" }
   | { type: "failed-twice"; tries: number; why: string };
 
 /**
@@ -261,6 +302,14 @@ export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
 /** Two failed work tries of one kind at one head ask failed-twice. */
 export const WORK_TRIES_MAX = 2;
+/** Progress stops of one task that go on from the workspace; the task's next stop counts as a failed work try. */
+export const STOPS_CONTINUED_MAX = 1;
+/**
+ * The progress limits of a model session's turn, in minutes (settings `session_idle_minutes`, `session_cap_minutes`): the
+ * helper stops a turn that shows no progress (no tool call started or finished, no model output; a tool call still open
+ * counts as progress) for `idleMinutes`, and any turn at `capMinutes`. Helpers before 1.6.0 keep `fixedMinutes`.
+ */
+export const SESSION_LIMIT_DEFAULTS = { idleMinutes: 15, capMinutes: 180, fixedMinutes: 60 } as const;
 
 // ---- the gate (3.2) -------------------------------------------------------------------------------------------------------
 
@@ -269,7 +318,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
   | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 
@@ -278,6 +327,16 @@ export type GateResult =
   /** `pr`: the pull request the push opened (an `implement` task's own branch). */
   | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string } };
+
+/**
+ * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app
+ * push): what it said, and whether it was the workflow refusal. Null for a pass or any other refusal.
+ */
+export function deniedPush(g: GateResult): { detail: string; workflows: boolean } | null {
+  if (g.pass || g.step !== "push") return null;
+  const denied = g.problems.filter((p) => p.code === "push-denied" || p.code === "push-workflows");
+  return denied.length ? { detail: denied.map((p) => p.detail).join("; "), workflows: denied.some((p) => p.code === "push-workflows") } : null;
+}
 
 /** A gate pass as kept on its run (task_runs.gate). */
 /** `commit`: the commit the pass judged (`GateInput.commit`), so a later try can find the change whose push or PR failed. */

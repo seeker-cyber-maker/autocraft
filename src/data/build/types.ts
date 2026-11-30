@@ -183,7 +183,7 @@ export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id">;
 export type ToolCallQuery = { tool?: string; n?: number; id?: number; ids?: number[] };
 /** A tool call's bookkeeping: its `acct` numbers (from the result) and the background flag and time limit of its arguments. */
 export type CallAccounting = {
-  id: number; n: number | null; tool: string; state: string; started_at: string | null; ms: number | null; bytes: number | null; bg: number | null; lim: number | null; ref: number | null;
+  id: number; n: number | null; run_id: number | null; tool: string; state: string; started_at: string | null; ms: number | null; bytes: number | null; bg: number | null; lim: number | null; ref: number | null;
   ended: number | null; images: number | null; background: 0 | 1; timeout: number | null;
 };
 export type CallListRow = {

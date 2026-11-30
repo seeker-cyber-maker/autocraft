@@ -1,4 +1,5 @@
 // Types of the worker API (docs/pipeline.md, "Build environments and tasks").
+import type { GateConfig } from "./ext-checkouts.ts";
 export type Capabilities = {
   os: "linux" | "macos" | "windows";
   arch: "x86_64" | "aarch64";
@@ -39,8 +40,10 @@ export type ClaimedTask = {
   requires: Requires;
   plan: TaskStep[];
   sourceUrl: string;
-  /** The owner of the task's repo and of craft-fonts and craft-i18n: a worker has no database to look them up. */
+  /** Every repo owner the server knows, by repo name: a worker has no database to look up the task's repo or the repos its CI gate reads. */
   owners?: Record<string, string>;
+  /** The instance's gate workflow and extra checkouts (ext-checkouts.ts); absent: no gate. */
+  gateConfig?: GateConfig;
   /** Unified diff (git format, at most 1 MiB) applied to the source before the first step. */
   patch?: string;
   /** Warm cargo target dir: "use" starts from a copy, "build" stores the target dir when all steps pass. */

@@ -7,7 +7,7 @@
 // control characters; images are only checked for their signature and size, never decoded.
 import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
-import { loadCallAccounting, loadToolCalls, loadWorkspaces, markCalls, patchWorkspaces } from "../data/build/index.ts";
+import { addWorkspaceCalls, loadCallAccounting, loadToolCalls, loadWorkspaces, markCalls, patchWorkspaces } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
 import type { ExecOptions, KubeApi } from "./kube-api.ts";
 import {
@@ -29,7 +29,11 @@ export type WorkspaceToolResult = { text: string; isError?: boolean; images?: To
 /** The MCP tool definitions (name, description, inputSchema, annotations) of the workspace server. */
 export const WORKSPACE_TOOLS: readonly unknown[] = TOOL_DEFINITIONS;
 
-/** Per-session limits, counted from the workspace's call rows so a job restart keeps them. */
+/**
+ * Per-session limits, counted from the workspace's call rows so a job restart keeps them. Calls, shell time and images are
+ * each model run's own (the rows' run_id): a run that goes on in a stopped run's workspace starts with its whole budget.
+ * Exec slots and running background commands are the workspace's.
+ */
 export const SESSION_LIMITS = { calls: 2000, shellMs: 3 * 3600_000, execs: 4, background: 4 } as const;
 
 /** The job's own deadline for an exec, past the pod's `timeout`: then it closes the stream and kills the command. */
@@ -41,8 +45,10 @@ const READ_BYTES = 128 * 1024;
 /** A `--since` past any log's end: a status call that returns only the header. */
 const NO_OUTPUT = "999999999999";
 
+/** The call that clones a workspace's upstream repositories (src/task/upstreams.ts). */
+export const UPSTREAM_CLONE_TOOL = "upstream-clone";
 /** The launcher's, the operator's and a job's own calls (execWs); every other row is a session tool call that counts. */
-export const OWN_CALLS = ["seed", "checkpoint", "cli", "report"];
+export const OWN_CALLS = ["seed", UPSTREAM_CLONE_TOOL, "checkpoint", "cli", "report"];
 /** A killed command's process group gets this long after SIGTERM. */
 const KILL_GRACE_MS = 5_000;
 /** app_start's exec: the helper waits 30 s for the window, after up to 15 s for a display that had to start again. */
@@ -59,9 +65,11 @@ type Out = WorkspaceToolResult & { acct?: Acct };
 /**
  * A shell command whose time still counts: running ones, and background ones. Times are the job's: the pod's call files
  * are writable by the session, so what they say about a command is advisory (the pod's own limits are the hard bounds).
- * `n` is 0 until the call number is taken.
+ * `n` is 0 until the call number is taken. `run`: the model run whose budget it uses. `killMs`: when the job killed it.
  */
-type Cmd = { n: number; startMs: number; limitMs: number; endMs: number | null; background: boolean };
+type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; endMs: number | null; background: boolean; killMs?: number };
+/** One model run's budget: its call rows that count, its finished foreground shell time, its images. */
+type Budget = { counted: Set<number>; fgMs: number; images: number };
 
 class Refused extends Error {}
 
@@ -121,13 +129,13 @@ export class WorkspaceSession {
   readonly api: KubeApi;
   readonly workspaceId: number;
   private loaded: Promise<void> | null = null;
-  /** Call rows that count toward the call limit. */
-  private readonly counted = new Set<number>();
-  private fgMs = 0;
+  /** Each model run's budget, by run id (null: calls of no run). */
+  private readonly budgets = new Map<number | null, Budget>();
+  /** The run of each call row the session has seen. */
+  private readonly runs = new Map<number, number | null>();
   private readonly cmds = new Map<number, Cmd>();
   /** Log bytes of each shell call the session has seen, so shell_status returns only what is new. */
   private readonly seen = new Map<number, number>();
-  private images = 0;
   private readonly gate = new Gate(SESSION_LIMITS.execs);
   private readonly pathLocks = new Map<string, Promise<void>>();
   /** The wait for the workspace to be ready that the session's calls share. */
@@ -152,12 +160,14 @@ export class WorkspaceSession {
     this.startedAt.set(row, prior?.started_at ?? null);
     const stored = prior && (prior.state === "done" || prior.state === "failed") ? storedResult(prior.result) : null;
     if (stored) return stored;
+    this.runs.set(row, prior?.run_id ?? null);
+    const { counted } = this.budget(row);
     let out: Out;
     let state: "done" | "failed" = "done";
-    if (!this.counted.has(row) && this.counted.size >= SESSION_LIMITS.calls) {
+    if (!counted.has(row) && counted.size >= SESSION_LIMITS.calls) {
       out = { text: `refused: the session's ${SESSION_LIMITS.calls} workspace tool calls are used up; submit your work`, isError: true };
     } else {
-      this.counted.add(row);
+      counted.add(row);
       try {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
@@ -179,26 +189,40 @@ export class WorkspaceSession {
     return result;
   }
 
+  /** The budget of the run of call row `row`. */
+  private budget(row: number): Budget {
+    return this.budgetOf(this.runs.get(row) ?? null);
+  }
+
+  private budgetOf(run: number | null): Budget {
+    let b = this.budgets.get(run);
+    if (!b) this.budgets.set(run, b = { counted: new Set(), fgMs: 0, images: 0 });
+    return b;
+  }
+
   /** Call counts, shell time and background commands from the workspace's rows. */
   private async load(): Promise<void> {
     const db = this.db;
     const rows = await loadCallAccounting(db, this.workspaceId, OWN_CALLS);
-    // Background commands a restart caught mid-launch: their limit was the time left when they started.
+    // Background commands a restart caught mid-launch: their limit was the time their run had left when they started.
     const launching: Cmd[] = [];
     for (const r of rows) {
       const id = Number(r.id);
-      if (r.state !== "queued") this.counted.add(id);
-      this.images += Number(r.images ?? 0);
+      this.runs.set(id, r.run_id);
+      const b = this.budgetOf(r.run_id);
+      if (r.state !== "queued") b.counted.add(id);
+      b.images += Number(r.images ?? 0);
       const startMs = r.started_at ? Date.parse(r.started_at) : Date.now();
       if (r.tool === "shell" && r.n !== null) {
-        if (r.bg) this.cmds.set(id, { n: Number(r.n), startMs, limitMs: Number(r.lim ?? 0) * 1000, endMs: null, background: true });
+        const cmd = { n: Number(r.n), run: r.run_id, startMs, endMs: null };
+        if (r.bg) this.cmds.set(id, { ...cmd, limitMs: Number(r.lim ?? 0) * 1000, background: true });
         else if (r.state === "running" && Number(r.background) === 1) {
-          const c: Cmd = { n: Number(r.n), startMs, limitMs: 0, endMs: null, background: true };
+          const c: Cmd = { ...cmd, limitMs: 0, background: true };
           this.cmds.set(id, c);
           launching.push(c);
-        } else if (r.state === "running") this.cmds.set(id, { n: Number(r.n), startMs, limitMs: Number(r.timeout ?? 120) * 1000, endMs: null, background: false });
+        } else if (r.state === "running") this.cmds.set(id, { ...cmd, limitMs: Number(r.timeout ?? 120) * 1000, background: false });
         else if (r.ms !== null) {
-          this.fgMs += Number(r.ms);
+          b.fgMs += Number(r.ms);
           this.seen.set(id, Number(r.bytes ?? 0));
         }
       } else if ((r.tool === "shell_status" || r.tool === "shell_kill") && r.ref !== null) {
@@ -208,8 +232,7 @@ export class WorkspaceSession {
         if (r.tool === "shell_status" && r.bytes !== null) this.seen.set(ref, Math.max(this.seen.get(ref) ?? 0, Number(r.bytes)));
       }
     }
-    const used = this.usedMs();
-    for (const c of launching) c.limitMs = Math.max(0, SESSION_LIMITS.shellMs - used);
+    for (const c of launching) c.limitMs = Math.max(0, SESSION_LIMITS.shellMs - this.usedMs(c.run));
   }
 
   /**
@@ -287,16 +310,22 @@ export class WorkspaceSession {
 
   // ---- shell -------------------------------------------------------------------
 
-  /** Shell time used; with `reserve`, running foreground commands count their whole limit, so parallel calls do not share the same remainder. */
-  private usedMs(reserve = false, now = Date.now()): number {
-    let ms = this.fgMs;
-    for (const c of this.cmds.values()) ms += c.endMs ?? (reserve && !c.background ? c.limitMs : Math.min(Math.max(0, now - c.startMs), c.limitMs));
+  /**
+   * Shell time run `run` used; with `reserve`, its running foreground commands count their whole limit, so parallel calls do
+   * not share the same remainder.
+   */
+  private usedMs(run: number | null, reserve = false, now = Date.now()): number {
+    let ms = this.budgetOf(run).fgMs;
+    for (const c of this.cmds.values()) {
+      if (c.run === run) ms += c.endMs ?? (reserve && !c.background ? c.limitMs : Math.min(Math.max(0, now - c.startMs), c.limitMs));
+    }
     return ms;
   }
 
-  /** What command `c` is charged once the job sees it end: from its start to now, by the job's clock. */
+  /** What command `c` is charged once the job sees it end: from its start to now, or to its kill when the job killed it, by the job's clock. */
   private ended(c: Cmd): number {
-    c.endMs = Math.min(Math.max(0, Date.now() - c.startMs), c.limitMs + KILL_GRACE_MS);
+    const end = c.killMs !== undefined ? Math.min(Date.now(), c.killMs + KILL_GRACE_MS) : Date.now();
+    c.endMs = Math.min(Math.max(0, end - c.startMs), c.limitMs + KILL_GRACE_MS);
     return c.endMs;
   }
 
@@ -321,15 +350,16 @@ export class WorkspaceSession {
     const background = a.background === true;
     const attached = await this.reattach(a, row, background);
     if (attached) return attached;
-    if (this.usedMs(true) >= SESSION_LIMITS.shellMs - 1000 || (background && this.runningBackground() >= SESSION_LIMITS.background)) await this.refresh();
+    const run = this.runs.get(row) ?? null;
+    if (this.usedMs(run, true) >= SESSION_LIMITS.shellMs - 1000 || (background && this.runningBackground() >= SESSION_LIMITS.background)) await this.refresh();
     // No await from these checks until the command is in `cmds`, so parallel calls count each other.
-    const leftSec = Math.floor((SESSION_LIMITS.shellMs - this.usedMs(true)) / 1000);
+    const leftSec = Math.floor((SESSION_LIMITS.shellMs - this.usedMs(run, true)) / 1000);
     if (leftSec < 1) throw new Refused(`the session's ${SESSION_LIMITS.shellMs / 3600_000} h of shell time are used up; submit your work`);
     if (background && this.runningBackground() >= SESSION_LIMITS.background) {
       throw new Refused(`${SESSION_LIMITS.background} background commands are running; wait for one with shell_status or end one with shell_kill`);
     }
     const limitSec = background ? leftSec : Math.min(Number(a.timeout_sec ?? 120), leftSec);
-    const cmd: Cmd = { n: 0, startMs: Date.now(), limitMs: limitSec * 1000, endMs: null, background };
+    const cmd: Cmd = { n: 0, run, startMs: Date.now(), limitMs: limitSec * 1000, endMs: null, background };
     this.cmds.set(row, cmd);
     const timeoutMs = background ? 30_000 : limitSec * 1000 + JOB_GRACE_MS;
     let r: WsRaw;
@@ -361,7 +391,7 @@ export class WorkspaceSession {
     if (st.header?.kind !== "status") return helperFailure(st, "the command's state in the workspace is unknown, so it was not run again");
     if (background) return { text: JSON.stringify({ id: row }), acct: { bg: 1, limit: Math.round((this.cmds.get(row)?.limitMs ?? 0) / 1000) } };
     const startMs = prior.started_at ? Date.parse(prior.started_at) : Date.now();
-    const cmd = this.cmds.get(row) ?? { n, startMs, limitMs: Number(a.timeout_sec ?? 120) * 1000, endMs: null, background: false };
+    const cmd = this.cmds.get(row) ?? { n, run: this.runs.get(row) ?? null, startMs, limitMs: Number(a.timeout_sec ?? 120) * 1000, endMs: null, background: false };
     this.cmds.set(row, cmd);
     const deadline = cmd.startMs + cmd.limitMs + JOB_GRACE_MS;
     let h: WsHeader | null = st.header;
@@ -391,7 +421,7 @@ export class WorkspaceSession {
     const h = r.header;
     this.cmds.delete(row);
     const ms = Math.max(h.ms, Date.now() - cmd.startMs);
-    this.fgMs += ms;
+    this.budgetOf(cmd.run).fgMs += ms;
     this.seen.set(row, h.bytes);
     const body = cleanOutput(cutMiddle(r.body, OUTPUT_CAP + 2048));
     return { text: `${statusLine(h)}${note}\n${body || "(no output)"}`, acct: { ms, bytes: h.bytes } };
@@ -419,6 +449,36 @@ export class WorkspaceSession {
     this.seen.set(id, h.bytes);
     const body = cleanOutput(cutMiddle(r.body, OUTPUT_CAP + 2048));
     return { text: `${statusLine(h)}, ${h.bytes} bytes of output in all\n${body || "(no new output)"}`, acct: { ref: id, ms, bytes: h.bytes, ended: ended ? 1 : 0 } };
+  }
+
+  /**
+   * Kills the shell commands of `rows` (shell calls of this workspace) that the session has not seen end, foreground and
+   * background: the calls of a model run that was stopped or lost, whose session will never read them and whose builds would
+   * hold cargo's locks against the next run. Each kill is recorded as a shell_kill row of the command's run with the time
+   * charged, so a session rebuilt after a restart charges the command up to its kill. Errors are left to the pod's own limits.
+   * Returns the commands it killed.
+   */
+  async stopShells(rows: readonly number[]): Promise<number> {
+    await (this.loaded ??= this.load().catch((e: unknown) => {
+      this.loaded = null;
+      throw e;
+    }));
+    const kills: Parameters<typeof addWorkspaceCalls>[1] = [];
+    for (const row of rows) {
+      const c = this.cmds.get(row);
+      if (!c || c.endMs !== null || c.n === 0) continue;
+      const at = new Date().toISOString();
+      c.killMs = Date.now();
+      const r = await this.exec(["kill", String(c.n)], { maxOut: SMALL_OUT, timeoutMs: 30_000 }).catch(() => null);
+      if (r?.header?.kind !== "status") continue;
+      const result: Out = { text: `${statusLine(r.header)}: its model run had ended`, acct: { ref: row, ms: this.ended(c), ended: 1 } };
+      kills.push({
+        workspace_id: this.workspaceId, n: null, run_id: c.run, tool: "shell_kill", args: JSON.stringify({ id: row }), state: "done", result: JSON.stringify(result),
+        created_at: at, started_at: at, deadline_at: null, finished_at: new Date().toISOString(),
+      });
+    }
+    if (kills.length) await addWorkspaceCalls(this.db, kills);
+    return kills.length;
   }
 
   private async shellKill(a: Args, row: number): Promise<Out> {
@@ -461,10 +521,11 @@ export class WorkspaceSession {
     }
     if (h?.kind !== "ok") return helperFailure(r, "read");
     if (h.fields[0] === "image") {
-      if (this.images >= SESSION_IMAGES) throw new Refused(`the session's ${SESSION_IMAGES} images are used up`);
+      const b = this.budget(row);
+      if (b.images >= SESSION_IMAGES) throw new Refused(`the session's ${SESSION_IMAGES} images are used up`);
       const out = this.image(p, h.fields.slice(1).map(Number), r);
       if (out.images) {
-        this.images++;
+        b.images++;
         out.acct = { images: 1 };
       }
       return out;
@@ -644,14 +705,15 @@ export class WorkspaceSession {
     const target = a.app !== undefined ? await this.appCall(a.app as number) : 0;
     const region = a.region as Rect | undefined;
     // Taken before the exec, so parallel shots cannot pass the limit together; given back when no image comes.
-    if (this.images >= SESSION_IMAGES) throw new Refused(`the session's ${SESSION_IMAGES} images are used up`);
-    this.images++;
+    const b = this.budget(row);
+    if (b.images >= SESSION_IMAGES) throw new Refused(`the session's ${SESSION_IMAGES} images are used up`);
+    b.images++;
     let out: Out | undefined;
     try {
       out = await this.shot(target, region, Number(a.max_edge ?? IMAGE_EDGE), row);
       return out;
     } finally {
-      if (!out?.images) this.images--;
+      if (!out?.images) b.images--;
     }
   }
 

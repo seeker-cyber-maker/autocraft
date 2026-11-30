@@ -194,9 +194,10 @@ export async function loadLatestRuns(db: Db, taskIds: number[]): Promise<Map<num
   return out;
 }
 
-/** Cost of each runner's runs claimed since `since`. */
-export async function loadRunnerCosts(db: Db, since: string): Promise<Map<string, number>> {
+/** Cost of each runner's runs claimed since `since`: the reported costs, and the turns that reported none. */
+export async function loadRunnerCosts(db: Db, since: string): Promise<Map<string, { cost: number; costUnreported: number }>> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("task_runs").select(["runner_login"]).select((eb) => eb.fn.sum("cost").as("cost")).where("claimed_at", ">=", since).where("runner_login", "is not", null).groupBy("runner_login"));
-  return new Map(rows.map((r) => [r.runner_login as string, Number(r.cost)]));
+  const rows = await q.all(q.k.selectFrom("task_runs").select(["runner_login"]).select((eb) => [eb.fn.sum("cost").as("cost"), eb.fn.sum("cost_unreported").as("unreported")])
+    .where("claimed_at", ">=", since).where("runner_login", "is not", null).groupBy("runner_login"));
+  return new Map(rows.map((r) => [r.runner_login as string, { cost: Number(r.cost), costUnreported: Number(r.unreported ?? 0) }]));
 }

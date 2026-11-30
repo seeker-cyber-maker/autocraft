@@ -32,11 +32,44 @@ export const workspaceEnv = (arch: KubeSettings["arch"]): Record<string, string>
   VK_ICD_FILENAMES: `/usr/share/vulkan/icd.d/lvp_icd.${arch}.json`, WGPU_BACKEND: "vulkan", LP_NUM_THREADS: "4",
 });
 
-/** Layout 2 at the CI paths (src/build/workspace-layout.ts): the env with the gate's step env and the checkout path. */
+/**
+ * Layout 2 at the CI paths (src/build/workspace-layout.ts): the env with the gate's step env and the checkout path, but
+ * incremental builds on. The session rebuilds its own crates after every edit, and without incremental each rebuild of a
+ * large crate starts from nothing. Cargo turns incremental off for every non-local package whatever the env says, so the
+ * fingerprints of the warm dependencies stay as the CI env built them. The dev profile stays as the gate has it, since a
+ * change would rebuild every dependency; only the repository's own crates build at opt-level 0, through the cargo config
+ * seeding writes (memberOptConfig). sccache passes incremental crates through uncached. The gate's checks before a push run
+ * on a fresh build pod with the CI env as it is (src/task/gate.ts).
+ */
 export function workspaceEnvCi(arch: KubeSettings["arch"], prepared: WorkspacePrepared, checkout: string): Record<string, string> {
   const { CARGO_HOME: _home, CARGO_TARGET_DIR: _target, ...own } = workspaceEnv(arch);
-  return { ...ciStepEnv(prepared), ...own, CARGO_HOME: "/cache/cargo", WS_CHECKOUT: checkout };
+  return { ...ciStepEnv(prepared), ...own, CARGO_INCREMENTAL: "1", CARGO_HOME: "/cache/cargo", WS_CHECKOUT: checkout };
 }
+
+/** First line of the cargo config seeding writes into the workspace's CARGO_HOME (memberOptConfig). */
+export const MEMBER_OPT_MARK = "# AutoCraft: the repository's own crates build at opt-level 0 in this workspace; every other package keeps its profile";
+/** Cargo's package names; anything else is left out of the config. */
+const CRATE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * The cargo config that builds the workspace members of `metadata` (`cargo metadata --no-deps --format-version 1` output)
+ * at opt-level 0: a named profile override per member. Every other package keeps exactly the settings it has, so warm
+ * dependency builds stay fresh. A `package."*"` override would not do: it outranks `build-override`, so the build scripts and
+ * proc macros of every dependency would be rebuilt whenever the dev profile's opt-level is not theirs. Null when the output
+ * names no member.
+ */
+export function memberOptConfig(metadata: string): string | null {
+  let m: { packages?: { id?: unknown; name?: unknown }[]; workspace_members?: unknown[] };
+  try { m = JSON.parse(metadata) as typeof m; } catch { return null; }
+  const members = new Set(Array.isArray(m.workspace_members) ? m.workspace_members : []);
+  const names = [...new Set((Array.isArray(m.packages) ? m.packages : []).filter((p) => members.has(p?.id)).map((p) => p.name)
+    .filter((n): n is string => typeof n === "string" && CRATE_NAME.test(n)))].sort();
+  if (!names.length) return null;
+  return [MEMBER_OPT_MARK, ...names.flatMap((n) => ["", `[profile.dev.package."${n}"]`, "opt-level = 0"]), ""].join("\n");
+}
+
+/** Writes stdin (memberOptConfig) to $CARGO_HOME/config.toml; exits 3 and writes nothing when a config there does not start with `$1` (MEMBER_OPT_MARK). */
+export const MEMBER_OPT_SH = 'set -eu; h=${CARGO_HOME:?}; f="$h/config.toml"; if [ -e "$h/config" ] || { [ -e "$f" ] && [ "$(head -n 1 "$f")" != "$1" ]; }; then exit 3; fi; mkdir -p "$h"; cat > "$f.tmp"; mv "$f.tmp" "$f"';
 
 /** `storageBytes`: a size that overrides the environment's (a warm target on the volume). */
 export function workspacePvcSpec(s: KubeSettings, envId: string, id: number, name = workspaceName(id), storageBytes?: number) {
@@ -57,8 +90,7 @@ const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
   { name: "work", mountPath: ci.checkout, subPath: "checkout" },
   { name: "work", mountPath: `${ci.checkout}/target`, subPath: "cargo-target" },
   { name: "work", mountPath: "/cache", subPath: "cache" },
-  ...(ci.prepared.craftFontsRef ? [{ name: "work", mountPath: "/craft-fonts", subPath: "ext/craft-fonts", readOnly: true }] : []),
-  ...(ci.prepared.craftI18nRev ? [{ name: "work", mountPath: "/craft-i18n", subPath: "ext/craft-i18n", readOnly: true }] : []),
+  ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => ({ name: "work", mountPath: x.mount, subPath: `ext/${x.repo}`, readOnly: true })),
 ] : []);
 
 const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined): Record<string, string> => (ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch));
@@ -76,7 +108,7 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
   };
   const layout = ci ? [{
     name: LAYOUT_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
-    command: ["/bin/sh", "-c", LAYOUT_SH, "layout", ci.checkout],
+    command: ["/bin/sh", "-c", LAYOUT_SH, "layout", ci.checkout, ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => x.repo)],
     resources: helper.resources, securityContext: SECURITY,
     volumeMounts: [{ name: "work", mountPath: "/work" }],
   }] : [];

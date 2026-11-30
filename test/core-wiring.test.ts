@@ -22,7 +22,6 @@ import { replyRef } from "../src/discord/request-v2.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { effectsStep, itemStep, taskStep } from "../src/runner/core-steps.ts";
-import { recordFault } from "../src/runner/core-health.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
@@ -123,10 +122,9 @@ test("a task stopped by AutoCraft's own fault waits for a deploy of new code, wi
     assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
     const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
     const at = "2026-12-01T08:05:00.000Z";
-    await recordFault(db, { at, taskId: task.id, kind: "review", item, error: "the seed names no commit" });
     const error = "AutoCraft's own fault: the seed names no commit";
-    assert.ok(await endRun(db, run.id, { end: "infra", layer: "harness", error }, { at }));
-    await emit(db, { item, at, kind: "run-lost", taskId: task.id, runId: run.id, layer: "harness", error });
+    assert.ok(await endRun(db, run.id, { end: "fault", error }, { at }));
+    await emit(db, { item, at, kind: "run-ended", taskId: task.id, runId: run.id });
 
     const held = await loadItemRow(db, item);
     assert.equal(held?.wait?.kind, "infra", JSON.stringify(held?.wait));
@@ -230,7 +228,7 @@ test("a Discord-sent reply effect reaches the Discord writer through installEffe
   try {
     const { db, item } = await startedPr(t);
     const sent: { channel: string; body: any }[] = [];
-    installEffectWriters(coreWriters({ discord: () => ({ createMessage: async (channel: string, body: any) => { sent.push({ channel, body }); return { id: "1" } as never; } }) }));
+    installEffectWriters(coreWriters({ discord: () => ({ createMessage: async (channel: string, body: any) => { sent.push({ channel, body }); return { id: "1" } as never; }, startThread: async () => ({ id: "2" }) }), discordKeys: () => null }));
     await enqueue(db, [{ item, as: null, key: "reply:d1", kind: "reply", via: "discord", ref: replyRef({ guildId: "11", channelId: "22", messageId: "33" }), body: "Answer." }], START);
     await effectsStep(db, START, { querier: null });
     assert.equal(sent.length, 1);

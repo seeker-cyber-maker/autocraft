@@ -221,7 +221,7 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
       if (settled.kind === "ask") return void (await call.edit({ content: settled.line }));
       d = settled.d;
     }
-    const shown = await discordRequest(db, { login, text: d.text, items: d.named.length ? [] : thread?.items ?? [], messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, ...(deps.read ? { read: deps.read } : {}) });
+    const shown = await discordRequest(db, { login, text: d.text, items: d.named.length ? [] : thread?.items ?? [], messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, replyLater: false, ...(deps.read ? { read: deps.read } : {}) });
     await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") });
   });
   ix.command("autocraft help", null, async (call) => {

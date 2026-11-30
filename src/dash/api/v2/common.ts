@@ -1,11 +1,13 @@
-// What the v2 handlers share: the state fields copied from a View, the redaction of text a reader may not see, and the item cards.
-import type { ItemKey, View } from "../../../item/contract.ts";
+// What the v2 handlers share: the state fields copied from a View, the redaction of text a reader may not see, the veiled shape
+// of a quiet pull request, and the item cards.
+import { WEIGHT_DEFAULT, type ItemKey, type ItemKind, type State, type Talk, type View, type ViewLabel } from "../../../item/contract.ts";
 import type { ItemCardFacts } from "../../../data/views/core-items.ts";
+import type { RowFactsData } from "../../../data/views/core-query.ts";
 import { readerOf, type Reader } from "./reader.ts";
 import type { Db } from "../../../db/index.ts";
 import type { Req } from "../../types.ts";
 import { blankIfHidden } from "../visible.ts";
-import type { ItemFacts, QuestionShape, StateFields } from "./shapes.ts";
+import type { ItemFacts, ItemResponse, ItemsRow, QuestionShape, StateFields } from "./shapes.ts";
 
 export const refOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 
@@ -17,21 +19,62 @@ export const questionShape = (q: NonNullable<View["question"]>): QuestionShape =
 
 const NO_CARD: ItemCardFacts = { title: "", author: null, url: null, githubState: "", draft: false, createdAt: null, updatedAt: null, head: null };
 export const factsOf = (card: ItemCardFacts | undefined): ItemFacts => { const { head: _head, ...facts } = card ?? NO_CARD; return facts; };
+export const NO_ROW_FACTS: RowFactsData = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
 
-/** The head of the pull request the page shows, which the page sends back with a request; none for a veiled item. */
-export const headOf = (card: ItemCardFacts | undefined, quiet: boolean): string | null => (quiet ? null : card?.head ?? null);
+/** The head of the pull request the page shows, which the page sends back with a request. */
+export const headOf = (card: ItemCardFacts | undefined): string | null => card?.head ?? null;
 
-/** A quiet pull request is veiled for a reader without internals: no title, text or history, only the label. */
+/** A quiet pull request is veiled for a reader without internals (veilRow, veilItem). */
 export const veiled = (r: Reader, i: ItemKey): boolean => r.quiet.has(refOf(i));
 
-export const veilFacts = (f: ItemFacts): ItemFacts => ({ ...f, title: "", url: null });
-/** A quiet row also shows no labels, linked item, size, CI state or duplicate mark. */
-export const veilRowFacts = <T extends { labels: string[]; linked: number | null; size: string | null; ci: string | null; duplicate: boolean }>(f: T): T =>
-  ({ ...f, labels: [], linked: null, size: null, ci: null, duplicate: false });
-export const veilState = <T extends StateFields>(s: T): T => ({ ...s, line: s.label });
+// ---- the veiled shape: an allow-list ------------------------------------------------------------------------------------------
 
-/** The state fields as the reader may read them: the label only for a quiet pull request, and for a line that names a repo hidden from the reader. */
-export const stateFor = <T extends StateFields>(s: T, r: Reader, quiet: boolean): T => (quiet || blankIfHidden(s.line, r.hidden) === "" ? veilState(s) : s);
+/** The state each label stands for, so a veiled item's state says no more than its label. */
+const STATE_OF_LABEL: Record<ViewLabel, State> = {
+  "Not started": "idle", Working: "working", "Waiting for author": "waiting", Waiting: "waiting", "Needs answer": "asking",
+  "On hold": "parked", Backlog: "parked", Merged: "merged", Closed: "closed",
+};
+const VEILED_FACTS: ItemFacts = { title: "", author: null, url: null, githubState: "", draft: false, createdAt: null, updatedAt: null };
+
+/** What a reader without internals sees of a quiet pull request, from its key, kind and label alone: every other field is blank. */
+function veiledBase(item: ItemKey, kind: ItemKind, label: ViewLabel): ItemFacts & StateFields & { item: ItemKey; kind: ItemKind; question: null; head: null } {
+  return {
+    item, kind, ...VEILED_FACTS, label, line: label, delayed: false, state: STATE_OF_LABEL[label], goal: null, fullReview: false, weight: WEIGHT_DEFAULT,
+    people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, question: null, head: null,
+  };
+}
+
+/** The state fields as the reader may read them: the label in place of a line that names a repo hidden from the reader. */
+export const stateFor = <T extends StateFields>(s: T, r: Reader): T => (blankIfHidden(s.line, r.hidden) === "" ? { ...s, line: s.label } : s);
+
+/** One Items row for the reader: in full, or veiled (a quiet pull request for a reader without internals). */
+export function veilRow(r: Reader, x: { v: View; card: ItemCardFacts | undefined; facts: RowFactsData | undefined }): ItemsRow {
+  const { v } = x;
+  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), ...NO_ROW_FACTS };
+  return {
+    item: v.item, kind: v.kind, ...factsOf(x.card), ...(x.facts ?? NO_ROW_FACTS), ...stateFor(stateFields(v), r),
+    question: v.question ? questionShape(v.question) : null, head: headOf(x.card),
+  };
+}
+
+/** The item page's response for the reader: in full, or veiled (a quiet pull request for a reader without internals). */
+export function veilItem(r: Reader, x: { v: View; card: ItemCardFacts | undefined; canAct: boolean; talk: Talk | null }): ItemResponse {
+  const { v } = x;
+  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, canAct: false, talk: null };
+  return {
+    item: v.item, kind: v.kind, ...factsOf(x.card), ...stateFor(stateFields(v), r),
+    question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, canAct: x.canAct, talk: x.talk,
+  };
+}
+
+/** The facts and state of a list entry elsewhere (Home, the merge queue) as the reader may see them: blank for a veiled item. */
+export function veilEntry(r: Reader, v: View, card: ItemCardFacts | undefined): ItemFacts & StateFields {
+  if (veiled(r, v.item)) {
+    const { item: _i, kind: _k, question: _q, head: _h, ...rest } = veiledBase(v.item, v.kind, v.label);
+    return rest;
+  }
+  return { ...factsOf(card), ...stateFor(stateFields(v), r) };
+}
 
 export async function reader(db: Db, req: Req): Promise<Reader> {
   return readerOf(db, req);

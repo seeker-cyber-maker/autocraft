@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.5.5";
+export const HELPER_VERSION = "1.6.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -62,6 +62,7 @@ export const ROUTES = {
   heartbeat: "/api/remote/heartbeat",
   submit: "/api/remote/submit",
   transcript: "/api/remote/transcript",
+  live: "/api/remote/live",
   release: "/api/remote/release",
   tarball: "/api/remote/tarball",
   tool: "/api/remote/tool",
@@ -140,7 +141,9 @@ const capacity = { slots: 1, busy: 0 };
  * @property {string} promptVersion
  * @property {Tier} tier
  * @property {"low" | "medium" | "high" | "xhigh" | "max"} effort
- * @property {number} timeoutSeconds
+ * @property {number} timeoutSeconds  the run's wall-clock limit, from its spawn, when the bundle has no `capSeconds`
+ * @property {number} [capSeconds]  the run's hard cap, from its spawn, in place of `timeoutSeconds` (helpers from 1.6.0)
+ * @property {number} [idleSeconds]  the run is stopped when it shows no progress for this long (no output line, and no tool call open within its own limit and TOOL_GRACE_MS; helpers from 1.6.0)
  * @property {number | null} maxTurns
  * @property {string} stdin
  * @property {string | null} system
@@ -148,6 +151,7 @@ const capacity = { slots: 1, busy: 0 };
  * @property {string[]} mcpServers
  * @property {boolean} keepSession  keep the harness session after the call, for follow-up turns
  * @property {boolean} [transcriptAfter]  the server stores the full session: send it to ROUTES.transcript once the submit is accepted
+ * @property {boolean} [liveEvents]  the server shows the session while it runs: send its events to ROUTES.live in batches (liveSender)
  * @property {{ parentCallId: number }} [resume]
  * @property {{ claude?: { args: string[], agents?: string } }} hints
  */
@@ -176,7 +180,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
 /** @typedef {{ name: string, args: string, resultBytes: number | null, isError: boolean, startedAt?: string, endedAt?: string }} SubmitTool */
 /**
  * @typedef {{ ok: true, text: string, model: string, usage: Usage, modelUsage?: Record<string, Usage>, costUsd?: number, turns?: number, sessionId?: string, tools?: SubmitTool[], durationMs: number }
- *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean, stopReason?: string, subtype?: string }} Submit
+ *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean, stopReason?: string, subtype?: string, limit?: "idle" | "cap", lastText?: string }} Submit
+ * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then, or with any failure of a bundle with `idleSeconds`, the model's last text.
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
 /** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
@@ -223,6 +228,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(stdout: string, model: string) => Reply} parse
  * @property {(args: string[], sessionId: string) => string[]} resume  harness arguments for a follow-up turn
  * @property {(line: string) => string | null} progress  a progress line from one output line, or null
+ * @property {(line: string) => Activity | null} [activity]  the tool calls one output line opens and closes and the model text it holds; without it the run has no progress limit
  * @property {(cfg: Config) => string | undefined} token  the stored harness credential
  * @property {(cfg: Config, timeoutSeconds: number) => { token: string } | { problem: string }} [tokenFor]  the credential for a call of this timeout, or why the call can't run now (released, not failed)
  * @property {(cfg: Config) => { room: number, refreshAt: number } | null} [loginRoom]  the longest call timeout a claim may take before the login's refresh point (`refreshAt`, ms since epoch), or null when the login sets no limit
@@ -239,6 +245,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(stdout: string, stamps: string[]) => SubmitTool[]} [tools]  the tool uses from the output; `stamps` holds the arrival time of each complete output line
  * @property {(line: string) => string | null} compact  the part of one output line that `parse` and `tools` read, or null: the run keeps only these
  */
+
+/** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
 
 // ---------------------------------------------------------------------------
 // Pure functions (exported for tests).
@@ -589,6 +597,68 @@ export function claudeProgress(raw) {
   } catch { return null; }
 }
 
+/**
+ * How long a tool call may run by its own limit, from its name and input: the workspace shell's `timeout_sec` and
+ * `shell_status`'s `wait_sec`, the dependency fetch's whole limit, Bash's `timeout`; TOOL_DEFAULT_MS for any other tool.
+ * @param {string} name @param {unknown} input
+ */
+export function toolLimitMs(name, input) {
+  const i = /** @type {Record<string, unknown>} */ (input && typeof input === "object" ? input : {});
+  const num = (/** @type {unknown} */ v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  if (name === "Bash") return i.run_in_background === true ? 60_000 : num(i.timeout) ?? 120_000;
+  const tool = /^mcp__.+?__([a-z_]+)$/.exec(name)?.[1];
+  // The job's own grace past the pod's limit (src/build/workspace-tools.ts) is inside TOOL_GRACE_MS.
+  if (tool === "shell") return i.background === true ? 60_000 : (num(i.timeout_sec) ?? 120) * 1000;
+  if (tool === "shell_status") return (num(i.wait_sec) ?? 0) * 1000 + 30_000;
+  if (tool === "fetch_dependencies") return 16 * 60_000;
+  return TOOL_DEFAULT_MS;
+}
+/** A tool call's own limit when toolLimitMs knows none for it. */
+export const TOOL_DEFAULT_MS = 10 * 60_000;
+/**
+ * How long past its own limit an open tool call still counts as progress: the workspace relay refuses a call no job has taken
+ * within 5 minutes (src/build/workspace-relay.ts QUEUED_LIMIT_MS), and a call can wait that long for the workspace's turn.
+ */
+export const TOOL_GRACE_MS = 5 * 60_000;
+
+/**
+ * How long a run has shown no progress at `now`: since its last output line, or since the latest point an open tool call
+ * covers (its start, its own limit and TOOL_GRACE_MS), whichever is later. @param {number} now @param {number} lastActive
+ * @param {Iterable<number>} openUntil the end of each open tool call's cover
+ */
+export function idleFor(now, lastActive, openUntil) {
+  let covered = lastActive;
+  for (const until of openUntil) covered = Math.max(covered, Math.min(now, until));
+  return now - covered;
+}
+
+/**
+ * The tool calls one stream-json line opens (tool_use in an assistant message) and closes (tool_result in a user message), and
+ * the assistant's text in it, for the run's progress limit. Subagent lines count like the main session's. @param {string} raw
+ * @returns {Activity | null}
+ */
+export function claudeActivity(raw) {
+  if (!raw.startsWith("{")) return null;
+  try {
+    const e = JSON.parse(raw);
+    const content = Array.isArray(e.message?.content) ? e.message.content : [];
+    /** @type {Activity} */
+    const a = { opened: [], closed: [], text: null };
+    for (const b of content) {
+      if (e.type === "assistant" && b?.type === "tool_use" && typeof b.id === "string") a.opened.push({ id: b.id, limitMs: toolLimitMs(typeof b.name === "string" ? b.name : "", b.input) });
+      else if (e.type === "assistant" && b?.type === "text" && typeof b.text === "string" && b.text.trim() && typeof e.parent_tool_use_id !== "string") a.text = b.text;
+      else if (e.type === "user" && b?.type === "tool_result" && typeof b.tool_use_id === "string") a.closed.push(b.tool_use_id);
+    }
+    return a;
+  } catch { return null; }
+}
+
+/** A bundle's hard cap in seconds: `capSeconds` when the server sends the progress limits, else its fixed `timeoutSeconds`. @param {{ timeoutSeconds: number, capSeconds?: number }} b */
+export const capOf = (b) => b.capSeconds ?? b.timeoutSeconds;
+
+/** The most of the model's last text a limit stop sends. */
+export const LAST_TEXT_CAP = 4000;
+
 const MOUNT_PATH = /^\/[A-Za-z0-9._/-]{1,200}$/;
 /** Paths the sandbox itself uses; a bundle mount may not sit on or under them. */
 const FIXED_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/dev", "/tmp", "/home", "/work", "/opt", "/mcp.json", "/agents.json", "/codex-home"];
@@ -610,7 +680,8 @@ export const BWRAP = "/usr/bin/bwrap";
  * paths, empty home, the binary read-only, every mount read-only, network shared, everything else a new
  * namespace. `env` is the process's whole environment; the token is only there, never in `args`.
  * Every `--add-dir` the arguments name exists, empty when nothing is mounted there.
- * @param {{ claudeBin: string, oauthToken?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string }} s
+ * `mcpToolTimeoutMs` sets MCP_TOOL_TIMEOUT, which bounds a tool call for a client that sends no progress token.
+ * @param {{ claudeBin: string, oauthToken?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string, mcpToolTimeoutMs?: number }} s
  */
 export function claudeSandbox(s) {
   const mounts = s.mounts.map((m) => ({ host: m.host, path: checkMountPath(m.path) }));
@@ -618,7 +689,7 @@ export function claudeSandbox(s) {
   const empty = addDirs.filter((d) => !mounts.some((m) => m.path === d)).map(checkMountPath);
   // Parents of nested mounts (`/repos` for `/repos/<name>`) exist even when the arguments do not name them.
   const parents = [...new Set(mounts.map((m) => dirname(m.path)).filter((d) => d !== "/" && !mounts.some((m) => m.path === d)))];
-  const env = { HOME: SANDBOX_HOME, CLAUDE_CONFIG_DIR: SANDBOX_CONFIG, PATH: "/usr/bin", LANG: "C.UTF-8", DISABLE_AUTOUPDATER: "1" };
+  const env = { HOME: SANDBOX_HOME, CLAUDE_CONFIG_DIR: SANDBOX_CONFIG, PATH: "/usr/bin", LANG: "C.UTF-8", DISABLE_AUTOUPDATER: "1", ...(s.mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(s.mcpToolTimeoutMs) }) };
   const repo = mounts.filter((m) => m.path === "/repo"), rest = mounts.filter((m) => m.path !== "/repo");
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
@@ -724,11 +795,13 @@ const claudeAdapter = {
     if (!hint) throw new Error("the bundle has no claude arguments");
     let args = withoutResume(withModel(hint.args, t.model));
     if (t.resumeId) args = claudeResume(args, t.resumeId);
+    // A tool call may run as long as the run: the workspace tools send progress, and this bounds them for a client that does not ask for it.
+    const mcpToolTimeoutMs = t.bundle.mcpServers.length ? capOf(t.bundle) * 1000 : undefined;
     // macOS: the session store is the whole config directory (a resume finds its session there); otherwise one under tmp/.
-    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_OAUTH_TOKEN: t.token } });
+    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_OAUTH_TOKEN: t.token, ...(mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(mcpToolTimeoutMs) }) } });
     const agentsFile = hint.agents !== undefined ? join(t.taskDir, "agents.json") : undefined;
     if (agentsFile) writeFileSync(agentsFile, hint.agents ?? "", { mode: 0o600 });
-    return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir });
+    return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir, mcpToolTimeoutMs });
   },
   parse: parseClaudeOutput,
   guard: claudeMcpProblem,
@@ -736,6 +809,7 @@ const claudeAdapter = {
   compact: claudeCompact,
   resume: (args, sessionId) => claudeResume(args, sessionId),
   progress: claudeProgress,
+  activity: claudeActivity,
   versionInSandbox: (bin) => claudeSandbox({ claudeBin: bin, claudeArgs: ["--version"], mounts: [] }),
   install: (bin) => macInstall(bin, nodeOnPath()),
 };
@@ -1853,13 +1927,17 @@ function writeStatus(id, s) {
   renameSync(`${statusFile(id)}.tmp`, statusFile(id));
 }
 
-/** Secrets never appear in printed or submitted text. @param {string} s */
-function redact(s) {
-  let out = s;
+/** The secrets that never appear in printed or submitted text. @returns {string[]} */
+function secretKeys() {
   const cfg = loadConfig();
   const creds = loadCredentials();
-  for (const k of [cfg.agentToken, creds.credential, creds.pending?.credential, cfg.claudeToken, ...secretsInUse]) if (k && k.length >= 8) out = out.split(k).join("[redacted]");
-  return out;
+  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.pending?.credential, cfg.claudeToken, ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
+}
+/** `s` with every key replaced. @param {string} s @param {string[]} keys */
+const redactWith = (s, keys) => keys.reduce((out, k) => (out.includes(k) ? out.split(k).join("[redacted]") : out), s);
+/** Secrets never appear in printed or submitted text. @param {string} s */
+function redact(s) {
+  return redactWith(s, secretKeys());
 }
 /** @type {Set<string>} */
 const secretsInUse = new Set();
@@ -3122,10 +3200,13 @@ async function runLease(cfg, id, opt = {}) {
   const lost = () => end("lost", `lost: ${lease.title}: the lease was withdrawn`);
   /** @param {string} what @param {unknown} e */
   const undelivered = (what, e) => (e instanceof Gone ? lost() : end("lost", `lost: ${lease.title}: ${what} did not reach the server: ${msg(e)}`));
-  /** @param {string} error @param {Usage} [usage] @param {boolean} [refused] @param {{ stopReason?: string, subtype?: string }} [stop] the harness's stop reason and result subtype @param {string} [transcript] */
-  const fail = async (error, usage, refused, stop, transcript) => {
+  /**
+   * @param {string} error @param {Usage} [usage] @param {boolean} [refused] @param {{ stopReason?: string, subtype?: string }} [stop] the harness's stop reason and result subtype @param {string} [transcript]
+   * @param {{ limit?: "idle" | "cap", lastText?: string }} [limit] the run was stopped at its limit, and the model's last text (a bundle with `idleSeconds`)
+   */
+  const fail = async (error, usage, refused, stop, transcript, limit) => {
     /** @type {Submit} */
-    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }), ...(stop?.stopReason && { stopReason: stop.stopReason }), ...(stop?.subtype && { subtype: stop.subtype }) };
+    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }), ...(stop?.stopReason && { stopReason: stop.stopReason }), ...(stop?.subtype && { subtype: stop.subtype }), ...(limit?.limit && { limit: limit.limit }), ...(limit?.lastText && { lastText: limit.lastText.slice(-LAST_TEXT_CAP) }) };
     try { await call(ROUTES.submit, body); } catch (e) { return undelivered(`the failure (${error})`, e); }
     if (transcript) sendTranscript(lease, transcript);
     noteError(`${lease.title}: ${error}`, "call");
@@ -3183,13 +3264,13 @@ async function runLease(cfg, id, opt = {}) {
     const b = await call(ROUTES.bundle, undefined, prep);
     // A bundle of the wrong shape is the server's fault, the same for every helper: the call fails rather than circling.
     if (typeof b?.callId !== "number" || typeof b.stdin !== "string" || !Array.isArray(b.mounts) || !Array.isArray(b.mcpServers)) return await fail("unreadable bundle");
-    timeoutSeconds = b.timeoutSeconds;
+    timeoutSeconds = capOf(b);
     const model = { ...adapter.defaultTiers, ...cfg.tiers }[b.tier];
     if (!model) return await giveBack(`no ${adapter.id} model is set for the ${b.tier} tier ("tiers" in the config)`);
     let runToken = token;
     if (adapter.tokenFor) {
-      let t = adapter.tokenFor(cfg, b.timeoutSeconds);
-      if ("problem" in t && t.problem !== CLAUDE_LOGIN_EXPIRES) { await sleep(2000); t = adapter.tokenFor(cfg, b.timeoutSeconds); }
+      let t = adapter.tokenFor(cfg, capOf(b));
+      if ("problem" in t && t.problem !== CLAUDE_LOGIN_EXPIRES) { await sleep(2000); t = adapter.tokenFor(cfg, capOf(b)); }
       // A call too long for the login goes back without a hold: shorter calls still fit, and readiness says when none does.
       if ("problem" in t) return t.problem === CLAUDE_LOGIN_EXPIRES ? await giveBack(t.problem, undefined, true) : await giveBack(t.problem, { readiness: "harness-missing", ms: TOKEN_HOLD_MS });
       runToken = t.token;
@@ -3197,14 +3278,17 @@ async function runLease(cfg, id, opt = {}) {
     tokens.push(runToken); secretsInUse.add(runToken);
     privateDir(join(cacheDir(), "tasks"));
     taskDir = mkdtempSync(join(cacheDir(), "tasks", `${b.callId}-`));
-    const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, b.timeoutSeconds); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
+    const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, capOf(b)); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
     const out = await execute(b, { adapter, bin: d.bin, token: runToken, model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
     if ("giveBack" in out) { const stopped = prepStopped(); return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
     if ("fail" in out) return await fail(out.fail, out.usage);
     const { r, reply, tools } = out;
     if (r.gone) return lost();
     const transcript = b.transcriptAfter && r.events ? transcriptOf(r.events) : undefined;
-    if (r.timedOut) return await fail(`timed out after ${b.timeoutSeconds} s`, reply.usage, false, reply, transcript);
+    if (r.timedOut) {
+      const why = r.limit === "idle" ? `stopped after ${b.idleSeconds} s without progress` : `timed out after ${capOf(b)} s`;
+      return await fail(why, reply.usage, false, reply, transcript, b.idleSeconds ? { limit: r.limit ?? "cap", ...(r.lastText && { lastText: redact(r.lastText) }) } : undefined);
+    }
     if (r.stopped) return await giveBack(STOPPING, undefined, undefined, undefined, true);
     if (!reply.ok) {
       // The provider's usage limit: the call goes back without using an attempt, and the helper parks until the reset.
@@ -3215,7 +3299,8 @@ async function runLease(cfg, id, opt = {}) {
         try { await checkReady(cfg); } catch { /* reported with the next check */ }
         return await giveBack(`the provider refused the run for its usage limit: ${refusal.line}`);
       }
-      return await fail(`${reply.error ?? "no result"} (exit ${r.code}) ${r.stderr.trim().slice(-300)}`.trim(), reply.usage, reply.refused, reply, transcript);
+      // The model's last text goes with the failure: an item session's turn cut at its turn limit goes on from it.
+      return await fail(`${reply.error ?? "no result"} (exit ${r.code}) ${r.stderr.trim().slice(-300)}`.trim(), reply.usage, reply.refused, reply, transcript, b.idleSeconds && r.lastText ? { lastText: redact(r.lastText) } : undefined);
     }
     const usage = reply.usage ?? { inputTokens: 0, outputTokens: 0 };
     /** @type {Submit} */
@@ -3309,7 +3394,8 @@ async function execute(b, x) {
       return { giveBack: late, noStrike: true };
     }
     const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, sessionDir, resumeId, lease: { server, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
-    const r = await harness(c, b, x.beat ?? null, x.signal, adapter, x.root);
+    const live = b.liveEvents && x.lease ? liveSender(x.lease) : null;
+    const r = await harness(c, b, x.beat ?? null, x.signal, adapter, x.root, live);
     const reply = adapter.parse(r.stdout, x.model);
     if (r.gone) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
@@ -3394,16 +3480,100 @@ export function transcriptOf(ev) {
   return undefined;
 }
 
+/** How often a batch of live events goes, and the most a batch holds, LIVE_BATCH_MAX in UTF-8 bytes (src/remote/protocol.ts LIVE_FLUSH_S, LIVE_BATCH_EVENTS, LIVE_BATCH_MAX, LIVE_STRING_MAX). */
+const LIVE_FLUSH_MS = scaled(2000);
+const LIVE_BATCH_EVENTS = 50;
+const LIVE_BATCH_MAX = 512 * 1024;
+const LIVE_STRING_MAX = 16_000;
+/** Bytes (UTF-8) of live events one call sends at most; later events are only counted. */
+const LIVE_CALL_MAX = 8 * 1024 * 1024;
+/** Harness events the live view never shows: partial-message deltas and rate-limit notices. */
+const LIVE_SKIP = /^\{\s*"type"\s*:\s*"(?:stream_event|rate_limit_event)"/;
+
 /**
- * Runs the sandboxed harness: stdin in, stopped at the bundle's timeout, when the lease is gone or when `signal` aborts.
+ * A value with every string longer than LIVE_STRING_MAX cut, saying how much was cut, and image data replaced by its size.
+ * @param {unknown} v @returns {unknown}
+ */
+function liveValue(v) {
+  if (typeof v === "string") return v.length > LIVE_STRING_MAX ? `${v.slice(0, LIVE_STRING_MAX)}\n[${v.length - LIVE_STRING_MAX} more characters in the stored transcript]` : v;
+  if (Array.isArray(v)) return v.map(liveValue);
+  if (!v || typeof v !== "object") return v;
+  const o = /** @type {Record<string, any>} */ (v);
+  const data = o.type === "image" ? (typeof o.source?.data === "string" ? o.source.data : typeof o.data === "string" ? o.data : null) : null;
+  if (data !== null) return { type: "image", omitted: `${Math.round(data.length * 0.75)} bytes` };
+  return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, liveValue(x)]));
+}
+
+/** A transcript line for the live view: long strings cut (liveValue). @param {string} line */
+export function liveLine(line) {
+  if (line.length <= LIVE_STRING_MAX) return line;
+  try { return JSON.stringify(liveValue(JSON.parse(line))); } catch { return null; }
+}
+
+/**
+ * Sends a running call's events to ROUTES.live for its live transcript, in batches: one LIVE_FLUSH_MS after the first event
+ * of a batch, or at once when LIVE_BATCH_EVENTS are waiting. Best effort: one send at a time, no retry, a short timeout; the
+ * events of a failed send, and those past the batch or call limits, are only counted (`omitted` of the next send). A 410
+ * ends the sending. Nothing here waits on the harness or slows it.
+ * @param {LeaseRecord} lease
+ */
+function liveSender(lease) {
+  /** @type {string[]} */
+  let batch = [];
+  // `chars` and `total`: UTF-8 bytes of the waiting batch and of everything sent.
+  let chars = 0, omitted = 0, total = 0, busy = false, ended = false, closed = false, gone = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  // The secrets to redact, read again at most every flush interval (reading them reads the config files).
+  let keys = secretKeys(), keysAt = Date.now();
+  const flush = () => {
+    clearTimeout(timer); timer = undefined;
+    if (busy || gone || (!batch.length && !omitted)) return;
+    const lines = batch, left = omitted;
+    batch = []; chars = 0; omitted = 0; busy = true;
+    void api(lease.server, ROUTES.live, lease.secret, { events: lines, ...(left > 0 && { omitted: left }) }, { timeoutMs: 10_000 })
+      .catch((e) => { if (e instanceof Gone) gone = true; else omitted += left + lines.length; })
+      .finally(() => {
+        busy = false;
+        if (closed) return;
+        if (ended) { closed = true; flush(); }
+        else if (batch.length >= LIVE_BATCH_EVENTS) flush();
+        else if (batch.length && !timer) { timer = setTimeout(flush, LIVE_FLUSH_MS); timer.unref?.(); }
+      });
+  };
+  return {
+    /** @param {string} line a transcript line, `{"at","event"}` */
+    add(line) {
+      if (gone || ended) return;
+      if (Date.now() - keysAt > LIVE_FLUSH_MS) { keys = secretKeys(); keysAt = Date.now(); }
+      // Redacted whole before long strings are cut, so no part of a secret is left at a cut.
+      const l = liveLine(redactWith(line, keys));
+      const size = l === null ? 0 : Buffer.byteLength(l, "utf8");
+      if (l === null || total + size > LIVE_CALL_MAX || chars + size > LIVE_BATCH_MAX) { omitted++; return; }
+      batch.push(l); chars += size; total += size;
+      if (batch.length >= LIVE_BATCH_EVENTS && !busy) flush();
+      else if (!timer) { timer = setTimeout(flush, LIVE_FLUSH_MS); timer.unref?.(); }
+    },
+    /** The harness ended: what is waiting goes in one last send (after the one in flight), then nothing more. */
+    end() {
+      if (ended) return;
+      ended = true;
+      if (!busy) { closed = true; flush(); }
+    },
+  };
+}
+
+/**
+ * Runs the sandboxed harness: stdin in, stopped at the bundle's timeout, after `idleSeconds` without progress (the adapter's activity), when the lease is gone or when `signal` aborts.
  * With a lease, the spawn moves its heartbeats to `running` (the time limit counts from there, here and on the server)
  * and they carry the last progress line. Progress lines name paths without the slot's root. Of the output it keeps only
  * what the adapter reads (`compact`), and the tail of plain-text lines, which goes with stderr.
  * On macOS the harness runs in its own process group, recorded beside the slot, so a helper that crashed leaves a group
  * the next taker of the slot can stop (stopOrphan).
- * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root
+ * With `live`, each event line also goes to the live transcript.
+ * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live]
  */
-function harness(c, b, beat, signal, adapter, root) {
+function harness(c, b, beat, signal, adapter, root, live = null) {
   return new Promise((resolve) => {
     const group = process.platform === "darwin" && !!root;
     const p = spawn(c.cmd, c.args, { env: c.env, stdio: ["pipe", "pipe", "pipe"], ...(c.cwd && { cwd: c.cwd }), ...(group && { detached: true }) });
@@ -3414,6 +3584,14 @@ function harness(c, b, beat, signal, adapter, root) {
       try { writeFileSync(groupFile, JSON.stringify({ pgid: p.pid, started }), { mode: 0o600 }); } catch { /* the slot lock still guards the slot */ }
     }
     let stderr = "", partial = "", tail = "", gone = false, timedOut = false, stopped = false, settled = false;
+    // The progress limit: any output line is progress, and so is a tool call still open, up to its own limit and TOOL_GRACE_MS.
+    /** @type {"idle" | "cap" | undefined} */
+    let limit;
+    let lastActive = Date.now();
+    /** @type {string | undefined} */
+    let lastText;
+    /** @type {Map<string, number>} each open tool call's id and the end of its cover */
+    const open = new Map();
     /** @type {string[]} the compacted output lines */
     const kept = [];
     /** @type {string[]} the arrival time of each kept line */
@@ -3421,9 +3599,8 @@ function harness(c, b, beat, signal, adapter, root) {
     /** @type {Events} */
     const events = { head: [], tail: [], omitted: 0 };
     let headChars = 0, tailChars = 0;
-    /** One event line for the transcript, the slot's root taken off. @param {string} l @param {string} at */
-    const record = (l, at) => {
-      const line = `{"at":"${at}","event":${root ? unrootedEvent(l, root) : l}}`;
+    /** One event line for the transcript, the slot's root taken off. @param {string} line the `{"at","event"}` line */
+    const record = (line) => {
       if (events.tail.length === 0 && headChars + line.length <= EVENTS_HEAD) { events.head.push(line); headChars += line.length; return; }
       events.tail.push(line); tailChars += line.length;
       while (tailChars > EVENTS_TAIL && events.tail.length > 1) { tailChars -= /** @type {string} */ (events.tail.shift()).length; events.omitted++; }
@@ -3435,7 +3612,11 @@ function harness(c, b, beat, signal, adapter, root) {
     const kill = () => { signalRun("SIGTERM"); setTimeout(() => signalRun("SIGKILL"), 5000).unref(); };
     /** @param {string} l @param {string} at */
     const keep = (l, at) => {
-      if (b.transcriptAfter && l.startsWith("{") && l.trimEnd().endsWith("}")) record(l.trimEnd(), at);
+      if ((b.transcriptAfter || live) && l.startsWith("{") && l.trimEnd().endsWith("}")) {
+        const e = l.trimEnd(), line = `{"at":"${at}","event":${root ? unrootedEvent(e, root) : e}}`;
+        if (b.transcriptAfter) record(line);
+        if (live && !LIVE_SKIP.test(e)) live.add(line);
+      }
       const k = adapter.compact(l);
       if (k !== null) { kept.push(k); stamps.push(at); }
       else if (!l.startsWith("{") && l.trim()) tail = `${tail}${l}\n`.slice(-STDOUT_TAIL);
@@ -3445,8 +3626,15 @@ function harness(c, b, beat, signal, adapter, root) {
       const lines = (partial + d).split("\n");
       partial = lines.pop() ?? "";
       const at = new Date().toISOString();
+      if (lines.length) lastActive = Date.now();
       for (const l of lines) {
         keep(l, at);
+        const act = adapter.activity?.(l);
+        if (act) {
+          for (const o of act.opened) open.set(o.id, Date.now() + o.limitMs + TOOL_GRACE_MS);
+          for (const id of act.closed) open.delete(id);
+          if (act.text) lastText = act.text.slice(-LAST_TEXT_CAP);
+        }
         const x = adapter.progress(root ? l.split(root).join("") : l);
         if (x) beat?.progress(x);
         const bad = !unexpected && adapter.guard?.(l, b.mcpServers);
@@ -3456,7 +3644,11 @@ function harness(c, b, beat, signal, adapter, root) {
     p.stderr.on("data", (d) => { if (stderr.length < 16_000) stderr += d; });
     p.stdin.on("error", () => {});
     p.stdin.end(b.stdin);
-    const timer = setTimeout(() => { timedOut = true; kill(); }, b.timeoutSeconds * 1000);
+    const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, capOf(b) * 1000);
+    const idleMs = b.idleSeconds && adapter.activity ? b.idleSeconds * 1000 : 0;
+    const idleTimer = idleMs ? setInterval(() => {
+      if (!limit && idleFor(Date.now(), lastActive, open.values()) >= idleMs) { timedOut = true; limit = "idle"; kill(); }
+    }, Math.min(30_000, Math.max(1000, Math.floor(idleMs / 4)))) : undefined;
     const onAbort = () => { stopped = true; kill(); };
     const onGone = () => { gone = true; kill(); };
     signal?.addEventListener("abort", onAbort);
@@ -3465,11 +3657,12 @@ function harness(c, b, beat, signal, adapter, root) {
     const done = (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
+      clearTimeout(timer); clearInterval(idleTimer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
       if (group) rmSync(groupFile, { force: true });
       if (partial) keep(partial, new Date().toISOString());
+      live?.end();
       const text = tail ? `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}stdout: ${tail}` : stderr;
-      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected });
+      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, limit, lastText });
     };
     p.on("error", (e) => { stderr += String(e); done(-1); });
     p.on("close", done);
@@ -4128,7 +4321,7 @@ async function cmdTry(argv) {
   const cfg = loadConfig();
   const adapter = adapterOf(cfg);
   const d = adapter.detect(cfg);
-  const t = adapter.tokenFor ? adapter.tokenFor(cfg, b.timeoutSeconds) : { token: adapter.token(cfg) ?? "" };
+  const t = adapter.tokenFor ? adapter.tokenFor(cfg, capOf(b)) : { token: adapter.token(cfg) ?? "" };
   if ("problem" in t) throw new Error(t.problem);
   const token = t.token;
   if (!d.bin || !token) throw new Error(`${adapter.id} binary or login missing`);

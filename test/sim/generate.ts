@@ -3,7 +3,7 @@
 import type { ItemKey, WaitKind } from "../../src/item/contract.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { Command } from "../../src/commands/contract.ts";
-import type { Scenario, SimWorld } from "./contract.ts";
+import type { Scenario, SimEnd, SimWorld } from "./contract.ts";
 import { sim, SIM_CHECK, SIM_MENTION } from "./world.ts";
 
 const MIN = 60_000;
@@ -42,7 +42,7 @@ export type Move =
   | { kind: "command"; item: number; by: string; text: string }
   | { kind: "author-comment"; item: number }
   | { kind: "draft"; item: number; draft: boolean }
-  | { kind: "outcome"; item: number; task: TaskKind; end: SessionReport | InfraLayer }
+  | { kind: "outcome"; item: number; task: TaskKind; end: SimEnd }
   | { kind: "runner"; login: string; online: boolean }
   | { kind: "pod"; pool: "workspace" | "build"; ready: boolean }
   | { kind: "pod-fail"; pool: "workspace" | "build"; layer: InfraLayer }
@@ -96,7 +96,7 @@ const ISSUE_COMMANDS = ["implement", "implement and merge", "review", "hold", "r
 const TASKS: readonly TaskKind[] = ["review", "fix", "ci-fix", "conflict", "implement", "do"];
 const LAYERS: readonly InfraLayer[] = ["workspace", "pod", "runner", "call", "github", "network", "lint"];
 
-function randomEnd(r: Rng, task: TaskKind): SessionReport | InfraLayer {
+function randomEnd(r: Rng, task: TaskKind): SimEnd {
   if (r.chance(0.15)) return r.pick(LAYERS);
   const x = r.float();
   if (task === "review") {
@@ -114,6 +114,9 @@ function randomEnd(r: Rng, task: TaskKind): SessionReport | InfraLayer {
   if (x < 0.7) return { outcome: "nothing-to-do", summary: "Nothing to change.", ...(task === "ci-fix" && r.chance(0.5) ? { notThePrs: true } : {}) };
   if (x < 0.8) return { outcome: "needs-decision", summary: "Asks.", question: { kind: r.chance(0.5) ? "decision" : "author-work", text: "Which way?", recommendation: [{ word: "yes" }], options: [] } };
   if (x < 0.85) return { outcome: "failed", summary: "Needs a protected file.", cannot: { rule: "protected-file", detail: ".github/workflows/ci.yml" } };
+  // Long session work, read from the same draw: one cap stop and the rest done from the workspace; two cap stops at the head
+  // (a failed try); a stall and then the work.
+  if (x >= 0.94) return x < 0.96 ? { minutes: 200 } : x < 0.98 ? { minutes: 420 } : { minutes: 30, stalls: 1 };
   return { outcome: "failed", summary: "The change did not build." };
 }
 
@@ -202,6 +205,12 @@ export function randomHistory(seed: number, o: { moves?: number; fork?: boolean;
     items.push(await w.github.openPr({ repo: HISTORY_REPO, author: AUTHOR, fork: o.fork ?? r.chance(0.2) }));
     if (o.conflicting) await w.github.mergeable(items[0]!, "conflicting");
     if (o.approved) await applyMove(w, items, { kind: "command", item: 0, by: HISTORY_MAINTAINERS[0], text: "merge" });
+    // A fifth of the other histories start with a review whose session works past the cap: it is stopped there and goes on
+    // from its workspace (design 3.5). Chosen by the seed, so the random moves stay the same.
+    else if (seed % 5 === 1) {
+      w.runners.script(items[0]!, "review", [{ minutes: 200 }]);
+      await applyMove(w, items, { kind: "command", item: 0, by: HISTORY_MAINTAINERS[0], text: "review and merge" });
+    }
     if (withIssue) items.push(await w.github.openIssue({ repo: HISTORY_REPO, author: AUTHOR }));
   } }];
   let at = MIN;

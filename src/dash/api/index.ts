@@ -275,6 +275,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/:repo/guidance", prompts.saveGuidance),
     post("/api/repos/:repo/guidance/check", prompts.checkGuidance),
     post("/api/repos/:repo/guidance/rollback", prompts.rollbackGuidance),
+    // A run's whole live transcript (up to LIVE_RUN_MAX) spends the expensive-GET budget; a read on from a cursor does not.
+    heavy(get("/api/agents/:id/transcript", agents.runTranscript), (q) => !Number(q.get("after"))),
     // A transcript is read from the store and inflated (up to RAW_MAX): each read spends the expensive-GET budget.
     heavy({ method: "GET", pattern: "/api/agents/:id/transcripts/:tid", external: true, handler: ok(agents.transcript) }),
     heavy({ method: "GET", pattern: "/api/agents/:id/transcripts/:tid/download", external: true, handler: agents.transcriptDownload }),

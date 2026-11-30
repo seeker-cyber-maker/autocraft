@@ -1214,6 +1214,13 @@ async function sync(args: string[]): Promise<void> {
           if (n) console.log(`activity: ${n} items read, ${client.remaining} points left`);
         }, stuck);
       }
+      // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts).
+      if (chores) {
+        await chore("deps", async () => {
+          const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
+          if (n) console.log(`deps: ${n} PR heads read, ${client.remaining} points left`);
+        }, stuck);
+      }
       if (pollsMainCi) await chore("main-ci", () => mainCi.run(), stuck);
       // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
       if (chores) await chore("releases", async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)), stuck);

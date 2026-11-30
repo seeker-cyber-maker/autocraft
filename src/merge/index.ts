@@ -6,7 +6,7 @@ import { gitFreshness, type FreshnessRead } from "./fresh.ts";
 import type { MergeCall, MergeEvent } from "./adapter.ts";
 import type { MergePick, MergeSource } from "./source.ts";
 import { BEHIND_REFUSAL, ciAllows, STALE_CI_REFUSAL, UP_TO_DATE_REFUSAL } from "../core/rules.ts";
-import { DRAFT_REFUSAL, requiredAccepted } from "./safe-merge.ts";
+import { DRAFT_REFUSAL, requiredOf } from "./safe-merge.ts";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ciAt, mainMark, type CiState } from "./ci-state.ts";
@@ -284,10 +284,9 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
    * Checks GitHub requires that fail only where the default branch fails (excused) block the merge until they pass there: the refusal
    * is judged against the default branch, as a CI refusal, and ends on its CI event.
    */
-  const commandEnds = async (e: MergePick, why: string, reason: string, targets: readonly FailingTest[] | null): Promise<Ends> => {
+  const commandEnds = async (e: MergePick, why: string, required: string[] | null, reason: string, targets: readonly FailingTest[] | null): Promise<Ends> => {
     if (PERSON_REFUSAL.test(why)) return { canClear: false };
     if (STATE_REFUSAL.test(why)) {
-      const required = requiredAccepted(why);
       if (!required) return {};
       const { excused } = await allowedFailures(db, repo, { number: e.number, head: e.head, targets });
       return required.every((n) => excused.includes(n)) ? { main: mainMark((await loadLatestMainHeads(db, [repo])).get(repo)), required } : {};
@@ -420,7 +419,7 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
           if ((upToDate ?? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef)) !== false) { await refuse(e, method, BEHIND_REFUSAL, { stale: true }); continue; }
         }
         const reason = `${d.mergeCommand}: ${why}${await commandNote(db, repo, d.mergeCommand, { number: e.number, head: e.head, targets })}`;
-        await refuse(e, method, reason, await commandEnds(e, why, reason, targets));
+        await refuse(e, method, reason, await commandEnds(e, why, requiredOf(r.stdout), reason, targets));
         continue;
       }
       // The attempt row, the mirror's merged state and the `merged` stage row are written together. The merge already happened on

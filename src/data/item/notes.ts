@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import type { ItemKey } from "../../item/contract.ts";
+import type { ItemEvent, ItemKey } from "../../item/contract.ts";
 import { isWrite, loadPermissions, permKey } from "../access/permissions.ts";
 import { loadAccess } from "../access/roles.ts";
 import { loadVisibilityInputs } from "../views/visibility.ts";
@@ -64,12 +64,17 @@ export async function noteAudience(db: Db, repo: string, logins: readonly string
 export async function noteParticipants(db: Db, item: ItemKey): Promise<string[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_notes").select(["from_login", "to_login"]).where("repo", "=", item.repo).where("number", "=", item.number));
-  const logins = [...new Set(rows.flatMap((r) => [r.from_login, r.to_login]).map((l) => l.toLowerCase()))];
-  if (!logins.length) return [];
-  const [users, perms] = await Promise.all([loadAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo: item.repo })))]);
-  return logins.flatMap((l) => {
+  return await withWriteAccess(db, item.repo, rows.flatMap((r) => [r.from_login, r.to_login]));
+}
+
+/** Of `logins`, those of dashboard users above viewer with write access to `repo` (as stored), by their own spelling. 2 statements. */
+export async function withWriteAccess(db: Db, repo: string, logins: readonly string[]): Promise<string[]> {
+  const lower = [...new Set(logins.map((l) => l.toLowerCase()))];
+  if (!lower.length) return [];
+  const [users, perms] = await Promise.all([loadAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
+  return lower.flatMap((l) => {
     const user = users.get(l);
-    return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, item.repo))?.permission) ? [user.login] : [];
+    return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, repo))?.permission) ? [user.login] : [];
   });
 }
 
@@ -99,11 +104,69 @@ export async function unrepliedMessages(db: Db, o: { since: string; before: stri
   return out;
 }
 
+/** The `message` event stored under `key` on the item, as it was sent; null when there is none. */
+export async function loadMessage(db: Db, item: ItemKey, key: string): Promise<Extract<ItemEvent, { kind: "message" }> | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select(["data"])
+    .where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", key).where("kind", "=", "message"));
+  if (!r) return null;
+  try {
+    const e = (typeof r.data === "string" ? JSON.parse(r.data) : r.data) as Extract<ItemEvent, { kind: "message" }> | null;
+    return e && e.kind === "message" && typeof e.text === "string" && e.by ? { ...e, item, key } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The text field of an event's data, or null. */
 function textOf(data: unknown): string | null {
   try {
     const v = (typeof data === "string" ? JSON.parse(data) : data) as { text?: unknown } | null;
     return typeof v?.text === "string" ? v.text : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Part of a deletion request by Discord user id: removes the sender's keyed hash (`author`) from the message and reply events
+ * that carry it (MessageEvent.replyAuthor, ReplyEvent.replyTo.follow.author) and from reply effects, sent or not. Returns how
+ * many rows changed. The hash is base64url, whose `_` LIKE reads as any character: the match is checked again on the parsed row.
+ */
+export async function forgetReplyAuthor(db: Db, author: string): Promise<number> {
+  if (!author) return 0;
+  const q = queryDb(db);
+  const like = `%${author}%`;
+  const strip = (v: unknown): boolean => {
+    const e = v as { replyAuthor?: unknown; replyTo?: { follow?: { author?: unknown } }; follow?: { author?: unknown } } | null;
+    let changed = false;
+    if (e?.replyAuthor === author) { delete e.replyAuthor; changed = true; }
+    for (const f of [e?.replyTo?.follow, e?.follow]) if (f?.author === author) { delete f.author; changed = true; }
+    return changed;
+  };
+  return await db.write(async () => {
+    let n = 0;
+    const events = await q.all(q.k.selectFrom("item_events").select(["id", "data"]).where("kind", "in", ["message", "reply"]).where("data", "like", like));
+    for (const r of events) {
+      const data = parseJson(r.data);
+      if (!strip(data)) continue;
+      await q.run(q.k.updateTable("main.item_events").set({ data: JSON.stringify(data) }).where("id", "=", r.id));
+      n++;
+    }
+    const effects = await q.all(q.k.selectFrom("effects").select(["id", "payload"]).where("kind", "=", "reply").where("payload", "like", like));
+    for (const r of effects) {
+      const payload = parseJson(r.payload);
+      if (!strip(payload)) continue;
+      await q.run(q.k.updateTable("main.effects").set({ payload: JSON.stringify(payload) }).where("id", "=", r.id));
+      n++;
+    }
+    return n;
+  });
+}
+
+function parseJson(text: unknown): unknown {
+  try {
+    return typeof text === "string" ? JSON.parse(text) : text;
   } catch {
     return null;
   }

@@ -40,7 +40,7 @@ export type ItemFilter = {
 };
 
 /** A pr_checks row; `merge_state` is absent where a writer has no reading of it (stored as null). */
-export type PrChecksRow = Omit<Selectable<DB["pr_checks"]>, "merge_state"> & { merge_state?: string | null };
+export type PrChecksRow = Omit<Selectable<DB["pr_checks"]>, "merge_state" | "rerun_at"> & { merge_state?: string | null; rerun_at?: string | null };
 /** A checks row whose `checks` text is null when the loader was asked to read it only for a failing PR and `overall` is not "failure". */
 export type PrChecksView = Omit<PrChecksRow, "checks"> & { checks: string | null };
 export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null };

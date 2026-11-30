@@ -44,6 +44,16 @@ export async function saveChecks(db: Db, rows: PrChecksRow[], at: string): Promi
   });
 }
 
+/**
+ * Records that the failed runs at `head` were rerun at `at`, on the PR's stored checks row while it is at that head (a row at
+ * another head reads differently at the next read anyway). The next read compares it with the time of the read before it
+ * (src/github/pr-checks.ts saveChecks). Inside the caller's write.
+ */
+export async function markChecksRerun(db: Db, item: { repo: string; number: number }, head: string, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("pr_checks").set({ rerun_at: at }).where("repo", "=", item.repo).where("number", "=", item.number).where("head_oid", "=", head));
+}
+
 /** Rows of a repo's most recent PR checks that tell whether it has CI. */
 const NO_CI_SAMPLE = 20;
 

@@ -955,6 +955,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   for_login TEXT COLLATE NOCASE,      -- the call runs on this user's own Task Runners only (a maintainer's conversation turn); follow-ups keep it
   own_lane INTEGER NOT NULL DEFAULT 0, -- 1 while leased on the Task Runner's own lane (Claim.ownLane): counts toward no slot or Max calls at once
   bound_slot INTEGER NOT NULL DEFAULT 0, -- 1: a call bound to for_login that runs in one of that user's Task Runner slots (counts toward Max calls at once), never in the own lane
+  lane TEXT,                          -- 'interactive': the call runs on its user's Interactive slots (CallLane); NULL: the ordinary slots
   released_by TEXT COLLATE NOCASE, released_at INTEGER, -- the last helper that gave the lease back: not offered that login again for a while
   release_wait_ms INTEGER,            -- how long that give-back keeps the call from released_by's runners; NULL: RELEASE_SKIP_MS (src/remote/calls.ts)
   setup_retries INTEGER NOT NULL DEFAULT 0, -- give-backs after a local setup failure that got the short wait (SETUP_RETRY_MS): at most max_attempts
@@ -1068,6 +1069,21 @@ CREATE TABLE IF NOT EXISTS agent_run_transcripts (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_run_transcripts_run ON agent_run_transcripts(run_id, id);
+
+-- Live events of a running model call (ROUTES.live), in the batches the Task Runner sent them, cleaned like a stored
+-- transcript's lines. The call's stored transcript replaces them; rows of a run that never got one go after a week.
+CREATE TABLE IF NOT EXISTS live_transcript_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  call_id INTEGER NOT NULL,
+  lines TEXT NOT NULL,                -- JSONL, one {at, event} per line
+  events INTEGER NOT NULL,
+  omitted INTEGER NOT NULL DEFAULT 0, -- events left out before this batch (by the Task Runner, or past the per-run cap)
+  bytes INTEGER NOT NULL,
+  at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS live_transcript_chunks_run ON live_transcript_chunks(run_id, id);
+CREATE INDEX IF NOT EXISTS live_transcript_chunks_at ON live_transcript_chunks(at_ms);
 
 -- Transcripts a Task Runner may still send (ROUTES.transcript) for an attempt it has just submitted, by the lease secret's
 -- hash: the upload takes its row, and rows past `until_ms` are dropped on the next insert.
@@ -3529,8 +3545,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
   ended_at TEXT,
   end_kind TEXT CHECK (end_kind IN ('outcome', 'infra')),
   outcome TEXT CHECK (outcome IN ('pushed', 'replied', 'nothing-to-do', 'needs-decision', 'failed')),
-  layer TEXT,                         -- end_kind infra: the InfraLayer that raised it; a failed outcome: 'harness' when AutoCraft's own step failed (FailedEnd.own)
+  layer TEXT,                         -- end_kind infra: the InfraLayer that raised it; 'harness' beside fault 'own' for AutoCraft's own fault
   error TEXT,                         -- end_kind infra: the error text; a failed outcome: FailedEnd.why
+  fault TEXT,                         -- 'own' when the run failed for AutoCraft's own fault (FaultEnd, FailedEnd.own); null otherwise
   end_data TEXT,                      -- end_kind outcome: JSON {why, result, cannot, pushedHead} of the RunEnd
   gate TEXT,                          -- JSON GateRecord[]: each gate pass, each step's result
   turns INTEGER NOT NULL DEFAULT 0,
@@ -3617,9 +3634,6 @@ CREATE TABLE IF NOT EXISTS item_event_inbox (
   next_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
   failed_at TEXT,
-  linked_head TEXT,
-  linked_body TEXT,
-  linked_at TEXT,
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS item_event_inbox_due ON item_event_inbox(next_at) WHERE failed_at IS NULL;
@@ -3638,6 +3652,41 @@ CREATE TABLE IF NOT EXISTS item_notes (
 );
 CREATE INDEX IF NOT EXISTS item_notes_to ON item_notes(to_login, read_at);
 CREATE INDEX IF NOT EXISTS item_notes_item ON item_notes(repo, number);
+
+-- Where a PR's branch refused the default branch's merge from AutoCraft at a head (design 2.7 check 13), one row per head:
+-- why fork-workflows (the merge brings CI workflow changes to a branch on the author's fork, which GitHub lets no app push) |
+-- push-denied (GitHub refuses AutoCraft's pushes to a fork's branch for good, or the fork allows no edits by maintainers);
+-- detail says what was refused; task_id: the task that found it. The item facts read it as the PR's landing (src/data/landing).
+CREATE TABLE IF NOT EXISTS landing_refusals (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  why TEXT NOT NULL CHECK (why IN ('fork-workflows', 'push-denied')),
+  detail TEXT NOT NULL,
+  task_id INTEGER,
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, number, head)
+) WITHOUT ROWID;
+
+-- The conflict resolutions AutoCraft made on its own side for a merge batch (design 4.2): for PR (repo, number) at head, the
+-- merge of the default branch at base. commit_sha: the resolved merge commit (parents head and base), on AutoCraft's branch
+-- `branch` of `remote` (owner/name) and kept in AutoCraft's clone; null when the default branch merged cleanly, so the batch
+-- merges the head as it is. task_id: the conflict task that made it, one row per task. The newest row at a head is the one a
+-- batch takes.
+CREATE TABLE IF NOT EXISTS resolutions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  base TEXT NOT NULL,
+  commit_sha TEXT,
+  remote TEXT,
+  branch TEXT,
+  task_id INTEGER,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
+CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
 
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.
@@ -3673,10 +3722,10 @@ CREATE TABLE IF NOT EXISTS repo_deps (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS repo_deps_upstream ON repo_deps(upstream);
 
--- The manifests of a PR's head, read when the head moves: head the head last read (null: none yet), ecosystems JSON string[],
--- pins JSON DepPin[] (every GitHub repo, tracked or not). A failed read keeps the last good one and records fail_head (the
--- head that failed), fails (failed reads of it in a row), failed_since and failed_at; note says why. linked_head, linked_body
--- (a hash of the PR's text) and linked_at: when the item's links were last brought up to date (src/deps/links.ts).
+-- The manifests of a PR's head, read by the mirror's sync when the head moves (src/deps/links.ts): head the head last read
+-- (null: none yet), ecosystems JSON string[], pins JSON DepPin[] (every GitHub repo, tracked or not). A failed read keeps the
+-- last good one and records fail_head (the head that failed), fails (failed reads of it in a row), failed_since and
+-- failed_at; note says why.
 CREATE TABLE IF NOT EXISTS pr_deps (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
@@ -3689,26 +3738,20 @@ CREATE TABLE IF NOT EXISTS pr_deps (
   fails INTEGER NOT NULL DEFAULT 0,
   failed_since TEXT,
   failed_at TEXT,
-  linked_head TEXT,
-  linked_body TEXT,
-  linked_at TEXT,
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 
--- Item-to-item relations: the item (repo, number) waits on (on_repo, on_number) until that one merges or closes.
--- source: manifest (the PR head pins a commit or branch of the other PR; head and pin say which) | body (the PR's text says it
--- depends on the other) | command (an autorepin a person asked for; task_id is its task, the relation holds while it is live)
--- | ignored (a person said the item goes on without its link to the other; no relation: it keeps the text link out, and a
--- pin while the PR's head is `head`).
+-- Item-to-item relations the mirror found (src/deps/links.ts): the item (repo, number) waits on (on_repo, on_number) until
+-- that one merges or closes. source: manifest (the PR head pins a commit or branch of the other PR; head and pin say which) |
+-- body (the PR's text says it depends on the other). A person's `ignore` is kept on the item's row (item_state.ignored).
 CREATE TABLE IF NOT EXISTS item_links (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   on_repo TEXT NOT NULL,
   on_number INTEGER NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('manifest', 'body', 'command', 'ignored')),
+  source TEXT NOT NULL CHECK (source IN ('manifest', 'body')),
   head TEXT,
   pin TEXT,
-  task_id INTEGER,
   at TEXT NOT NULL,
   PRIMARY KEY (repo, number, on_repo, on_number, source)
 ) WITHOUT ROWID;

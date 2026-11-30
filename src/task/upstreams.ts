@@ -6,6 +6,7 @@
 // history between them: the branch is fetched back to the oldest pin's commit time (shallow-since), or UPSTREAM_DEPTH commits
 // when no pin was fetched. A clone that fails never fails the task: the session is told what it holds. A seed whose clones
 // already hold every pin and the heads AutoCraft last polled runs no pod.
+import { UPSTREAM_CLONE_TOOL } from "../build/workspace-tools.ts";
 import { loadEnvs, addWorkspaceCalls, loadToolCalls, markCalls, type WorkspaceRow } from "../data/build/index.ts";
 import { loadRepoDeps } from "../data/deps/index.ts";
 import { loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
@@ -17,7 +18,7 @@ import { FETCH_LIMIT_SEC } from "../build/workspace-pods.ts";
 import { CALL_GRACE_MS, MAX_CALL_OUTPUT } from "../build/workspaces.ts";
 import { slugsOf } from "../deps/policy.ts";
 import type { DepPin } from "../deps/reader.ts";
-import { parseBranch } from "./kinds/repin-manifest.ts";
+import { parseBranch } from "../github/branch-name.ts";
 import type { WorkspaceEnv } from "./workspace.ts";
 
 export const UPSTREAM_DIR = "/work/deps";
@@ -159,7 +160,7 @@ const readJson = <T>(text: string | null): Partial<T> => {
  * same specs, ended done, and found every pin and, per upstream, the head AutoCraft last polled on its default branch.
  */
 async function alreadyHeld(env: WorkspaceEnv, w: WorkspaceRow, specs: readonly UpstreamSpec[]): Promise<Map<string, UpstreamFound> | null> {
-  const last = (await loadToolCalls(env.db, w.id, { tool: "seed" })).filter((c) => "upstreams" in readJson<CloneArgs>(c.args)).at(-1);
+  const last = (await loadToolCalls(env.db, w.id, { tool: UPSTREAM_CLONE_TOOL })).at(-1);
   if (last?.state !== "done" || JSON.stringify(readJson<CloneArgs>(last.args).upstreams) !== JSON.stringify(specs)) return null;
   const found = readJson<CloneResult>(last.result).found ?? {};
   const heads = await loadLatestMainHeads(env.db, specs.map((x) => x.repo));
@@ -211,7 +212,7 @@ export async function cloneUpstreams(env: WorkspaceEnv, w: WorkspaceRow): Promis
     if (!s.crateMirror) return { upstreams, problem: "the workspace's environment has no crate mirror" };
     await env.stop?.();
     row = (await addWorkspaceCalls(db, [{
-      workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ upstreams: specs } satisfies CloneArgs), state: "running", result: null, created_at: iso(), started_at: iso(),
+      workspace_id: w.id, n: null, tool: UPSTREAM_CLONE_TOOL, args: JSON.stringify({ upstreams: specs } satisfies CloneArgs), state: "running", result: null, created_at: iso(), started_at: iso(),
       deadline_at: new Date(now() + FETCH_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
     }]))[0]!;
     const r = await runMirrorPod(db, env.api, w.id, row, upstreamCommand(specs), { now, stable: UPSTREAM_POD });

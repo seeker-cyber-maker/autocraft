@@ -9,6 +9,7 @@ import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
 import type { ItemKey } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
+import { ButtonLink } from "../../../ui/atoms/ButtonLink";
 import { GithubLinkButton } from "../../../ui/atoms/GithubButton";
 import { cn } from "../../../ui/cn";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
@@ -33,8 +34,6 @@ export type ItemPaneProps = {
 
 /** From this pane width the chat and the GitHub and Events dock sit side by side; under it they are tabs. */
 const SIDE_BY_SIDE = 760;
-
-const linkButton = "inline-flex h-11 items-center gap-1.5 rounded border border-line-strong bg-raised px-2.5 text-sm text-ink/80 hover:bg-ink/[0.06] hover:text-ink max-md:h-11 max-md:px-3";
 
 export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPaneProps) {
   const { repo, number } = item;
@@ -71,14 +70,14 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
           </Heading>
           <div className="flex shrink-0 items-center gap-1.5">
             {d && width > 0 && !narrow && !dockOpen && (
-              <button type="button" id="item-dock-reopen" onClick={() => setDockOpen(true)} className={linkButton}>
+              <ButtonLink id="item-dock-reopen" onClick={() => setDockOpen(true)}>
                 <SidebarSimpleIcon aria-hidden className="-scale-x-100" /><span className="max-xl:sr-only">{t("GitHub and Events")}</span>
-              </button>
+              </ButtonLink>
             )}
             {url && <GithubLinkButton href={url} />}
-            {!phone && mode === "split" && <Link to={fullHref} className={linkButton} aria-label={t("Full page")} title={t("Full page (o)")}><ArrowsOutSimpleIcon aria-hidden /><span className="max-xl:sr-only">{t("Full page")}</span></Link>}
-            {!phone && mode === "full" && <Link to={listHref} className={linkButton}><SidebarSimpleIcon aria-hidden />{t("Show list")}</Link>}
-            {mode === "split" && <Link to={listHref} onClick={close} className={cn(linkButton, "px-2")} aria-label={t("Close")} title={t("Close (Esc)")}><XIcon aria-hidden /></Link>}
+            {!phone && mode === "split" && <ButtonLink to={fullHref} aria-label={t("Full page")} title={t("Full page (o)")}><ArrowsOutSimpleIcon aria-hidden /><span className="max-xl:sr-only">{t("Full page")}</span></ButtonLink>}
+            {!phone && mode === "full" && <ButtonLink to={listHref}><SidebarSimpleIcon aria-hidden />{t("Show list")}</ButtonLink>}
+            {mode === "split" && <ButtonLink to={listHref} onClick={close} className="px-2" aria-label={t("Close")} title={t("Close (Esc)")}><XIcon aria-hidden /></ButtonLink>}
           </div>
         </div>
         {d && <StateLine s={d} />}

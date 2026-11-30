@@ -9,7 +9,8 @@
 // item), never on pipeline slots. The command must parse in full, name no item the text does not, and hold no word in a fix's
 // instructions that the text (or a plan part's title) does not; Jev's score of whether the text asks for exactly it decides as above.
 // When Haiku's reading does not run either, the caller proposes Jev's choice, and the next one too at READ_SECOND_SCORE or more
-// (Haiku's reading when Jev gave no answer). The text goes only into the calls, whose recorded texts are deleted when they end.
+// (Haiku's reading when Jev gave no answer); when no Task Runner was free for Haiku, the caller's reply gives that reason. The
+// text goes only into the calls, whose recorded texts are deleted when they end.
 // run-text.ts runs readings for the workflow core; src/commands/request.ts for the item core.
 import { runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
@@ -61,8 +62,8 @@ export type ChooseAsk = { ask: ReadAsk; candidates: Candidate[] };
 /** What tests replace: Jev's choice, the translate call and Jev's score (each null: no answer). */
 export type ReadDeps = {
   choose?: (db: Db, ask: ChooseAsk) => Promise<Distribution | null>;
-  /** `ownOnly`: only the sender's own Task Runner may read it (a quiet item). */
-  translate?: (db: Db, ask: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }) => Promise<Translation | null>;
+  /** `ownOnly`: only the sender's own Task Runner may read it (a quiet item). `no-runner`: no Task Runner could take the call. */
+  translate?: (db: Db, ask: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }) => Promise<Translation | "no-runner" | null>;
   score?: (db: Db, ask: ScoreAsk) => Promise<number | null>;
 };
 
@@ -171,18 +172,19 @@ const reposOf = (a: ReadAsk): string[] => [...new Set([a.ref, ...a.items.map((i)
 
 /**
  * The sender's own Task Runner first; when it gives no answer, any Task Runner with a free Interactive slot, except for a quiet item
- * (`ownOnly`). A call no Task Runner can take is not made, so the sender does not wait out its queue time for nothing.
+ * (`ownOnly`). A call no Task Runner can take is not made, so the sender does not wait out its queue time for nothing: `no-runner`
+ * when no call was made.
  */
-async function translate(db: Db, a: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }): Promise<Translation | null> {
+async function translate(db: Db, a: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }): Promise<Translation | "no-runner" | null> {
   const wait = o.takeWaitMs ?? READ_TAKE_WAIT_MS;
   const repos = reposOf(a);
   const tier = (id: "command.read" | "interactive.command-read") => tierOfModel(CLAUDE_PROMPTS[id].models[0]!);
   try {
-    const own = await ownTaker(db, login, { prompt_id: "command.read", repos, tier: tier("command.read") })
-      ? await translateOn(db, "command.read", a, wait, login) : null;
-    if (own || o.ownOnly) return own;
-    return await interactiveTaker(db, { prompt_id: "interactive.command-read", repos, tier: tier("interactive.command-read") })
-      ? await translateOn(db, "interactive.command-read", a, wait) : null;
+    const ownTakes = await ownTaker(db, login, { prompt_id: "command.read", repos, tier: tier("command.read") });
+    const own = ownTakes ? await translateOn(db, "command.read", a, wait, login) : null;
+    if (own || o.ownOnly) return own ?? (ownTakes ? null : "no-runner");
+    if (!await interactiveTaker(db, { prompt_id: "interactive.command-read", repos, tier: tier("interactive.command-read") })) return ownTakes ? null : "no-runner";
+    return await translateOn(db, "interactive.command-read", a, wait);
   } finally {
     await removeRunTexts(db, { steps: [READ_STEP], finishedOnly: true }).catch(() => 0);
   }
@@ -244,17 +246,22 @@ async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<Reading
  */
 export type ReadContext = { ask: ReadAsk; quiet: boolean; choice: ChoiceItem[]; effects?: (cands: readonly Candidate[]) => ReadonlyMap<string, string>; /** The surface answers questions: `ask` is a choice. */ asks: boolean };
 
-/** readCommand over a context the caller loaded. */
-export async function readCommandWith(db: Db, login: string, read: ReadText, ctx: ReadContext): Promise<Reading | null> {
+/**
+ * readCommand over a context the caller loaded. `noRunner`: Jev's choice did not run and no Task Runner was free for Haiku, so
+ * the reading is Jev's unsure one, or none.
+ */
+export async function readCommandWith(db: Db, login: string, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; noRunner: boolean }> {
   const picked = await chosen(db, read, ctx);
-  if (picked === null || (picked && readingRuns(picked, read))) return picked;
+  if (picked === null || (picked && readingRuns(picked, read))) return { reading: picked, noRunner: false };
   const haiku = await translated(db, login, read, ctx.ask, ctx.quiet);
-  return picked && !(haiku && readingRuns(haiku, read)) ? picked : haiku;
+  if (haiku === "no-runner") return { reading: picked ?? null, noRunner: true };
+  return { reading: picked && !(haiku && readingRuns(haiku, read)) ? picked : haiku, noRunner: false };
 }
 
-/** Haiku's translation of the text, checked by the parser and scored by Jev; null when there is none. */
-async function translated(db: Db, login: string, read: ReadText, ask: ReadAsk, quiet: boolean): Promise<Reading | null> {
+/** Haiku's translation of the text, checked by the parser and scored by Jev; null when there is none, `no-runner` when no Task Runner could take it. */
+async function translated(db: Db, login: string, read: ReadText, ask: ReadAsk, quiet: boolean): Promise<Reading | "no-runner" | null> {
   const tr = await (read.deps?.translate ?? translate)(db, ask, login, { ownOnly: quiet, ...(read.takeWaitMs !== undefined && { takeWaitMs: read.takeWaitMs }) });
+  if (tr === "no-runner") return tr;
   if (!tr?.command) return null;
   if (readsAsk(tr.command)) {
     const p = await (read.deps?.score ?? score)(db, { message: ask.message, command: "ask" });

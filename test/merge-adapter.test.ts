@@ -10,6 +10,7 @@ import { AUTO_RULE, type FailingTest } from "../src/item/contract.ts";
 import { installFactsDeps, loadFacts } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
 import { releaseFailedBatch } from "../src/data/merge/index.ts";
+import { addResolution } from "../src/data/landing/index.ts";
 import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -257,8 +258,7 @@ test("a fork PR whose conflict AutoCraft resolved on its own side joins a batch 
   const w = await setup([5, 6]);
   const MAIN = "a".repeat(40), r5 = "e".repeat(40), r6 = "f".repeat(40);
   for (const [n, commit] of [[5, r5], [6, r6]] as const) {
-    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, result, created_at, ended_at)
-      VALUES ('app', ?, 'conflict', 1, '{"batchResolve":true}', ?, 'done', 'nothing-to-do', ?, ?, ?)`).run(n, `sha${n}`, JSON.stringify({ summary: "resolved", resolution: { commit, base: MAIN } }), T0, T0);
+    await addResolution(w.db, { repo: "app", number: n, head: `sha${n}` }, { commit, base: MAIN, taskId: null, at: T0 });
   }
   const base = w.gh.batchDeps();
   const made: string[][] = [];
@@ -287,8 +287,7 @@ test("a resolution the batch cannot fetch for a passing reason leaves the PR out
   const MAIN = "a".repeat(40), r5 = "e".repeat(40), r6 = "f".repeat(40);
   for (const [n, commit] of [[5, r5], [6, r6]] as const) {
     const resolution = { commit, base: MAIN, remote: "storytold/app", branch: `autocraft/resolved-${n}` };
-    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, result, created_at, ended_at)
-      VALUES ('app', ?, 'conflict', 1, '{"batchResolve":true}', ?, 'done', 'nothing-to-do', ?, ?, ?)`).run(n, `sha${n}`, JSON.stringify({ summary: "resolved", resolution }), T0, T0);
+    await addResolution(w.db, { repo: "app", number: n, head: `sha${n}` }, { ...resolution, taskId: null, at: T0 });
   }
   const base = w.gh.batchDeps();
   const exec: typeof base.exec = async (cmd, args, opts) => {

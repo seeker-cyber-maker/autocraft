@@ -20,6 +20,7 @@ import { quantity } from "./pods.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { inClusterApi } from "./kube-api.ts";
+import { gateConfig, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts";
 import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_INTERVAL_KEY, warmMinInterval, type WarmCoverage } from "./warm-queue.ts";
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { WorkspaceSession } from "./workspace-tools.ts";
@@ -44,6 +45,10 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs warm-repos [add|exclude|remove <owner/name>]   (repos the warm producer builds: every pipeline repo once a publish was trimmed; add and exclude override, remove undoes either)
        autocraft-server envs warm rebuild <owner/name>   (queue a warm build of the repo's current head now, even if it was built)
        autocraft-server envs warm-interval [<minutes>]   (least time between two warm builds of a repo)
+       autocraft-server envs gate-workflow [<owner>/<repo>/.github/workflows/<file>.yml | none]   (the reusable workflow a repo's CI calls:
+         a build takes its packages, env and extra checkouts from that call at the base commit; none: every build runs in the toolchain image)
+       autocraft-server envs ext-checkouts ['<json list>' | none]   (the gate's extra read-only checkouts; each entry
+         {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}; their order is part of the warm CI env hash)
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
        autocraft-server tasks list [--state S] [--env ID] [--repo NAME] [--limit N]
        autocraft-server tasks show <id>
@@ -239,6 +244,15 @@ async function envs(args: string[]): Promise<void> {
     if (rest.length > 1) die(USAGE);
     if (rest[0] !== undefined) await run(async () => await setWarmMinInterval(db, rest[0]!, "cli"));
     console.log(`${WARM_INTERVAL_KEY} ${await warmMinInterval(db)}`);
+  } else if (sub === "gate-workflow") {
+    if (rest.length > 1) die(USAGE);
+    const v = rest[0] !== undefined ? await run(async () => await setGateWorkflow(db, rest[0]!, "cli")) : (await gateConfig(db)).workflow;
+    console.log(`build_gate_workflow ${v ?? "none"}`);
+  } else if (sub === "ext-checkouts") {
+    if (rest.length > 1) die(USAGE);
+    const v = rest[0] !== undefined ? await run(async () => await setExtCheckouts(db, rest[0]!, "cli")) : (await gateConfig(db)).checkouts;
+    console.log(v.length ? "build_ext_checkouts" : "build_ext_checkouts none");
+    for (const c of v) console.log(JSON.stringify(c));
   } else if (sub === "rotate-key") {
     const { pos, opt } = options(rest, ["print"]);
     if (!pos[0]) die(USAGE);
@@ -556,7 +570,7 @@ async function workspace(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | caches", run: async (args: string[]) => await envs(args) },
+  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches", run: async (args: string[]) => await envs(args) },
   tasks: { summary: "build tasks: list | show <id> | cancel <id> | mem | sizes list|set|clear | enqueue-test", run: async (args: string[]) => await tasks(args) },
   workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id>", run: async (args: string[]) => await workspace(args) },
 };

@@ -146,14 +146,15 @@ export async function closedSince(db: Db, hourSince: string, hidden: HiddenRepos
 export type TaskStatRow = { kind: string; done: number; pushed: number; replied: number; nothing: number; needsDecision: number; failed: number; cancelled: number; infraFailures: number };
 
 /** Tasks created since `since` in `repos`, per kind and how they ended; `cost` is the cost of the runs of those tasks. */
-export async function taskStats(db: Db, repos: readonly string[], since: string): Promise<{ kinds: TaskStatRow[]; queued: number; running: number; cost: number }> {
-  if (!repos.length) return { kinds: [], queued: 0, running: 0, cost: 0 };
+/** `cost`: the reported costs of the runs since `since`; `costUnreported`: their turns that reported none. */
+export async function taskStats(db: Db, repos: readonly string[], since: string): Promise<{ kinds: TaskStatRow[]; queued: number; running: number; cost: number; costUnreported: number }> {
+  if (!repos.length) return { kinds: [], queued: 0, running: 0, cost: 0, costUnreported: 0 };
   const q = queryDb(db);
   const [rows, live, cost] = await db.together(() => Promise.all([
     q.all(q.k.selectFrom("tasks").select(["kind", "state", "outcome"]).select((eb) => [eb.fn.countAll<number>().as("n"), eb.fn.sum<number>("infra_failures").as("infra")])
       .where(kx.inList(db, "repo", [...repos])).where("created_at", ">=", since).groupBy(["kind", "state", "outcome"])),
     q.all(q.k.selectFrom("tasks").select("state").select((eb) => eb.fn.countAll<number>().as("n")).where(kx.inList(db, "repo", [...repos])).where("state", "in", ["queued", "running"]).groupBy("state")),
-    q.get(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select((eb) => eb.fn.sum<number>("r.cost").as("cost"))
+    q.get(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select((eb) => [eb.fn.sum<number>("r.cost").as("cost"), eb.fn.sum<number>("r.cost_unreported").as("unreported")])
       .where(kx.inList(db, "t.repo", [...repos])).where("r.claimed_at", ">=", since)),
   ]));
   const by = new Map<string, TaskStatRow>();
@@ -173,5 +174,5 @@ export async function taskStats(db: Db, repos: readonly string[], since: string)
     }
   }
   const count = (s: string) => Number(live.find((l) => l.state === s)?.n ?? 0);
-  return { kinds: [...by.values()].sort((a, b) => a.kind.localeCompare(b.kind)), queued: count("queued"), running: count("running"), cost: Number(cost?.cost ?? 0) };
+  return { kinds: [...by.values()].sort((a, b) => a.kind.localeCompare(b.kind)), queued: count("queued"), running: count("running"), cost: Number(cost?.cost ?? 0), costUnreported: Number(cost?.unreported ?? 0) };
 }

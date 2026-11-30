@@ -5,6 +5,7 @@ import type { Eb } from "../../db/kx.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ONLINE_MS } from "./types.ts";
+import { checkoutsOf } from "../../worker/ext-checkouts.ts";
 import type { BuildEnv, EnvHealth, EnvRecord, EnvTask, IdSource, Requires, SandboxEnv, TaskRecord, TaskResult, TaskState, TaskStep } from "./types.ts";
 
 export const parseJson = <T>(s: string | null | undefined, fallback: T): T => {
@@ -43,8 +44,16 @@ export function toTask(r: TaskDbRow): TaskRecord {
     claimedAt: r.claimed_at, startedAt: r.started_at, endedAt: r.ended_at, heartbeatAt: r.heartbeat_at, cancelRequestedAt: r.cancel_requested_at,
     results: parseJson<TaskResult[]>(r.results, []), summary: r.summary, logBytes: r.log_bytes, artifactBytes: r.artifact_bytes, hasPatch: !!Number(r.has_patch),
     warmKey: r.warm_key, warmRole: r.warm_role === "use" || r.warm_role === "build" ? r.warm_role : null, warmImage: r.warm_image, warmVersion: r.warm_version,
-    warmRev: r.warm_rev, sandbox: parseJson<SandboxEnv | null>(r.sandbox_env, null),
+    warmRev: r.warm_rev, sandbox: sandboxOf(r.sandbox_env),
   };
+}
+
+/** A stored task environment; one written before the checkouts were configured has their commits as fields of their own. */
+function sandboxOf(s: string | null): SandboxEnv | null {
+  const o = parseJson<Record<string, unknown> | null>(s, null);
+  if (!o || typeof o !== "object") return null;
+  const checkouts = checkoutsOf(o) ?? [];
+  return { image: String(o.image ?? ""), baseImage: String(o.baseImage ?? ""), packages: Array.isArray(o.packages) ? o.packages.filter((p): p is string => typeof p === "string") : [], checkouts: checkouts.map((c) => ({ repo: c.repo, ref: c.ref })) };
 }
 
 /** `col IN ids`: a JSON-bound list, or an id subquery from a fragment. */

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
-import { parseSafeMergeArgs, refuseView } from "../src/merge/safe-merge.ts";
+import { parseSafeMergeArgs, refusalLine, refuseView } from "../src/merge/safe-merge.ts";
 import type { CommandResult } from "../src/merge/index.ts";
 import { mainMark } from "../src/merge/ci-state.ts";
 import { loadFacts } from "../src/item/facts.ts";
@@ -48,8 +48,8 @@ test("a merge GitHub blocks on a required check red only where the default branc
   // The built-in merge command as GitHub answers it: BLOCKED, because branch protection requires the failing check.
   const blocked = async (_cmd: string, args: string[]): Promise<CommandResult> => {
     const a = parseSafeMergeArgs(args)!;
-    const why = refuseView({ state: "OPEN", isDraft: false, mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED", headRefOid: `sha${n}`, statusCheckRollup: [{ name: CHECK, status: "COMPLETED", conclusion: "FAILURE" }] }, a.allow, a.allowFailed);
-    return { code: 1, stdout: "", stderr: `safe-merge: REFUSED ${a.repo}#${a.pr}: ${why}` };
+    const r = refuseView({ state: "OPEN", isDraft: false, mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED", headRefOid: `sha${n}`, statusCheckRollup: [{ name: CHECK, status: "COMPLETED", conclusion: "FAILURE" }] }, a.allow, a.allowFailed)!;
+    return { code: 1, stdout: `${refusalLine(r)}\n`, stderr: `safe-merge: REFUSED ${a.repo}#${a.pr}: ${r.why}` };
   };
   const events: MergeEvent[] = [];
   await runQueue(w.db, "app", { id: 1, resumes: 0 }, { merge: { ...w.gh.mergeDeps(), run: blocked }, batch: w.gh.batchDeps(), log: () => {}, apply: async (e) => { events.push(e); } });

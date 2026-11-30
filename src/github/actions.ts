@@ -28,6 +28,13 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "pr-status-ping": "Commented",
   "fixissue-claim": "Commented",
   "fixissue-unclaim": "Deleted comment",
+  // The item core's writes (src/effects/writers.ts).
+  "core-comment": "Commented",
+  "core-comment-edit": "Edited comment",
+  "core-reply": "Replied",
+  "core-close-comment": "Commented before closing",
+  "core-followup": "Opened issue",
+  "core-ask-author": "Asked the author",
   "batch-push": "Pushed",
   "fixissue-push": "Pushed",
   "batch-pr": "Opened PR",

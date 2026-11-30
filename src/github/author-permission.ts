@@ -3,7 +3,7 @@
 import { PIPELINE_LOGIN_KEY } from "../core/rules.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "../task/review/diff.ts";
-import { sameRepo } from "./pushable.ts";
+import { isFork } from "./pushable.ts";
 import { setting } from "../data/control/index.ts";
 import { loadAuthorPermissions, loadItems, saveAuthorPermissions } from "../data/mirror/index.ts";
 import type { AuthorPermissionRow } from "../data/mirror/types.ts";
@@ -100,7 +100,7 @@ export const ghPermission: PermissionReader = async (repo, login) => {
  * have failed three times or for a day.
  */
 export async function ensureAuthorWrites(db: Db, repo: string, number: number, headRepo: string | null | undefined, read: PermissionReader = ghPermission): Promise<AuthorWrite> {
-  if (!sameRepo(headRepo, repo)) return "yes";
+  if (!headRepo || isFork({ repo, head_repo: headRepo })) return "yes";
   const r = await authorOf(db, repo, number);
   if (!r?.author) return "no";
   if (!writesByRole(await setting(db, PIPELINE_LOGIN_KEY), r)) {

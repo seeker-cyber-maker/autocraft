@@ -190,3 +190,36 @@ test("a permissions change on the owner's repos withdraws a cannot-push question
     await t.close();
   }
 });
+
+test("a PR text the mirror sees saying it depends on another tracked repo's PR links them, and the other PR, which nobody started, asks the dependant's people", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "a".repeat(40) } } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    await q.run(q.k.insertInto("main.tracked_repos").values({ name: "lib", added_by: "op", added_at: START, pipeline: 1 }));
+    await q.run(q.k.insertInto("main.repos").values({ name: "lib", owner: TEST_OWNER, default_branch: "main", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER })));
+    await reloadRepoOwners(db);
+    await q.run(q.k.insertInto("main.items").values({ repo: "lib", number: 7, kind: "pr", state: "OPEN", title: "PR 7", author: "someone", head_oid: "c".repeat(40), head_ref: "b7", head_repo: `${TEST_OWNER}/lib`, base_ref: "main", created_at: START, updated_at: START }));
+    await ensureItemRow(db, { repo: "lib", number: 7 }, "pr", START);
+    // The dependant's starter has write access to the upstream repo, so the question reaches their inbox.
+    await q.run(q.k.insertInto("main.access").values({ login: "maint", role: "maintainer" }).onConflict((oc) => oc.column("login").doNothing()));
+    await q.run(q.k.insertInto("main.repo_permissions").values({ login: "maint", repo: "lib", permission: "write", checked_at: START }));
+
+    const { emitMirrorChanges, mirrorBefore } = await import("../src/mirror-events.ts");
+    await db.write(async () => {
+      const before = await mirrorBefore(db, [key(1)]);
+      await q.run(q.k.updateTable("main.items").set({ body: "Depends on lib#7.", updated_at: at(1) }).where("repo", "=", "app").where("number", "=", 1));
+      await emitMirrorChanges(db, [key(1)], before);
+    });
+    const { loadLinks } = await import("../src/data/deps/index.ts");
+    assert.deepEqual((await loadLinks(db, [key(1)])).from.get("app#1")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}`), ["lib#7:body"]);
+    const lib7 = await loadItemRow(db, { repo: "lib", number: 7 });
+    assert.equal(lib7?.state, "asking", "the links-changed event reached the PR it depends on");
+    const asked = (await q.all(q.k.selectFrom("main.questions").select(["kind", "inbox"]).where("repo", "=", "lib").where("number", "=", 7)))[0];
+    assert.equal(asked?.kind, "recommendation");
+    assert.deepEqual(JSON.parse(asked!.inbox), ["maint"], "in the inbox of the dependant's starter, who may answer it");
+  } finally {
+    await t.close();
+  }
+});

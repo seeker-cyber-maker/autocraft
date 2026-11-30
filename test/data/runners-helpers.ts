@@ -1,4 +1,5 @@
 // Fixtures of the runners module's tests: a migrated database on each engine and runner rows seeded the way the app writes them.
+import { laneOfPrompt } from "../../src/data/runners/calls-shared.ts";
 import { test } from "node:test";
 import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
@@ -49,7 +50,7 @@ export async function seedCall(db: Db, o: { id?: number; state?: string; tier?: 
   const q = queryDb(db);
   const since = o.since ?? NOW - 60_000;
   return Number((await q.get(q.k.insertInto("main.remote_calls").values({
-    ...(o.id !== undefined && { id: o.id }), step: "classify", stage: 0, prompt_id: o.promptId ?? "classify.item", prompt_version: "1", tier: o.tier ?? "small", effort: "low", asked_model: "haiku",
+    ...(o.id !== undefined && { id: o.id }), step: "classify", stage: 0, prompt_id: o.promptId ?? "classify.item", lane: laneOfPrompt(o.promptId ?? ""), prompt_version: "1", tier: o.tier ?? "small", effort: "low", asked_model: "haiku",
     bundle: "{}", max_attempts: 3, timeout_ms: 600000, state: o.state ?? "queued", items: "[]", since, seen_at: NOW, queued_since: since, picked_by: o.pickedBy ?? null, pick_until: o.pickUntil ?? null,
     token_id: o.tokenId ?? null, user_login: o.userLogin ?? null, own_lane: o.ownLane ?? 0, ...(o.state === "leased" && { leased_at: NOW - 5000, heartbeat_at: NOW - 1000 }),
   }).returning("id")))!.id);

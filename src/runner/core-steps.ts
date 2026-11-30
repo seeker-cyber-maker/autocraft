@@ -24,7 +24,7 @@ import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
 import { HarnessFault } from "../task/session.ts";
-import { codeVersion, loadCoreHealth, recordFault, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
+import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
@@ -33,7 +33,8 @@ import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
+import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
+import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { loadRouteView, routeTasks } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -280,13 +281,11 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
-    // fault before it ran. An own fault ends on layer `harness`: listed on health, and the task waits for a deploy of new code
+    // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
     const message = e instanceof Error ? e.message : String(e);
-    const own = e instanceof HarnessFault;
-    if (own) await recordFault(db, { at: clock(), taskId: task.id, kind: task.kind, item: task.item, error: message }).catch(() => {});
-    end = own
-      ? { end: "infra", layer: "harness", error: `AutoCraft's own fault: ${message}` }
+    end = e instanceof HarnessFault
+      ? { end: "fault", error: `AutoCraft's own fault: ${message}` }
       : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
   } finally {
     executing.delete(run.id);
@@ -294,7 +293,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.outcome}`);
 }
 
 /**
@@ -524,15 +523,21 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
 }
 
-/** A message's reading has this long to reply before the sweep answers it as lost (src/commands/request.ts readLater). */
+/** A message's reading has this long to reply before the sweep looks at it (src/commands/request.ts readMessage). */
 const LOST_READING_MS = 10 * 60_000;
 /** How far back the sweep looks for messages without a reply. */
 const LOST_READING_WINDOW_MS = 24 * 60 * 60_000;
 
-/** Answers the messages whose reading was lost (the process reading them stopped), so none waits for a reply forever. */
+/**
+ * Answers the messages whose reading was lost, so none waits for a reply forever: no reply and no live `read` job (the job
+ * ended without one, or was never queued). A message whose job is queued or running is a pending reading and is left to it.
+ */
 async function answerLostMessages(db: Db, now: string): Promise<number> {
   const at = Date.parse(now);
-  const lost = await unrepliedMessages(db, { since: new Date(at - LOST_READING_WINDOW_MS).toISOString(), before: new Date(at - LOST_READING_MS).toISOString() });
+  const unreplied = await unrepliedMessages(db, { since: new Date(at - LOST_READING_WINDOW_MS).toISOString(), before: new Date(at - LOST_READING_MS).toISOString() });
+  if (!unreplied.length) return 0;
+  const pending = new Set((await loadLiveJobs(db)).filter((j) => j.step === READ_STEP).map((j) => readingOfParams(j.params)));
+  const lost = unreplied.filter((m) => !pending.has(m.key));
   if (!lost.length) return 0;
   // The reading may have applied the message before it stopped: then the reply says what ran, else nothing is claimed either way.
   const text = (ran: string | null): string => ran
@@ -540,6 +545,16 @@ async function answerLostMessages(db: Db, now: string): Promise<number> {
     : t("AutoCraft lost track of this message; check the history before sending it again.");
   await emit(db, ...lost.map((m): ItemEvent => ({ item: m.item, at: now, key: `reply:${m.key}`, kind: "reply", to: m.key, text: text(m.ran) })));
   return lost.length;
+}
+
+/** The message key a `read` job's params name, or null. */
+function readingOfParams(params: string): string | null {
+  try {
+    const m = (JSON.parse(params) as { message?: unknown }).message;
+    return typeof m === "string" ? `${MESSAGE_PREFIX}${m}` : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Queues the overdue notices of waiting items (src/item/notices.ts); a notice already queued under its key is not added again. */

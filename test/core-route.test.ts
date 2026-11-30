@@ -29,7 +29,7 @@ const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> =
 const row = (n: number, o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: n }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: by("mira"), approved: by("mira"),
   acceptedHead: "h", seenHead: "h", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null,
-  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: T, ...o,
+  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: T, ...o,
 });
 const auto = { started: by(AUTO_RULE), approved: by(AUTO_RULE) };
 const task = (id: number, kind: TaskKind, o: Partial<Task> = {}): Task => ({

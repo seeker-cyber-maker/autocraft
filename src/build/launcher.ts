@@ -130,6 +130,13 @@ const json = <T>(s: string | null, fallback: T): T => {
     return fallback;
   }
 };
+/** A run's stored source report with its image; one stored by an earlier release names its checkouts in fields of their own. */
+const keptOf = (s: string | null): Kept | null => {
+  const o = json<Record<string, unknown> | null>(s, null);
+  if (!o || typeof o !== "object" || typeof o.image !== "string") return null;
+  const r = parsePrepared(JSON.stringify({ ...o, ok: true }));
+  return r.ok ? { ...r.prepared, image: o.image } : null;
+};
 const minutes = (ms: number) => `${Math.max(1, Math.round(ms / 60_000))} min`;
 const statusOf = (pod: KPod, name: string): ContainerStatus | undefined =>
   [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].find((c) => c.name === name);
@@ -930,7 +937,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
   else if (stage >= FIRST_GROUP && stage < FIRST_GROUP + groups.length) {
     const index = stage - FIRST_GROUP;
     const g = groups[index]!;
-    const kept = json<Kept | null>(run.prepared, null);
+    const kept = keptOf(run.prepared);
     if (!kept) return lose(c, run, "The build pod run lost its source report");
     if (g.network === "mirror" && !c.s.crateMirror) return finish(c, run, run.failed ?? "a step needs the crate mirror, and this environment has none");
     let warm: WarmPod | undefined;
@@ -1005,9 +1012,9 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
 
 async function finish(c: EnvCtx, run: Run, failed: string | null): Promise<void> {
   const results = json<TaskResult[]>(run.results, []);
-  const kept = json<Kept | null>(run.prepared, null);
+  const kept = keptOf(run.prepared);
   const environment: SandboxEnv | undefined = kept
-    ? { image: kept.image, baseImage: kept.image, packages: kept.packages, craftFontsRef: kept.craftFontsRef, craftI18nRev: kept.craftI18nRev }
+    ? { image: kept.image, baseImage: kept.image, packages: kept.packages, checkouts: kept.checkouts.map((k) => ({ repo: k.repo, ref: k.ref })) }
     : undefined;
   const summary = failed ?? (results.length ? `${results.length} step${results.length === 1 ? "" : "s"} passed` : "no step ran");
   try {

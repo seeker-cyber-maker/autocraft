@@ -236,19 +236,19 @@ export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Prom
 }
 
 /**
- * The item core's grant to file an item's follow-up issue in `repo`, by guardCoreEffect's rule for the item; a quiet pull request
- * files none. A repo that is not the item's (a placement finding's upstream) takes the issue only when it is tracked, its switch
- * and the global switch let the pipeline's own writes through (guardRepo) and it has no quiet pull request; otherwise the grant
- * is the item's repo's, and the issue is filed there. The grant's `repo` is where it is filed.
+ * The item core's grant to file an item's follow-up issue in `repo`, the repo the follow-up's effect names (chosen by
+ * src/effects/followups.ts placementRepos), by guardCoreEffect's rule for the item; a quiet pull request files none. A repo
+ * that is not the item's (a placement finding's upstream) passes only while it is tracked, its switch and the global switch
+ * let the pipeline's own writes through (guardRepo) and it has no quiet pull request; otherwise the filing is refused.
  */
 export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo: string): Promise<GuardedRepo | Refused> {
   const g = await guardCoreEffect(db, ref, as);
   if ("refused" in g) return g;
   if ((await loadQuiet(db, [`${ref.repo}#${ref.number}`])).size) return { refused: `${ref.repo}#${ref.number}: a quiet pull request files no follow-up` };
   if (repo === ref.repo) return g.repo;
-  if (!(await loadTrackedRepos(db, [repo])).has(repo) || (await listQuietPrs(db, { repo })).size) return g.repo;
-  const there = await guardRepo(db, repo, "comment", "pipeline", as ?? undefined);
-  return "refused" in there ? g.repo : there;
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { refused: `${repo}: not a tracked repo, so ${ref.repo}#${ref.number}'s follow-up is not filed there` };
+  if ((await listQuietPrs(db, { repo })).size) return { refused: `${repo}: it has a quiet pull request, so ${ref.repo}#${ref.number}'s follow-up is not filed there` };
+  return await guardRepo(db, repo, "comment", "pipeline", as ?? undefined);
 }
 
 /** The item core's grant for a run write of a PR at `head` (fork-run approval, a rerun of failed jobs): guardCoreEffect's rule. */

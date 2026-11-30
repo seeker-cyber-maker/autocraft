@@ -1,40 +1,46 @@
 // request(): the one function every surface calls (design 7.3): identify and authorise the actor, read the text into
 // commands, apply them as events, return the confirmation line and the item view. Refuses with core-off while core_v2 is off.
+// It has no rule of its own for any surface: each caller declares what its surface does (RequestOptions), and `via` is only
+// recorded.
 //
-// Reading (design 6.3): `ask <question>` and `do <instructions>` first, then the parser for plain commands; text it cannot read
-// in full goes to Jev's choice, and Haiku reads what Jev is unsure of (read.ts readCommandWith). A reading runs only when Jev
-// scores it as exactly what the text asks; anything else runs nothing and the reply says what was understood. A command for
-// several items is applied to each separately. On an item with an open question the commands are its answer, unless they only
-// set the weight, park the item, take it over or ask about it.
+// Reading (design 6.3): what the text is without a model comes from classifyText (classify.ts): a note, `ask <question>` and
+// `do <instructions>`, the parser's plain commands, or text only a model can read. That text goes to Jev's choice, and Haiku
+// reads what Jev is unsure of (read.ts readCommandWith). A reading runs only when Jev scores it as exactly what the text asks;
+// anything else runs nothing and the reply says what was understood. A command for several items is applied to each
+// separately. On an item with an open question the commands are its answer, unless they only set the weight, park the item,
+// take it over or ask about it.
 //
-// On the dashboard nothing waits on a model: text that needs a reading is recorded on the item as a `message` at once and read
-// afterwards, while a Task Runner can read it (talk: the sender's own, else another user's Interactive slots); the reading's
-// result follows as a `reply` event on the item's live topic. With no runner that can read, free text is refused at once and
-// plain commands run as always. A dashboard message that starts with a person's @login is a note to them: shown on the item,
-// sent to them and put in their inbox, never run, and it needs no runner.
-import { randomUUID } from "node:crypto";
+// A surface that takes a late reply (`replyLater`) never waits on a model: text that needs a reading is recorded on each item
+// as a `message` at once, and a `read` job keyed by the message reads it (readMessage); its outcome is a `reply` event on each
+// item, and one reply for the whole message goes back to the surface's reply target. No surface refuses free text because no
+// Task Runner is connected: Jev reads first, and only a reading that needs Haiku with no Task Runner free ends as a proposal
+// that runs nothing, with that reason. On a surface that takes notes, a message that starts with a person's @login is a note
+// to them: shown on the item, sent to them and put in their inbox, never run, and it needs no runner.
+import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { canActMany, permKey, PERM_READ_TTL } from "../data/access/index.ts";
 import { loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
-import { addNotes, noteAudience, questionsOf, loadQuestion } from "../data/item/index.ts";
-import { countQueuedInteractive } from "../data/runners/index.ts";
+import { addNotes, eventApplied, loadMessage, saidEventOf, noteAudience, questionsOf, loadQuestion } from "../data/item/index.ts";
+import { enqueueJobs } from "../data/jobs/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { actRefusal } from "../github/identity.ts";
+import { mentionNames } from "../github/slugs.ts";
 import { ownedBy } from "../owners.ts";
 import { loadFacts } from "../item/facts.ts";
+import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
-import { loadRouteView, ownRunner, talkOf } from "../runner/core-route.ts";
+import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type RunnerFacts, type RunnerWhy, type Talk, type View } from "../item/contract.ts";
-import type { CommandPart, ItemRef, Parsed } from "./parsed.ts";
+import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
+import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
-import { askedQuestion, parse, withoutMention } from "./parse.ts";
+import { classifyText, type Classified } from "./classify.ts";
+import { parse, withoutMention } from "./parse.ts";
 import { readCommandWith, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import type { ReadItem } from "./read-ask.ts";
-import { noteRecipients } from "./note.ts";
 import { partsMatching } from "./parts.ts";
 
 /** The data request() reads and the reducer it hands events to; tests replace them. */
@@ -54,12 +60,24 @@ export type RequestStore = {
    * question on another user's Interactive slots unless the item is quiet; and why not.
    */
   ownRunner(db: Db, login: string, repo: string, form: "push" | "read-only", quiet: boolean): Promise<RunnerFacts>;
-  /** Whether a model can read the sender's message on the repo now (core-route.ts talkOf). */
-  talk(db: Db, login: string, repo: string, quiet: boolean): Promise<Talk>;
+  /** Whether a model can read the sender's message on the items now (core-route.ts talkFor). */
+  talk(db: Db, login: string, items: ItemKey[]): Promise<Talk>;
   /** Which of the people a note names it may reach on the repo (notes.ts noteAudience), and who it may not. */
   audience(db: Db, repo: string, logins: readonly string[], quiet: boolean): Promise<{ to: string[]; refused: string[] }>;
   /** Stores a note's rows, one per person it names. */
   note(db: Db, n: { item: ItemKey; from: string; to: readonly string[]; text: string; at: string }): Promise<void>;
+  /** Queues the `read` job of the message stored under `key`, on its first item. */
+  queueReading(db: Db, m: { item: ItemKey; key: string }): Promise<void>;
+  /** The message stored under `key` on the item, or null. */
+  message(db: Db, item: ItemKey, key: string): Promise<Extract<ItemEvent, { kind: "message" }> | null>;
+  /** Whether the item has an event under `key`. */
+  applied(db: Db, item: ItemKey, key: string): Promise<boolean>;
+  /** What the person's command or answer under `key` on the item came to (its line, whether it ran), or null when there is none. */
+  said(db: Db, item: ItemKey, key: string): Promise<{ line: string | null; ran: boolean } | null>;
+  /** Runs `fn` in one write transaction. */
+  write<T>(db: Db, fn: () => Promise<T>): Promise<T>;
+  /** The app's mention names, for a reading that runs without its surface. */
+  slug(db: Db): Promise<readonly string[]>;
 };
 
 export type RequestOptions = {
@@ -71,8 +89,22 @@ export type RequestOptions = {
   readers?: ReadDeps | false;
   now?: () => string;
   store?: Partial<RequestStore>;
-  /** Where a reading that runs after the request returned goes; by default it runs on its own and logs a failure. */
-  later?: (reading: Promise<void>) => void;
+  /**
+   * The surface shows a reply that comes after the request returned (the dashboard's item log, a Discord reply): text that needs
+   * a model reading is recorded at once and read by a `read` job. Without it the request waits for the reading.
+   */
+  replyLater?: boolean;
+  /** The surface takes notes: a text that starts with a person's @login is a note to them. */
+  notes?: boolean;
+  /** The text was written in an item's chat: text the parser reads as nothing that holds a question mark is a question to the model. */
+  chatItem?: boolean;
+  /**
+   * The sender waits for the outcome: a `do` whose runner route (taskRoute, as queuedHold reads it) cannot take it soon is refused
+   * at once instead of waiting on the item for a runner.
+   */
+  refuseWithoutRunner?: boolean;
+  /** The longest the request waits for a model reading (READ_WAIT_MS by default). */
+  readWaitMs?: number;
 };
 
 const refusalLines: Record<string, (login: string, repo: string) => string> = {
@@ -99,13 +131,22 @@ const STORE: RequestStore = {
   reduce: reduceItem,
   view,
   ownRunner: async (db, login, repo, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, repo, "do", form, { quiet }),
-  talk: async (db, login, repo, quiet) => {
-    const [v, ahead] = await Promise.all([loadRouteView(db, Date.now()), countQueuedInteractive(db)]);
-    return talkOf(v, login, repo, { quiet, ahead });
-  },
+  talk: talkFor,
   audience: noteAudience,
   note: addNotes,
+  queueReading: async (db, m) => {
+    await enqueueJobs(db, [{ step: READ_STEP, params: { repo: m.item.repo, number: m.item.number, message: m.key.slice(MESSAGE_PREFIX.length), lane: "approved" }, repo: m.item.repo, by: "core" }]);
+  },
+  message: loadMessage,
+  applied: eventApplied,
+  said: saidEventOf,
+  write: async (db, fn) => await db.write(fn),
+  slug: mentionNames,
 };
+
+/** The job step that reads a message (src/runner/steps.ts `read`), and the prefix of a message's event key before its id. */
+export const READ_STEP = "read";
+export const MESSAGE_PREFIX = "message:";
 
 /** Why a sender's change cannot run: it runs only on their own Task Runner (design 7.2). */
 const NO_CHANGE_LINES: Partial<Record<RunnerWhy, () => string>> = {
@@ -125,14 +166,8 @@ const noRunnerLine = (form: "push" | "read-only", why: RunnerWhy | undefined): s
   (why && (form === "push" ? NO_CHANGE_LINES : NO_ANSWER_LINES)[why]?.())
     ?? (form === "push" ? t("Nothing runs: changes run on your own Task Runner, and yours is not ready.") : t("Nothing runs: no Task Runner can answer questions here now."));
 const noReaderLine = (): string =>
-  t("Nothing runs: reading a message needs a Task Runner, and none can read yours now. Commands such as merge or hold run without one.");
+  t("Nothing runs: reading this message needs a Task Runner, and none was free to read it. Commands such as merge or hold run without one.");
 
-
-/**
- * Surfaces where the sender waits for the reply: a `do` their own Task Runner cannot take is refused at once. A GitHub comment's
- * `do` waits on the item for their runner instead, and the CLI is the operator's.
- */
-const LIVE_SURFACES: ReadonlySet<Request["via"]> = new Set(["dashboard", "discord", "agent"]);
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
 const sameItem = (a: ItemKey, b: ItemKey): boolean => a.repo === b.repo && a.number === b.number;
@@ -142,28 +177,6 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
   const [owner, name] = written.includes("/") ? written.split("/", 2) as [string, string] : [null, written];
   if (!tracked.has(name)) return null;
   return owner === null || ownedBy(name, owner) ? name : null;
-}
-
-/** `do <instructions>` (also `do: …`): free-form work that may push (design 7.2). */
-const DO_RE = /^do\b\s*:?\s*(\S[\s\S]*)$/i;
-
-/** What the text says without a model: a question, free-form work, the parser's commands, or what it could not read. */
-type Plain =
-  | { kind: "parsed"; parsed: Exclude<Parsed, { kind: "ambiguous" }>; items: ItemRef[] }
-  | { kind: "do"; instructions: string; form: "push" | "read-only" }
-  | { kind: "ambiguous"; parsed: Extract<Parsed, { kind: "ambiguous" }> };
-
-function readPlain(text: string, o: { slug?: string | readonly string[]; repo?: string; chat: boolean }): Plain {
-  const said = (o.slug ? withoutMention(text, o.slug) : text).trim();
-  const question = askedQuestion(said);
-  if (question !== null) return { kind: "do", instructions: question, form: "read-only" };
-  const free = DO_RE.exec(said);
-  if (free) return { kind: "do", instructions: free[1]!.trim(), form: "push" };
-  const parsed = parse(said, { ...(o.repo ? { repo: o.repo } : {}) });
-  if (parsed.kind !== "ambiguous") return { kind: "parsed", parsed, items: parsed.items ?? [] };
-  // In an item's chat, text the parser reads as nothing that holds a question mark is a question to the model.
-  if (o.chat && !parsed.understood && said.includes("?")) return { kind: "do", instructions: said, form: "read-only" };
-  return { kind: "ambiguous", parsed };
 }
 
 /**
@@ -233,7 +246,11 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
   };
 }
 
+
 type Target = { key: ItemKey; facts: Facts };
+
+const classifyOf = (text: string, o: RequestOptions, repo: string | undefined): Classified =>
+  classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), ...(repo ? { repo } : {}), chat: o.chatItem === true, notes: o.notes === true });
 
 /** The model reading of text the parser could not read, on the targets; null when no reader gave one in time. */
 async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
@@ -245,12 +262,15 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   const seen = targets.map((x) => readItemOf(x.facts, quiet.has(itemId(x.key))));
   const read: ReadText = {
     text: req.text, own: targets.map((x) => x.key), named: req.on === null && !req.items.length,
-    waitMs: req.via === "github" ? READ_BACKGROUND_WAIT_MS : READ_WAIT_MS, ...waits,
+    waitMs: o.readWaitMs ?? READ_WAIT_MS, ...waits,
     parse: { repo: targets[0]!.key.repo, ...(o.slug ? { slug: o.slug } : {}) }, ...(o.readers ? { deps: o.readers } : {}),
   };
   const ctx: ReadContext = { ask: { ref: refOf(targets[0]!.key), message: req.text, items: seen.map((x) => x.read) }, quiet: quiet.size > 0, choice: seen.map((x) => x.choice), asks: true };
-  const reading = await within(read.waitMs!, readCommandWith(db, req.actor.login, read, ctx));
-  if (!reading) return fallback;
+  const out = await within(read.waitMs!, readCommandWith(db, req.actor.login, read, ctx));
+  const reading = out?.reading ?? null;
+  // Jev was unsure and no Task Runner was free for Haiku: nothing runs, and the reply says why.
+  const noRunner = out?.noRunner === true;
+  if (!reading) return noRunner ? { kind: "ambiguous", understood: "", rest: req.text, reply: noReaderLine() } : fallback;
   const reader: Reader = reading.source;
   if (readingRuns(reading, read)) {
     if (reading.asks) return { kind: "commands", commands: [{ word: "do", instructions: req.text.trim(), form: "read-only" }], items: [], reader, score: reading.score };
@@ -260,7 +280,9 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
     }
   }
   const proposed = reading.asks ? `ask ${req.text.trim().slice(0, 200)}` : reading.command;
-  const reply = reading.also && reading.also !== proposed
+  const reply = noRunner
+    ? t("I read this as `{command}`, but no Task Runner was free to read it more closely. Nothing runs: send `{command}` to run it.", { command: proposed })
+    : reading.also && reading.also !== proposed
     ? t("I read this as `{command}`, or perhaps `{also}`. Nothing runs: send the one you mean.", { command: proposed, also: reading.also })
     : t("I read this as `{command}`. Nothing runs: send `{command}` to run it.", { command: proposed });
   return { kind: "ambiguous", understood: proposed, rest: req.text, reply };
@@ -282,7 +304,7 @@ export async function readText(db: Db, req: Request, o: RequestOptions = {}): Pr
 
 async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
   const repo = targets[0]?.key.repo ?? req.on?.repo;
-  const plain = readPlain(req.text, { ...(o.slug ? { slug: o.slug } : {}), ...(repo ? { repo } : {}), chat: req.via === "dashboard" && req.on !== null });
+  const plain = classifyOf(req.text, { ...o, notes: false }, repo);
   if (plain.kind === "do") return { kind: "commands", commands: [{ word: "do", instructions: plain.instructions, form: plain.form }], items: [], reader: "parser" };
   if (plain.kind === "parsed") {
     const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
@@ -315,6 +337,16 @@ async function questionRefusal(db: Db, s: RequestStore, req: Request, f: Facts, 
   return null;
 }
 
+/** The event key of what a person said: the surface's reply target when it has one (a replayed request applies once), else a new one. */
+const saidKey = (req: Request, fresh: string): string => (req.replyTo ? `request:${req.via}:${req.replyTo}` : `${fresh}:${randomUUID()}`);
+
+/**
+ * The id in a message's event key (a `read` job's `message` param, RUN_ID): derived from the surface's reply target when it has
+ * one, so a replayed message (a gateway resume, a restart, a second replica) is the same message; else a new one.
+ */
+const messageId = (req: Request): string =>
+  req.replyTo ? `m-${createHash("sha256").update(`${req.via}:${req.replyTo}`).digest("hex").slice(0, 40)}` : randomUUID();
+
 export async function request(db: Db, req: Request, o: RequestOptions = {}): Promise<RequestResult> {
   const s = { ...STORE, ...o.store };
   if (!await s.enabled(db)) return refused("core-off", t("AutoCraft's new core is not switched on yet."));
@@ -323,14 +355,12 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   const now = req.at ?? o.now?.() ?? new Date().toISOString();
   const by: By = { login, at: now, via: req.via };
 
-  // A note is written on one item, in the dashboard's chat; GitHub mentions are GitHub's own.
-  const to = req.via === "dashboard" ? noteRecipients(req.text, o.slug) : [];
-  if (to.length) return await noteOn(db, req, s, o, to, by);
+  const first = classifyOf(req.text, o, req.on?.repo);
+  if (first.kind === "note") return await noteOn(db, req, s, o, first.to, by);
 
   // The items: a list in the text, else the selected rows, else the item the text was written on.
   const tracked = await s.tracked(db);
-  const plain = readPlain(req.text, { ...(o.slug ? { slug: o.slug } : {}), ...(req.on ? { repo: req.on.repo } : {}), chat: false });
-  const written = plain.kind === "parsed" && plain.items.length ? plain.items : req.items.length ? req.items : req.on ? [req.on] : [];
+  const written = first.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on] : [];
   if (!written.length) return refused("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
   const results: ItemResult[] = [];
   const targets: Target[] = [];
@@ -339,7 +369,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
     if (targets.some((x) => sameItem(x.key, key)) || results.some((x) => sameItem(x.item, key))) continue;
     if (!repo) { results.push({ item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) }); continue; }
-    const no = req.via === "cli" ? null : await s.refusal(db, login, repo, o.canWrite);
+    const no = await s.refusal(db, login, repo, o.canWrite);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
     const facts = await s.facts(db, key, now);
     if (!facts) { results.push({ item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) }); continue; }
@@ -347,44 +377,89 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   }
   if (!targets.length) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
 
-  // The dashboard never waits on a model reading: it is read after the request returns, while a Task Runner can read it.
-  if (req.via === "dashboard" && o.readers !== false && readPlain(req.text, { ...(o.slug ? { slug: o.slug } : {}), repo: targets[0]!.key.repo, chat: req.on !== null }).kind === "ambiguous") {
-    const quiet = await s.quiet(db, targets.map((x) => x.key));
-    const talk = await s.talk(db, login, targets[0]!.key.repo, quiet.size > 0);
-    if (talk.state === "none") return refused("no-runner", noReaderLine());
-    const key = `message:${randomUUID()}`;
-    for (const x of targets) await s.reduce(db, { item: x.key, at: now, key, kind: "message", by, text: req.text });
-    const reading = readLater(db, req, s, o, targets, results, key);
-    if (o.later) o.later(reading);
-    else void reading.catch((e) => console.log(`request: the reading of ${key} failed: ${e instanceof Error ? e.message : String(e)}`));
+  // A surface that takes a late reply never waits on a model reading: the message is recorded now and its `read` job reads it.
+  if (o.replyLater && o.readers !== false && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous") {
+    const talk = await s.talk(db, login, targets.map((x) => x.key));
+    const key = `${MESSAGE_PREFIX}${messageId(req)}`;
+    const first = targets[0]!.key;
+    // The first item's message holds what the reading needs besides the text.
+    const needs = {
+      ...(targets.length > 1 ? { items: targets.map((x) => x.key) } : {}), ...(req.replyTo ? { replyTo: req.replyTo } : {}), ...(req.replyAuthor ? { replyAuthor: req.replyAuthor } : {}),
+      ...(req.questionId !== undefined ? { questionId: req.questionId } : {}), ...(req.head ? { head: req.head } : {}),
+    };
+    // The messages and their job in one write; a message recorded already (a replayed request) is not recorded or queued again.
+    await s.write(db, async () => {
+      if (await s.applied(db, first, key)) return;
+      for (const [i, x] of targets.entries()) await s.reduce(db, { item: x.key, at: now, key, kind: "message", by, text: req.text, ...(i === 0 ? needs : {}) });
+      await s.queueReading(db, { item: first, key });
+    });
     const line = talk.state === "busy"
       ? t("Waiting for a Task Runner to read this: {n} calls ahead of yours.", { n: talk.ahead ?? 0 })
       : t("Reading your message.");
-    return { kind: "waiting", key, talk, line };
+    return { kind: "waiting", said: key, talk, line };
   }
 
-  return await applyReading(db, req, s, targets, results, await readTargets(db, req, s, o, targets), now);
+  return await applyReading(db, req, by, s, o, targets, results, await readTargets(db, req, s, o, targets), now, saidKey(req, "said"));
 }
 
 /**
- * The reading of a dashboard message after the request returned: read with the longer waits nobody is held by, applied as the
- * request would have, and answered with a `reply` event to the message on each item. A reading that throws is answered too.
+ * The `read` job of a message (MessageEvent): reads it with the longer waits nobody is held by, applies it as request() would
+ * have, and answers with a `reply` event to the message on each item; the first item's reply carries every item's line to the
+ * surface's reply target, which gets one reply for the message. A reading that throws is answered too. A message answered
+ * already is not read again, and one whose reading applied before the job stopped (a `read:<key>` event) is answered with what
+ * it applied and not read again, so a job that resumes after a restart applies it once.
  */
-async function readLater(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], refusedItems: ItemResult[], key: string): Promise<void> {
-  let lines: Map<string, string>;
-  try {
-    const reading = await readTargets(db, req, s, o, targets, { waitMs: READ_BACKGROUND_WAIT_MS, takeWaitMs: READ_BACKGROUND_WAIT_MS - READ_TAKE_WAIT_MS });
-    // The items as they are once read: the reading took a while.
-    const now = o.now?.() ?? new Date().toISOString();
-    const fresh = await Promise.all(targets.map(async (x) => ({ key: x.key, facts: (await s.facts(db, x.key, now)) ?? x.facts })));
-    const r = await applyReading(db, req, s, fresh, [...refusedItems], reading, now);
-    lines = new Map(targets.map((x) => [itemId(x.key), r.kind === "applied" ? r.items.find((i) => sameItem(i.item, x.key))?.line ?? "" : r.line]));
-  } catch (e) {
-    console.log(`request: the reading of ${key} failed: ${e instanceof Error ? e.message : String(e)}`);
-    lines = new Map(targets.map((x) => [itemId(x.key), t("AutoCraft could not read this message. Nothing runs: send it again.")]));
+export async function readMessage(db: Db, m: { item: ItemKey; key: string }, o: RequestOptions = {}): Promise<string> {
+  const s = { ...STORE, ...o.store };
+  const msg = await s.message(db, m.item, m.key);
+  if (!msg) return `${m.key}: no such message`;
+  if (await s.applied(db, m.item, `reply:${m.key}`)) return `${m.key}: answered already`;
+  const items = msg.items?.length ? msg.items : [m.item];
+  const req: Request = {
+    actor: { login: msg.by.login, githubId: null }, on: items.length === 1 ? items[0]! : null, items, text: msg.text, via: msg.by.via as Surface,
+    ...(msg.replyTo ? { replyTo: msg.replyTo } : {}), ...(msg.questionId !== undefined ? { questionId: msg.questionId } : {}), ...(msg.head ? { head: msg.head } : {}),
+  };
+  const opts: RequestOptions = { ...o, slug: o.slug ?? await s.slug(db), refuseWithoutRunner: true, chatItem: false };
+  const now = o.now?.() ?? new Date().toISOString();
+  const targets: Target[] = [];
+  for (const key of items) {
+    const facts = await s.facts(db, key, now);
+    if (facts) targets.push({ key, facts });
+  }
+  const said = `read:${m.key}`;
+  let lines: ReplyLine[];
+  let command: string | undefined;
+  const before = await Promise.all(targets.map(async (x) => ({ item: x.key, was: await s.said(db, x.key, said) })));
+  if (before.some((x) => x.was)) {
+    // The reading applied before the job stopped: its events say what ran.
+    lines = before.map((x) => ({ item: x.item, line: x.was?.line ?? t("Nothing ran on {ref}.", { ref: refOf(x.item) }), ran: x.was?.ran === true }));
+  } else {
+    try {
+      const reading = await readTargets(db, req, s, opts, targets, { waitMs: READ_BACKGROUND_WAIT_MS, takeWaitMs: READ_BACKGROUND_WAIT_MS - READ_TAKE_WAIT_MS });
+      // The items as they are once read: the reading took a while.
+      const at = o.now?.() ?? new Date().toISOString();
+      const fresh = await Promise.all(targets.map(async (x) => ({ key: x.key, facts: (await s.facts(db, x.key, at)) ?? x.facts })));
+      const r = await applyReading(db, req, { ...msg.by, at }, s, opts, fresh, [], reading, at, said);
+      // A question is answered where it was asked: its reply follows nothing.
+      if (r.kind === "applied" && !r.reading.commands.every((c) => c.word === "do" && c.form === "read-only")) command = r.reading.commands.map((c) => c.word).join(", ");
+      lines = targets.map((x) => {
+        const one = r.kind === "applied" ? r.items.find((i) => sameItem(i.item, x.key)) : undefined;
+        return { item: x.key, line: (r.kind === "applied" ? one?.line : r.line) || t("Nothing runs."), ran: one?.ok === true };
+      });
+    } catch (e) {
+      console.log(`request: the reading of ${m.key} failed: ${e instanceof Error ? e.message : String(e)}`);
+      lines = targets.map((x) => ({ item: x.key, line: t("AutoCraft could not read this message. Nothing runs: send it again."), ran: false }));
+    }
   }
   const at = o.now?.() ?? new Date().toISOString();
-  for (const x of targets) await s.reduce(db, { item: x.key, at, key: `reply:${key}`, kind: "reply", to: key, text: lines.get(itemId(x.key)) || t("Nothing runs.") });
+  // One reply on the surface for the whole message, from the first item.
+  const replyTo = msg.replyTo
+    ? { via: msg.by.via, ref: msg.replyTo, items: lines, ...(command ? { follow: { login: msg.by.login, command, ...(msg.replyAuthor ? { author: msg.replyAuthor } : {}) } } : {}) }
+    : undefined;
+  for (const [i, x] of lines.entries()) {
+    await s.reduce(db, { item: x.item, at, key: `reply:${m.key}`, kind: "reply", to: m.key, text: x.line, ...(i === 0 && replyTo ? { replyTo } : {}) });
+  }
+  return `${m.key}: read on ${targets.length} item${targets.length === 1 ? "" : "s"}`;
 }
 
 /** A note on one item: stored for the people it names who may read the item (their inbox and a notice), shown in the item's history, never run. */
@@ -405,49 +480,58 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   const to = audience.to;
   if (!to.length) return refused("not-applicable", `${cannot} ${t("Nothing is sent.")}`);
   await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
-  await s.reduce(db, { item, at: by.at, key: req.replyTo ? `request:${req.via}:${req.replyTo}` : `note:${randomUUID()}`, kind: "note", by, text: req.text, to });
-  return { kind: "noted", to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: people(to) }), cannot].filter(Boolean).join(" ") };
+  const said = saidKey(req, "note");
+  await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to });
+  return { kind: "noted", said, to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: people(to) }), cannot].filter(Boolean).join(" ") };
 }
 
-/** Applies a reading to the targets, as request() does; `results` holds the items refused before the reading. */
-async function applyReading(db: Db, req: Request, s: RequestStore, targets: Target[], results: ItemResult[], reading: Reading, now: string): Promise<RequestResult> {
-  const login = req.actor.login;
-  const by: By = { login, at: now, via: req.via };
-  const eventKey = req.replyTo ? `request:${req.via}:${req.replyTo}` : undefined;
+/**
+ * Applies a reading to the targets, as request() does; `results` holds the items refused before the reading. `said` is the key
+ * of each item's command or answer event.
+ */
+async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, targets: Target[], results: ItemResult[], reading: Reading, now: string, said: string): Promise<RequestResult> {
+  const login = by.login;
   if (reading.kind === "ambiguous") {
     // An ambiguous answer runs nothing; it is kept in the history of the question it was meant for.
     for (const x of targets) {
       const q = x.facts.question?.state === "open" ? x.facts.question : null;
-      if (q) await s.reduce(db, { item: x.key, at: now, ...(eventKey ? { key: eventKey } : {}), kind: "answer", by, questionId: q.id, text: req.text, commands: null });
+      if (q) await s.reduce(db, { item: x.key, at: now, key: said, kind: "answer", by, questionId: q.id, text: req.text, commands: null });
     }
     return { kind: "ambiguous", reading, line: reading.reply };
   }
 
   const note = reading.reader === "parser" ? "" : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
   const asks = reading.commands.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
-  const quiet = asks.length && LIVE_SURFACES.has(req.via) ? await s.quiet(db, targets.map((x) => x.key)) : new Set<string>();
+  const checkRunner = asks.length > 0 && o.refuseWithoutRunner === true;
+  const quiet = checkRunner ? await s.quiet(db, targets.map((x) => x.key)) : new Set<string>();
   for (const { key, facts } of targets) {
     const row = facts.row;
     const no = await questionRefusal(db, s, req, facts, reading.commands);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
-    if (asks.length && LIVE_SURFACES.has(req.via)) {
-      // A question whose Interactive slots are all in use waits for one; a change waits for nothing but the sender's own runner.
+    if (checkRunner) {
+      // The route the task would wait on (queuedHold's): a question whose Interactive slots are all in use waits for one; a change
+      // waits for nothing but the sender's own runner.
       const form = asks.some((c) => c.form === "push") ? "push" : "read-only";
       const own = await s.ownRunner(db, login, key.repo, form, quiet.has(itemId(key)));
-      if (!own.ready && !(form === "read-only" && own.why === "busy")) { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, own.why) }); continue; }
+      const { route } = taskRoute({ kind: "do", requestedBy: by }, { ownRunners: { [login]: own }, runner: facts.runner ?? {} });
+      if (!route?.ready && route?.why !== "busy") { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) }); continue; }
     }
-    const ok = applicable(row, reading.commands, (facts.links?.waitsOn ?? []).map((l) => l.item));
+    const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
+    const ok = applicable(row, reading.commands, linked);
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;
     // The head the person saw is the one a start accepts; without the surface's, the head when the request arrived.
     const seen = facts.kind === "pr" ? req.head ?? head : null;
-    const applied = applyCommands(row, reading.commands, by, { question, head, seenHead: seen, live: facts.live, author: facts.github.author, ...(req.replyTo && req.via !== "github" ? { replyRef: req.replyTo } : {}) });
-    const base = { item: key, at: now, ...(eventKey ? { key: eventKey } : {}), ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands };
+    const applied = applyCommands(row, reading.commands, by, {
+      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))],
+      ...(req.replyTo ? { replyRef: req.replyTo } : {}),
+    });
+    const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands };
     await s.reduce(db, question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: question.id } : { ...base, kind: "command" });
     const v = await s.view(db, key);
     results.push(v ? { item: key, ok: true, commands: reading.commands, line: applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) });
   }
   if (!results.some((x) => x.ok)) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
-  return { kind: "applied", reading, items: results };
+  return { kind: "applied", said, reading, items: results };
 }

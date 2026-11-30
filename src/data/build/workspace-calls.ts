@@ -54,11 +54,25 @@ export async function markCalls(db: Db, rows: { id: number; where?: string[]; se
  * Starts the queued calls of the workspace that belong to the live lease of `callId`: one `UPDATE ... RETURNING`. The arguments
  * returned are the stored ones in full; the caller cuts the row's copy to its record size with `markCalls`.
  */
-export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number): Promise<{ id: number; tool: string; args: string }[]> {
+export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
   const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString() })
-    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).returning(["id", "tool", "args"])));
-  return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args })).sort((a, b) => a.id - b.id);
+    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).returning(["id", "tool", "args", "run_id"])));
+  return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
+}
+
+/** The shell calls of one model run in the workspace that the pod ran (they have a call number). 1 statement. */
+export async function loadRunShells(db: Db, workspaceId: number, runId: number): Promise<number[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select("id").where("workspace_id", "=", workspaceId).where("run_id", "=", runId)
+    .where("tool", "=", "shell").where("n", "is not", null));
+  return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
+}
+
+/** The run of the call's last lease when the call failed (ended without a reply), else null. 1 statement. */
+export async function loadFailedRunOf(db: Db, callId: number): Promise<number | null> {
+  const r = await queryDb(db).get(runOfCall(db, callId).select("state"));
+  return r?.run_id == null || (r as { state?: string }).state !== "failed" ? null : Number(r.run_id);
 }
 
 /** The workspaces of `pairs` with a call claimQueuedCalls would claim. 1 statement. */
@@ -119,13 +133,13 @@ export async function loadCallAccounting(db: Db, workspaceId: number, skipTools:
       const res = eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end();
       const arg = eb.case().when(kx.jsonValid(db, "args")).then(eb.ref("args")).end();
       const num = (path: string) => kx.jsonNum(db, res, `$.acct.${path}`);
-      return ["id", "n", "tool", "state", "started_at", num("ms").as("ms"), num("bytes").as("bytes"), num("bg").as("bg"), num("limit").as("lim"), num("ref").as("ref"),
+      return ["id", "n", "run_id", "tool", "state", "started_at", num("ms").as("ms"), num("bytes").as("bytes"), num("bg").as("bg"), num("limit").as("lim"), num("ref").as("ref"),
         num("ended").as("ended"), num("images").as("images"), kx.jsonBool(db, arg, "$.background").as("background"), kx.jsonNum(db, arg, "$.timeout_sec").as("timeout")] as const;
     })
     .where("workspace_id", "=", workspaceId).$if(skipTools.length > 0, (b) => b.where("tool", "not in", [...skipTools])).orderBy("id"));
   const n = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
   return rows.map((r) => ({
-    id: Number(r.id), n: n(r.n), tool: r.tool, state: r.state, started_at: r.started_at, ms: n(r.ms), bytes: n(r.bytes), bg: n(r.bg), lim: n(r.lim), ref: n(r.ref),
+    id: Number(r.id), n: n(r.n), run_id: n(r.run_id), tool: r.tool, state: r.state, started_at: r.started_at, ms: n(r.ms), bytes: n(r.bytes), bg: n(r.bg), lim: n(r.lim), ref: n(r.ref),
     ended: n(r.ended), images: n(r.images), background: Number(r.background) === 1 ? 1 : 0, timeout: n(r.timeout),
   }));
 }

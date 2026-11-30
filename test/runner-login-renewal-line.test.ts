@@ -50,7 +50,7 @@ test("a runner whose claims name too little login room gets no core task until a
   await db.run(db.k.insertInto("access").values({ login: "olga", role: "operator" }));
   const tokenId = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, tokenId, "olga", parseStatus({ readiness: "ready", slots: 2, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
-  const task = { id: 1, kind: "review", scope: null, item: { repo: "photocraft", number: 1 }, requestedBy: null } as unknown as Task;
+  const task = { id: 1, kind: "review", scope: null, item: { repo: "photocraft", number: 1 }, requestedBy: null, trigger: {} } as unknown as Task;
   const row = { approved: { login: "olga" }, started: null } as unknown as ItemRow;
   const route = async () => routeTasks(await loadRouteView(db, Date.now()), [{ task, row }]).get(task.id)?.login ?? null;
   const claim = async (requestId: string, room?: number) => await claimCall(db, { tokenId, login: "olga", role: "operator" },

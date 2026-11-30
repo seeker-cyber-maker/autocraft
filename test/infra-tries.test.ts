@@ -1,8 +1,9 @@
-// The infra failure count of design 3.5, as triesAt reads it from the task tables.
+// The infra failure and progress-stop counts of design 3.5, as triesAt and taskStops read them from the task tables.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, itemRunCost, markStop, moveTask, noteRun, runsOf, taskStops, triesAt } from "../src/data/task/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
+import type { RunEnd } from "../src/task/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -13,10 +14,10 @@ test("a live task started at an older head keeps counting its infra failures sin
   const db = await connectDb(":memory:");
   const ask = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "why?", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
   const key = `do:${ask.id}` as const;
-  const fail = async (min: number, layer: "pod" | "harness" = "pod", requeue = true) => {
+  const fail = async (min: number, layer: "pod" | "own" = "pod", requeue = true) => {
     await moveTask(db, ask.id, ["queued"], { state: "running", at: at(min) });
     const run = await insertRun(db, { taskId: ask.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
-    await endRun(db, run.id, { end: "infra", layer, error: "no pod" }, { at: at(min) });
+    await endRun(db, run.id, layer === "own" ? { end: "fault", error: "no seed" } : { end: "infra", layer, error: "no pod" }, { at: at(min) });
     if (requeue) await moveTask(db, ask.id, ["running"], { state: "queued", at: at(min) });
   };
   await fail(1);
@@ -29,11 +30,48 @@ test("a live task started at an older head keeps counting its infra failures sin
   const two = (await triesAt(db, item, "h3", since))[key]?.infra ?? 0;
   assert.ok(two > 0, "the infra failures after the reset are counted for a task from an older head");
   // AutoCraft's own fault is no layer's failure.
-  await fail(6, "harness");
+  await fail(6, "own");
   assert.equal((await triesAt(db, item, "h3", since))[key]?.infra, two);
   // An end the reducer is applying (the task still running) is not counted before it is applied.
   await fail(7, "pod", false);
   assert.equal((await triesAt(db, item, "h3", since))[key]?.infra, two);
   await moveTask(db, ask.id, ["running"], { state: "queued", at: at(7) });
   assert.ok(((await triesAt(db, item, "h3", since))[key]?.infra ?? 0) > two);
+});
+
+test("a progress stop stays pending across an infra end; the stop after one that went on is a work try that keeps an earlier own fault asking", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "check it", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  let tries = 0;
+  const run = async (min: number, n: number, end: RunEnd, o: { counts?: boolean; wentOnFrom?: number } = {}) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    const r = await insertRun(db, { taskId: task.id, try: n, runner: { login: "m", helper: null }, callId: null, workspaceId: "w1", claimedAt: at(min) });
+    if (o.wentOnFrom !== undefined) await markStop(db, o.wentOnFrom, true);
+    await endRun(db, r.id, end, { at: at(min) });
+    if (o.counts) tries += 1;
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min), tries });
+    return r.id;
+  };
+  const stop: RunEnd = { end: "stopped", limit: "idle", error: "no progress", note: "" };
+  await run(1, 1, { end: "outcome", outcome: "failed", why: "the harness failed", own: true }, { counts: true });
+  const first = await run(2, 2, stop);
+  assert.equal((await taskStops(db, task.id)).pending?.id, first);
+  await run(3, 2, { end: "infra", layer: "pod", error: "pod lost" }, { wentOnFrom: first });
+  assert.deepEqual(await taskStops(db, task.id).then((s) => [s.pending?.id, s.wentOn]), [first, 1], "the run after the backoff still goes on from the stop");
+  await run(4, 2, stop, { wentOnFrom: first, counts: true });
+  assert.equal((await taskStops(db, task.id)).pending, null, "a stop after one that went on does not go on");
+  // New code released the own faults after all of this; the newest try was the counted stop, so the own fault stays counted.
+  assert.equal((await triesAt(db, item, "h1", null, at(10)))[`do:${task.id}`]?.work, 2);
+});
+
+test("a turn that reported no cost is counted apart from the reported costs, for the run and the item", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "check it", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  await moveTask(db, task.id, ["queued"], { state: "running", at: at(1) });
+  const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: "w1", claimedAt: at(1) });
+  await noteRun(db, r.id, { addTurns: 1, addCost: 0.5 });
+  await noteRun(db, r.id, { addTurns: 1, addCost: 0, addCostUnreported: 1 });
+  const [run] = await runsOf(db, task.id);
+  assert.deepEqual([run?.cost, run?.costUnreported], [0.5, 1]);
+  assert.deepEqual(await itemRunCost(db, item), { cost: 0.5, costUnreported: 1 });
 });

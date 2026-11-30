@@ -5,15 +5,16 @@
 // slots of another user who keeps some (the same opt-in as the model reading and Discord calls), never for a quiet pull request,
 // and a change only to their own; any other task a person asked for to their runner first; then to the approver's or
 // starter's runner, then to a runner whose user opted in for the repo, the task kind and the item, never one that did not opt
-// in. The automatic autorepin of a found link (a `do` next() starts) counts as a fix-up for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
+// in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
 // a recent empty claim), offers the models the task needs and whose harness login is not about to refresh; and only while
 // its free slots, less every lease it holds and the tasks bound to it that have no lease yet, leave room.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { AUTO_RULE, itemId, personOf, type ItemKey, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
-import { loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
+import { countQueuedInteractive, loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
+import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { liveRunLanes } from "../data/task/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
@@ -28,7 +29,7 @@ const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
 
 /** The person whose runner a task of the row goes to first: the approver, else the starter; never the automatic rule. */
-const firstLogin = (row: ItemRow): string | null => [row.approved?.login, row.started?.login].find(person) ?? null;
+const firstLogin = (row: ItemRow): string | null => personOf(row);
 
 /**
  * What the routing reads: the runners, the accepted model families, and the core tasks each login holds that have no lease yet,
@@ -122,10 +123,10 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
  * Mine: this user did) and Manual only. Any task on a red-main PR also passes the Fix red main opt-in for the repo, whatever
  * the rest says (owner, 11-28). A null row is automatic work not yet taken up. Pure.
  */
-function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: TaskKind; scope: TaskScope | null; row: ItemRow | null; redMain?: boolean; preset?: "autorepin" }): boolean {
+function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: TaskKind; scope: TaskScope | null; row: ItemRow | null; redMain?: boolean }): boolean {
   if ((o.redMain ?? !!o.row?.redMain) && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return true;
   if (st.manualOnly || (st.repos.length > 0 && !st.repos.includes(o.repo))) return false;
-  const choice = o.kind === "do" && o.preset === "autorepin" ? taskChoiceOf("fix", null) : taskChoiceOf(o.kind, o.scope);
+  const choice = taskChoiceOf(o.kind, o.scope);
   if (choice === null || skipsIn(st.skipTasks).has(choice)) return false;
   if (st.taskItems === "all") return true;
   const by = [o.row?.approved?.login, o.row?.started?.login];
@@ -187,6 +188,33 @@ export function talkOf(v: RouteView, login: string, repo: string, o: { quiet: bo
   return { state: other ? "opted-in" : "none", changes };
 }
 
+/** How long one person's talk state on the same items is reused: every change of the core reads an open item again. */
+const TALK_KEEP_MS = 3_000;
+const talkKept = new Map<string, { at: number; talk: Promise<Talk> }>();
+
+/**
+ * Whether a model can read what `login` writes on the items now (talkOf over the routing view and the queued interactive calls):
+ * the item page shows it before they type, and request() checks it before it records a message for a later reading. The repo is
+ * the first item's; any quiet item among them keeps the question off other users' Interactive slots.
+ */
+export function talkFor(db: Db, login: string, items: ItemKey | readonly ItemKey[]): Promise<Talk> {
+  const list: readonly ItemKey[] = Array.isArray(items) ? items : [items as ItemKey];
+  if (!list.length) return Promise.resolve({ state: "none", changes: false });
+  const now = Date.now();
+  const ids = list.map((i) => itemId(i));
+  const key = `${lower(login)}\n${ids.join(",")}`;
+  const hit = talkKept.get(key);
+  if (hit && now - hit.at < TALK_KEEP_MS) return hit.talk;
+  for (const [k, v] of talkKept) if (now - v.at >= TALK_KEEP_MS) talkKept.delete(k);
+  const talk = (async () => {
+    const [v, ahead, quiet] = await Promise.all([loadRouteView(db, now), countQueuedInteractive(db), loadQuiet(db, ids)]);
+    return talkOf(v, login, list[0]!.repo, { quiet: quiet.size > 0, ahead });
+  })();
+  talkKept.set(key, { at: now, talk });
+  void talk.catch(() => talkKept.delete(key));
+  return talk;
+}
+
 /**
  * Whether the automatic merge rule takes up a PR with this review route (design 2.4, 10.4): an opted-in runner can review it
  * now, or every opted-in runner that could is busy, so the review waits for a slot. Offline, not ready or without the model,
@@ -199,15 +227,16 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
 /**
  * The route of one model kind of an item: the approver's or starter's runner first, then the opted-in runners. Ready while one
  * of them can take the task now; opted-in runners whose slots are all taken read `busy`. `redMain`: the item is a red-main PR
- * (the row's mark when absent). `preset`: a `do` next() starts (the automatic autorepin). A null row is automatic work not yet
- * taken up.
+ * (the row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs).
+ * A null row is automatic work not yet taken up.
  */
-export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; preset?: "autorepin" }): RunnerFacts {
+export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; routeAs?: TaskKind }): RunnerFacts {
   const scope = o.scope ?? null, tiers = tiersFor(o.kind, scope);
   const first = o.row ? firstLogin(o.row) : null;
   const own = first ? ownRunner(v, first, o.repo, o.kind, scope) : null;
   if (own?.ready) return own;
-  const opted = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, kind: o.kind, scope, row: o.row, redMain: o.redMain, preset: o.preset }));
+  const as = o.routeAs ? { kind: o.routeAs, scope: null } : { kind: o.kind, scope };
+  const opted = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, ...as, row: o.row, redMain: o.redMain }));
   const states = opted.map((l) => loginState(v, l, o.repo, tiers));
   if (states.some((x) => x.ok)) return { first, ready: true };
   if (own) return own;
@@ -251,16 +280,27 @@ function ownRoute(v: RouteView, task: Task, row: ItemRow, quiet: boolean): Route
 }
 
 /**
+ * The kind whose opt-in routes a task next() started (TaskTrigger.routeAs). An automatic autorepin a release before routeAs queued
+ * has none and routes as a fix-up; drop that fallback after the next deploy after 2026-12-07.
+ */
+function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
+  if (task.requestedBy !== null) return undefined;
+  return task.trigger.routeAs ?? (task.kind === "do" && task.trigger.preset === "autorepin" ? "fix" : undefined);
+}
+
+/**
  * An opted-in runner for the task: the login with the most room first, so the work spreads. A person's `do` runs only on their
- * own runner; the automatic autorepin (a `do` nobody asked for) goes to runners opted in to fix-ups. Counts the claim in `v`.
+ * own runner; a task next() started with a `routeAs` kind (the automatic autorepin) goes to runners opted in to that kind.
+ * Counts the claim in `v`.
  */
 function optedInRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
-  const preset = task.kind === "do" && task.requestedBy === null && task.trigger.preset === "autorepin" ? "autorepin" as const : undefined;
-  if (task.kind === "do" && !preset) return null;
+  const routeAs = routeAsOf(task);
+  if (task.kind === "do" && !routeAs) return null;
   const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+  const as = routeAs ? { kind: routeAs, scope: null } : { kind: task.kind, scope: task.scope };
   let best: { login: string; room: number } | null = null;
   for (const login of loginsOf(v.snapshot)) {
-    if (!takesUnasked(settingsOf(v.snapshot, login), login, { repo, kind: task.kind, scope: task.scope, row, preset })) continue;
+    if (!takesUnasked(settingsOf(v.snapshot, login), login, { repo, ...as, row })) continue;
     const st = loginState(v, login, repo, tiers);
     if (st.ok && (!best || st.room > best.room)) best = { login, room: st.room };
   }

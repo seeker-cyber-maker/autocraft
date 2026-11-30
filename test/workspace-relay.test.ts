@@ -1,6 +1,7 @@
 // The workspace relay on SQLite: a session's tool calls queued by the dashboard side reach the session of the job waiting
 // for the remote call, run side by side, and come back with their images; a call still queued when the remote call ends
-// is answered with a refusal.
+// is answered with a refusal, and so is one no job takes in time; a later lease's calls start once the earlier run's
+// shells are killed, outside the claim's transaction.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, relayWorkspaceCall, WorkspaceServer, type ToolSession } from "../src/build/workspace-relay.ts";
+import { IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, WorkspaceServer, type ToolSession } from "../src/build/workspace-relay.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
 import type { Req } from "../src/dash/types.ts";
 import { mcpReply } from "../src/dash/mcp/index.ts";
@@ -42,6 +43,8 @@ describe("workspace relay", async () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // A failed call counts toward the helper's failure breaker: tests that need no failure end their call with a reply.
+  const ok = { ok: true as const, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 };
   const request = (workspaceId: number) => ({ workspaceId, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top" as const, effort: "medium" as const, stdin: "x", timeoutSeconds: 600, maxTurns: 50, items: [{ repo: "photocraft", number: 7 }], servers: ["items"] });
 
   /** A ready workspace with a leased session call bound to it. */
@@ -157,6 +160,58 @@ describe("workspace relay", async () => {
     assert.equal((await relayed).text, "ran");
     await server.end();
     await submitCall(db, s.secret, { ok: false, error: "done", durationMs: 1 });
+  });
+
+  test("a tool call no job takes is refused after the queued limit, with no progress sent meanwhile", { timeout: 20_000 }, async (t) => {
+    const s = await session();
+    const now = Date.now.bind(Date);
+    let shift = 0, ticks = 0;
+    t.mock.method(Date, "now", () => now() + shift);
+    // Each poll moves the clock past the limit: the next poll finds the call still queued.
+    const r = await relayWorkspaceCall(db, s, "shell", { command: "ls" }, { live: async () => { shift += QUEUED_LIMIT_MS; return true; }, tick: () => { ticks++; } });
+    t.mock.restoreAll();
+    assert.ok(r.isError && /no job took the call/.test(r.text), r.text);
+    assert.equal(ticks, 0, "a queued call gets no progress");
+    assert.equal((await db.get(db.k.selectFrom("workspace_calls").select("state").where("workspace_id", "=", s.ws)))!.state, "failed");
+    await submitCall(db, s.secret, ok);
+  });
+
+  test("a later lease's calls start once the earlier run's shells are killed, outside the claim's transaction", { timeout: 20_000 }, async () => {
+    const s = await session();
+    const order: string[] = [];
+    let killedInTransaction: boolean | null = null;
+    const fake: ToolSession = {
+      call: async (_name, _args, row) => {
+        order.push(`call ${row}`);
+        return { text: "ran" };
+      },
+      stopShells: async (rows) => {
+        killedInTransaction = db.inTransaction("write");
+        order.push(`stop ${rows.join(",")}`);
+        return rows.length;
+      },
+    };
+    const server = (await WorkspaceServer.open(db, s.id, () => fake))!;
+    const live = async () => true;
+    const relay = async (lease: { id: number; runId: number | null }, name: string): Promise<number> => {
+      const before = await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws));
+      const relayed = relayWorkspaceCall(db, lease, name, { command: "cargo build" }, { live });
+      let row: number | undefined;
+      while (!(row = (await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))).map((r) => Number(r.id)).find((id) => !before.some((b) => Number(b.id) === id)))) await new Promise((r) => setTimeout(r, 5));
+      await server.serve();
+      assert.equal((await relayed).text, "ran");
+      return row;
+    };
+    const first = await relay(s, "shell");
+    // The pod ran it (it has a call number); then the call's lease ends and a new one runs under another run.
+    await db.run(db.k.updateTable("workspace_calls").set({ n: 1 }).where("id", "=", first));
+    const next = s.runId! + 1000;
+    await db.run(db.k.updateTable("remote_calls").set({ run_id: next }).where("id", "=", s.id));
+    const second = await relay({ id: s.id, runId: next }, "read");
+    assert.deepEqual(order, [`call ${first}`, `stop ${first}`, `call ${second}`]);
+    assert.equal(killedInTransaction, false);
+    await server.end();
+    await submitCall(db, s.secret, ok);
   });
 
   test("a tool call still queued when the remote call ends is refused", { timeout: 20_000 }, async () => {

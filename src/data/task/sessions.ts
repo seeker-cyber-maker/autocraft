@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { ItemSession, Outcome, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
+import { STOPPED_LAYERS } from "./stops.ts";
 
 type Raw = Record<string, any>;
 const str = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
@@ -78,16 +79,25 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
   await db.write(async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId)));
 }
 
-/** Records the workspace and the latest model call of a live run. 1 statement. */
-export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; addTurns?: number; addCost?: number }): Promise<void> {
-  if (p.callId === undefined && p.workspaceId === undefined && !p.addTurns && !p.addCost) return;
+/** Records the workspace and the latest model call of a live run, and adds a turn's cost (`addCostUnreported`: turns that reported none). 1 statement. */
+export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number }): Promise<void> {
+  if (p.callId === undefined && p.workspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts) return;
   const q = queryDb(db);
   await db.write(async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
     ...(p.workspaceId !== undefined && { workspace_id: p.workspaceId }),
     ...(p.addTurns && { turns: eb("turns", "+", p.addTurns) }),
     ...(p.addCost && { cost: eb("cost", "+", p.addCost) }),
+    ...(p.addCostUnreported && { cost_unreported: eb("cost_unreported", "+", p.addCostUnreported) }),
+    ...(p.addLoginCuts && { login_cuts: eb("login_cuts", "+", p.addLoginCuts) }),
   })).where("id", "=", runId).where("ended_at", "is", null)));
+}
+
+/** The turns of a task's runs cut by a renewal of their Task Runner's harness login (task_runs.login_cuts). 1 statement. */
+export async function loginCutsOf(db: Db, taskId: number): Promise<number> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.task_runs").select((eb) => eb.fn.sum<number | string | null>("login_cuts").as("n")).where("task_id", "=", taskId));
+  return Number(r?.n ?? 0);
 }
 
 /** A task that ran in a session before, for the note a resumed session gets. */
@@ -104,13 +114,17 @@ export async function earlierTasks(db: Db, sessionId: number, exceptTask: number
   }));
 }
 
-/** An ended try of a task, for the note the next try's fresh session gets (design 3.5). */
-export type EarlierTry = { try: number; outcome: Outcome | null; error: string | null };
+/**
+ * An ended run of an earlier try of a task, for the note the next try's fresh session gets (design 3.5): its outcome, or
+ * `stopped` for a session stopped at its progress limits.
+ */
+export type EarlierTry = { try: number; outcome: Outcome | null; stopped?: true; error: string | null };
 
-/** The ended work tries of a task before `beforeTry`, oldest first (infra ends are no tries and are left out). 1 statement. */
+/** The outcome and progress-stop ends of a task's runs before `beforeTry`, oldest first (infra ends are no tries and are left out). 1 statement. */
 export async function earlierTries(db: Db, taskId: number, beforeTry: number): Promise<EarlierTry[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.task_runs").select(["try", "outcome", "error"])
-    .where("task_id", "=", taskId).where("try", "<", beforeTry).where("end_kind", "=", "outcome").orderBy("id"));
-  return rows.map((r: Raw) => ({ try: Number(r.try), outcome: (r.outcome ?? null) as Outcome | null, error: str(r.error) }));
+  const rows = await q.all(q.k.selectFrom("main.task_runs").select(["try", "end_kind", "layer", "outcome", "error"])
+    .where("task_id", "=", taskId).where("try", "<", beforeTry)
+    .where((eb) => eb.or([eb("end_kind", "=", "outcome"), eb.and([eb("end_kind", "=", "infra"), eb("layer", "in", [...STOPPED_LAYERS])])])).orderBy("id"));
+  return rows.map((r: Raw) => ({ try: Number(r.try), outcome: (r.outcome ?? null) as Outcome | null, ...(r.end_kind === "infra" && { stopped: true as const }), error: str(r.error) }));
 }

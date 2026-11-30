@@ -52,12 +52,6 @@ let missedAt = 0;
 // late never puts back an older owner list.
 let loads = 0;
 
-/** For a process with no database (a build pod, a Task Runner): takes the owner of each repo from the server's task. */
-export function adoptOwners(owners: Record<string, string> | undefined): void {
-  const rows: OwnerRow[] = Object.entries(owners ?? {}).filter(([, o]) => OWNER.test(o)).map(([name, owner]) => ({ name, owner }));
-  loadOwners(() => ({ rows, home: null }));
-}
-
 /** Reads the owners with `read`; the most recently loaded reader also refreshes the cache later. */
 export function loadOwners(read: () => OwnerTable): void {
   source = read;
@@ -151,6 +145,24 @@ export function ownersStamp(): string {
 
 /** `owner/name` of a known repo name; throws UnknownOwnerError for a repo without an owner. */
 export const slugOf = (repo: string): string => `${ownerOf(repo)}/${repo}`;
+
+/** Every known repo's owner, by repo name: what a process with no database gets with its task (slugIn). */
+export function knownOwners(): Record<string, string> {
+  refresh();
+  return Object.fromEntries(cache);
+}
+
+/**
+ * slugOf() for a process with no database (a build pod, a worker): from the owners the server sent with its task. Throws
+ * UnknownOwnerError for a repo it names no valid owner of, so nothing is read under a guessed owner.
+ */
+export function slugIn(owners: Record<string, string> | undefined): (repo: string) => string {
+  return (repo) => {
+    const o = owners && Object.hasOwn(owners, repo) ? owners[repo]! : null;
+    if (o === null || !OWNER.test(o)) throw new UnknownOwnerError(repo);
+    return `${o}/${repo}`;
+  };
+}
 
 /** Splits `owner/name`, or a bare name of the home owner's (owner null when no home owner is set). */
 export function splitSlug(s: string): { owner: string | null; name: string } {

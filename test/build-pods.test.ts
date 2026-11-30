@@ -156,7 +156,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.equal(source.metadata.labels!["craft.build/network"], "fetch");
   assert.equal(envOf(source.spec.containers[0]).AUTOCRAFT_POD_KEY, undefined);
 
-  kube.end(source, { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: { GATE_FLAG: "1" }, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null }) } });
+  kube.end(source, { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: { GATE_FLAG: "1" }, mounts: [], packages: [], checkouts: [] }) } });
   await pass();
   const fetchPod = kube.only(id);
   assert.equal(fetchPod.metadata.labels!["craft.build/network"], "fetch");
@@ -200,7 +200,7 @@ test("a failing step ends the task without running later pods", async () => {
   await pass();
   kube.end(kube.only(id));
   await pass();
-  kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null }) } });
+  kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] }) } });
   await pass();
   kube.end(kube.only(id), { "step-0": { exitCode: 101 } });
   await pass();
@@ -231,7 +231,7 @@ test("a task whose pod disappears is requeued once, then failed", async () => {
 const queued = async (id: number) => (await db.get(db.k.selectFrom("build_tasks").select(["state", "attempts"]).where("id", "=", id)))!;
 const runOf = async (id: number) => await db.get(db.k.selectFrom("build_pod_runs").select(["stage", "pod"]).where("task_id", "=", id));
 const simple = async () => await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
-const SOURCE_OK = JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null });
+const SOURCE_OK = JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] });
 
 test("claims that cannot start go back to the queue without using an attempt", async () => {
   const a = await simple(), b = await simple();
@@ -380,7 +380,7 @@ test("with a compile cache, offline build steps read it at the CI runners' paths
     { name: "build", cmd: ["cargo", "build"], network: "none" as const, timeoutSec: 600 },
     { name: "format", cmd: ["cargo", "fmt"], network: "none" as const, timeoutSec: 600, bare: true },
   ];
-  const gate: Prepared = { env: { CARGO_PROFILE_DEV_DEBUG: "0" }, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null, cacheVersion: "v2" };
+  const gate: Prepared = { env: { CARGO_PROFILE_DEV_DEBUG: "0" }, mounts: [], packages: [], checkouts: [], cacheVersion: "v2" };
   const [fetchGroup, offlineGroup] = groupsOf(plan);
   const podOf = (group: typeof fetchGroup, prepared: Prepared) =>
     stepPod({ s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 }, "rust-stable:test", "autocraft:test", plan, group!, prepared, false, "open-app") as unknown as Pod;
@@ -408,7 +408,7 @@ test("a fetch pod before a warm offline pod copies only CARGO_HOME first; only t
     { name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 },
     { name: "build", cmd: ["cargo", "build"], network: "none" as const, timeoutSec: 600 },
   ];
-  const gate: Prepared = { env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null, cacheVersion: "v2" };
+  const gate: Prepared = { env: {}, mounts: [], packages: [], checkouts: [], cacheVersion: "v2" };
   const [fetchGroup] = groupsOf(plan);
   const ctx = { s: DEFAULT_SETTINGS, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 };
   const use = { target: "pvc" as const, node: "node-1", key: "open-app-0123", commit: SHA, bytes: 1e9, sameLock: true };
@@ -434,7 +434,7 @@ const WARM = parseSettings({
 
 test("a warm producer's pods: the mirror for the fetch, then restore, build with cache writes and publish, each with only the secrets it needs", () => {
   const plan = warmPlan({ mirror: true });
-  const gate: Prepared = { env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null, cacheVersion: "v2", warmCommand: "cargo test --workspace --no-run --locked" };
+  const gate: Prepared = { env: {}, mounts: [], packages: [], checkouts: [], cacheVersion: "v2", warmCommand: "cargo test --workspace --no-run --locked" };
   const [fetchGroup, buildGroup] = groupsOf(plan);
   const ctx = { s: WARM, envId: "warm", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 };
   const all = (p: Pod): Record<string, any>[] => [...(p.spec.initContainers ?? []), ...p.spec.containers];
@@ -478,7 +478,7 @@ test("a warm producer's pods: the mirror for the fetch, then restore, build with
 
 test("a warm producer's memory limit grows with the expected warm bytes; a large or unknown version puts the target on the volume", () => {
   const plan = warmPlan({ mirror: true });
-  const gate: Prepared = { env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null, cacheVersion: "v2", warmCommand: null };
+  const gate: Prepared = { env: {}, mounts: [], packages: [], checkouts: [], cacheVersion: "v2", warmCommand: null };
   const buildGroup = groupsOf(plan)[1]!;
   const ctx = { s: WARM, envId: "warm", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 };
   const podOf = (bytes?: number) => stepPod(ctx, "rust-stable:test", "autocraft:test", plan, buildGroup, gate, false, "open-app", { key: "k", gc: false, ...(bytes !== undefined && { bytes }) }) as unknown as Pod;

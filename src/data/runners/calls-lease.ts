@@ -6,7 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { ciEq, indexedBy, literal, schemaEb } from "../../db/kx.ts";
 import { openRun } from "../inference/index.ts";
 import { manualOnlyExpr } from "./fragments.ts";
-import { INTERACTIVE_PROMPTS, LEASE_PREFIX, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
+import { LEASE_PREFIX, onInteractiveLane, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
 import { boundTakeAllows, itemsGoneExpr, leasedCountExpr, pickLapsedExpr, startedWorkAllows } from "./cross.ts";
 import type { Lease, LeaseRequest } from "./types.ts";
 
@@ -20,7 +20,7 @@ class Missed extends Error {
 }
 
 const interactiveCount = (db: Db, eb: any, login: string) => schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased_own", "il")).select((e) => e.fn.countAll<number>().as("n"))
-  .where("il.state", "=", literal("leased")).where("il.own_lane", "=", literal(1)).where(ciEq(db, "il.user_login", (eb as any).val(login))).where((e) => e.or(INTERACTIVE_PROMPTS.map((p) => e("il.prompt_id", "like", `${p}%`))));
+  .where("il.state", "=", literal("leased")).where("il.own_lane", "=", literal(1)).where(ciEq(db, "il.user_login", (eb as any).val(login))).where((e) => onInteractiveLane(e, "il.lane", "il.prompt_id"));
 
 /**
  * Leases a call inside one transaction under the module lock `remote-lease:<login>`: opens the agent run, then one compare-and-set
@@ -52,7 +52,7 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         // A Manual only caller takes only follow-ups, its own picks, bound calls it may take and calls for work it started or approved.
         .where((eb) => eb.or([eb("for_login", "is", null), eb("for_login", "=", login), boundTakeAllows(db, eb, login)]))
         // A call whose items all merged or closed meanwhile is no one's work any more (sync withdraws it).
-        .where((eb) => eb.not(itemsGoneExpr(eb, "remote_calls.id", { promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })))
+        .where((eb) => eb.not(itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })))
         .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id")
           : eb.or([eb.not(manualOnlyExpr(eb, eb.val(login))), eb("parent_id", "is not", null), eb("picked_by", "=", login), eb("for_login", "is not", null)])))
         .where((eb) => eb.exists(schemaEb(eb).selectFrom("main.mcp_tokens as lt").select(eb.lit(1).as("one")).where("lt.id", "=", caller.tokenId).where("lt.kind", "=", "runner").where("lt.expires_at", ">", new Date(now).toISOString())))

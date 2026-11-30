@@ -11,7 +11,7 @@ import type { Db } from "../../db/index.ts";
 import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
-import { resolutionAt } from "../../data/task/index.ts";
+import { recordRefusal, resolutionAt } from "../../data/landing/index.ts";
 import { slugOf, splitSlug } from "../../owners.ts";
 import { logsFirst, runTask, type SessionDeps } from "../session.ts";
 import { gate, gateDeps } from "../gate.ts";
@@ -20,7 +20,7 @@ import type { Git } from "../../github/git.ts";
 import { gh } from "../review/diff.ts";
 import { ciFixText } from "./prompt-text.ts";
 import { pushingEnd } from "./report.ts";
-import { defaultIdentity, forkHead, harnessError, mergeDefault, mergeSource, mergeTitle, workflowsBetween, type ForkRead, type MergeSource } from "./update.ts";
+import { branchOf, defaultIdentity, harnessError, mergeDefault, mergeSource, mergeTitle, workflowsBetween, type BranchRead, type MergeSource } from "./update.ts";
 
 /** Whether the task fixes the default branch's failures on its red-main PR (the trigger's `redMain`, set by next() 18). */
 const onRedMain = (task: Task): boolean => task.trigger.redMain === true;
@@ -57,7 +57,8 @@ export type CiFixDeps = {
   tested?: TestedRead;
   source?: MergeSource;
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
-  fork?: ForkRead;
+  branch?: BranchRead;
+  now?: () => string;
 };
 
 /** The ref that keeps an item's ci-fix seed in AutoCraft's clone while the workspace is seeded from it. */
@@ -176,7 +177,10 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
   let workflows: string[];
   try {
     workflows = await workflowsBetween(m.git, m.head, m.commit);
-    if (workflows.length && !await (deps.fork ?? forkHead)(db, task)) workflows = [];
+    if (workflows.length) {
+      const b = await (deps.branch ?? branchOf)(db, task);
+      if (!b.fork || !b.app) workflows = [];
+    }
   } catch (e) {
     return harnessError(e);
   }
@@ -187,8 +191,14 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
   };
   if (!workflows.length) return await runTask(db, task, run, kind, deps.session);
   const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps));
-  // A fix of the PR's own CI on such a branch says so: that CI tested a default branch the branch cannot take, so the PR goes
-  // on through a merge batch (TaskResult.forkWorkflows). A batch's failure is the PR's own on the current default branch.
-  if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch) return end;
-  return { ...end, result: { ...end.result, forkWorkflows: workflows } };
+  // A fix of the PR's own CI on such a branch records it as the head's landing refusal: that CI tested a default branch the branch
+  // cannot take, so the PR goes on through a merge batch. A batch's failure is the PR's own on the current default branch.
+  if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch || !task.headAtStart) return end;
+  const landing = { why: "fork-workflows" as const, detail: `merging ${m.branch} (${m.sha.slice(0, 8)}) into the branch on the author's fork brings in CI workflow changes (${workflows.join(", ")}), which GitHub lets no app push to a fork` };
+  try {
+    await recordRefusal(db, { ...task.item, head: task.headAtStart }, { ...landing, taskId: task.id, at: (deps.now ?? (() => new Date().toISOString()))() });
+  } catch (e) {
+    return harnessError(e);
+  }
+  return { ...end, result: { ...end.result, landing } };
 }

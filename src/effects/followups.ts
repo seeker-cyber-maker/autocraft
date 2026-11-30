@@ -1,14 +1,15 @@
 // After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger, and the automatic fix of
 // a regression on the original approver's runner. Follow-ups never hold a merge: they are effects of a merged item, and
 // nothing in next() reads them. T2.12.
-import { loadMainFixApprovals, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
+import { loadMainFixApprovals, loadRepoGuards, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
 import { effectsOf, ensureItemRow, eventApplied, loadItemRow } from "../data/item/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
 import { AUTO_RULE, itemId, type ItemKey, type ItemRow, type Part } from "../item/contract.ts";
 import { pipelineLogin } from "../github/pipeline-account.ts";
-import { loadQuiet } from "../data/security/index.ts";
+import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
+import { gateRepo } from "../github/guard.ts";
 import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
 import { knownOwner } from "../owners.ts";
 import { issueBody, issueTitle, refusal } from "./followup-template.ts";
@@ -55,21 +56,28 @@ async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[]): Promise<
 }
 
 /**
- * The placement parts' upstreams: where each part's follow-up is filed, by part number (its upstream when the review said the
- * guidance files such work there, the upstream is tracked, and nothing private leaves its repo: the item's repo is public, or the
- * upstream is not; else the item's repo, absent from the map), and the upstreams a body may name (all but a non-public upstream
- * of a public repo, as the issue may still be filed in the item's repo; src/github/guard.ts guardCoreFiling).
+ * The placement parts' upstreams, the one decider of where a follow-up is filed: by part number, its upstream when the review
+ * said the guidance files such work there, the upstream takes AutoCraft's own issues (it is tracked, its switch and the global
+ * switch are on, and it has no quiet pull request) and nothing private leaves its repo (the item's repo is public, or the
+ * upstream is not); else the item's repo, absent from the map. Also the upstreams a body may name: all but a non-public upstream
+ * of a public repo, as the issue may be filed in the item's repo. The filing grant (src/github/guard.ts guardCoreFiling) only
+ * lets the chosen repo through or refuses.
  */
 async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Promise<{ filed: Map<number, string>; named: Set<string> }> {
   const filed = new Map<number, string>();
   const placed = parts.filter((p) => p.placement && p.placement.upstream !== item.repo);
   if (!placed.length) return { filed, named: new Set() };
   const names = [...new Set(placed.map((p) => p.placement!.upstream))];
-  const [tracked, repos] = await Promise.all([loadTrackedRepos(db, names), loadRepos(db, { names: [item.repo, ...names], all: true })]);
+  const [tracked, repos, guards] = await Promise.all([loadTrackedRepos(db, names), loadRepos(db, { names: [item.repo, ...names], all: true }), loadRepoGuards(db, names)]);
   const pub = (r: string): boolean => repos.get(r)?.visibility?.toLowerCase() === "public";
+  const takes = new Map<string, boolean>();
+  for (const up of names) {
+    const g = guards.get(up);
+    takes.set(up, tracked.has(up) && !!g && gateRepo(g, "comment", "pipeline", up) === null && !(await listQuietPrs(db, { repo: up })).size);
+  }
   for (const p of placed) {
     const up = p.placement!.upstream;
-    if (p.placement!.issueIn === "upstream" && tracked.has(up) && (pub(item.repo) || !pub(up))) filed.set(p.n, up);
+    if (p.placement!.issueIn === "upstream" && takes.get(up) && (pub(item.repo) || !pub(up))) filed.set(p.n, up);
   }
   return { filed, named: new Set(names.filter((n) => !pub(item.repo) || pub(n))) };
 }

@@ -14,9 +14,16 @@ export const useEmbedded = () => useContext(EmbeddedContext);
 /** A host page (the Admin pages) sets the heading of the page below it and a link back to its index. */
 export const HostFrame = createContext<{ title: string; back: { to: string; label: string } } | null>(null);
 
-/** Scrolling page body with the app's content width; `wide` for boards that need more room. */
-export function PageFrame({ children, wide, className }: { children: ReactNode; wide?: boolean; className?: string }) {
+/** Scrolling page body with the app's content width; `wide` for boards that need more room, `narrow` for a single column of stacked sections. */
+export function PageFrame({ children, wide, narrow, className }: { children: ReactNode; wide?: boolean; narrow?: boolean; className?: string }) {
   if (useEmbedded()) return <div className={className}>{children}</div>;
+  if (narrow) {
+    return (
+      <div className="h-full overflow-y-auto">
+        <div className={`mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 pb-12 pt-5 ${className ?? ""}`}>{children}</div>
+      </div>
+    );
+  }
   return (
     <div className="h-full overflow-y-auto">
       <div className={`${wide ? "mx-auto max-w-[1680px]" : "mx-auto max-w-[1180px]"} px-4 pb-12 pt-5 md:px-6 ${className ?? ""}`}>{children}</div>
@@ -30,11 +37,11 @@ export function PageTitle({ children }: { children: ReactNode }) {
   return useEmbedded() ? <h3 className="sr-only">{children}</h3> : <h1 className="text-xl font-semibold">{frame?.title ?? children}</h1>;
 }
 
-export function Page({ title, sub, children, wide }: { title: string; sub?: ReactNode; children: ReactNode; wide?: boolean }) {
+export function Page({ title, sub, children, wide, narrow }: { title: string; sub?: ReactNode; children: ReactNode; wide?: boolean; narrow?: boolean }) {
   const embedded = useEmbedded();
   const frame = useContext(HostFrame);
   return (
-    <PageFrame wide={wide}>
+    <PageFrame wide={wide} narrow={narrow}>
       {embedded ? (
         <h3 className="sr-only">{title}</h3>
       ) : (

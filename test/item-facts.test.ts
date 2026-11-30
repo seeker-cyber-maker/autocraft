@@ -10,7 +10,7 @@ import type { Task } from "../src/task/contract.ts";
 const row = (o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: 1 }, kind: "pr", state: "waiting", goal: "merge", fullReview: true, started: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" },
   approved: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" }, acceptedHead: "a", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null,
-  mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: "2026-11-29T01:00:00Z", ...o,
+  mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: "2026-11-29T01:00:00Z", ...o,
 });
 const task = (id: number, o: Partial<Task>): Task => ({
   id, item: { repo: "app", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a", state: "done",
@@ -63,6 +63,7 @@ test("fork runs after a delta review accepted the author's change to .github/ wa
     kind: "pr", item: r.item, row: r, now: "2026-11-29T04:00:00Z", question: null, live: { pushing: null, readOnly: [] }, tries: {},
     runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "b", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: true, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null },
     redMain: null, ci,
     review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: false, lastReviewTaskId: 3, recommendation: null },
     merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },

@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { saveChecks, type PrChecks } from "../src/github/pr-checks.ts";
+import { markChecksRerun } from "../src/data/mirror/index.ts";
 import { waitLine } from "../src/item/line.ts";
 import { statusText } from "../src/prstatus/status.ts";
 import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
@@ -14,7 +15,7 @@ import type { Wait } from "../src/item/contract.ts";
 
 const HEAD = "a".repeat(40);
 
-test("a change of mergeable alone, or a red reading again after a rerun went pending, gives a new checks event; the same reading gives none", async () => {
+test("a change of mergeable alone, a red reading again after a rerun went pending, or the first reading after a rerun was sent gives a new checks event; the same reading gives none", async () => {
   const t = await testDatabase("", "sqlite");
   try {
     const db = await t.open({ app: true });
@@ -52,8 +53,17 @@ test("a change of mergeable alone, or a red reading again after a rerun went pen
     await read(red);
     assert.equal(await keys(), pending + 1);
     await clear();
-    await read({ ...red, mergeable: "CONFLICTING", merge_state: "DIRTY" });
+    const conflicting = { ...red, mergeable: "CONFLICTING", merge_state: "DIRTY" };
+    await read(conflicting);
     assert.equal(await keys(), pending + 2);
+    // A rerun of the failed runs (the outbox marks it on the stored checks) is settled by the next read, even one that repeats.
+    await markChecksRerun(db, { repo: "app", number: 1 }, HEAD, new Date(Date.parse(START) + minute * 60_000 + 30_000).toISOString());
+    await clear();
+    await read(conflicting);
+    assert.equal(await keys(), pending + 3);
+    await clear();
+    await read(conflicting);
+    assert.equal(await keys(), pending + 3);
   } finally {
     await t.close();
   }

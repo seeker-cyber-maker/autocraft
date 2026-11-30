@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type By, type Cause, type EventKind, type EventLine, type FailingTest, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type By, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -15,7 +15,7 @@ import type { TaskSpec } from "../../task/contract.ts";
 export { ciMedianMsOf } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
-export { addNotes, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, type NoteRow } from "./notes.ts";
+export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
@@ -41,7 +41,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; version: number | string; updated_at: string;
 };
 
 const by = (login: string | null, at: string | null, via: string | null): By | null =>
@@ -78,6 +78,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     parked,
     prNumber: r.pr_number === null ? null : Number(r.pr_number),
     redMain: parse<FailingTest[] | null>(r.red_main, null),
+    ignored: parse<Ignored[]>(r.ignored, []),
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -102,7 +103,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), updated_at: row.updatedAt,
   };
 }
 
@@ -356,7 +357,7 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
     const upstream = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "github"));
     for (const r of upstream) {
       const what = parse<{ what?: string }>(r.wait_detail as string | null, {}).what;
-      if (what !== "upstream" && what !== "deps") continue;
+      if (what !== "upstream") continue;
       const since = Date.parse(r.wait_since as string);
       // The start counts as a mark, so the first reading comes at the next call after the wait began.
       const marks = (t: number): number => (t < since ? 0 : Math.floor((t - since) / UPSTREAM_POLL_MS) + 1);
@@ -505,6 +506,18 @@ export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Pro
   return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
 }
 
+/**
+ * What a person's command or answer under `eventKey` on the item came to: its history line (null when it has none) and whether
+ * it ran commands (an answer read as nothing did not); null when the item has no event under the key.
+ */
+export async function saidEventOf(db: Db, item: ItemKey, eventKey: string): Promise<{ line: string | null; ran: boolean } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select(["kind", "data", "line"]).where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey));
+  if (!r) return null;
+  const data = parse<{ commands?: unknown } | null>(r.data, null);
+  return { line: r.line, ran: r.kind === "command" || (r.kind === "answer" && Array.isArray(data?.commands)) };
+}
+
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */
 export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; before?: number }): Promise<EventLine[]> {
   const q = queryDb(db);
@@ -558,18 +571,6 @@ export async function finishEffect(db: Db, id: number, o: { state: "done" | "fai
       done_at: o.state === "done" ? o.at : null, error: o.error ?? null, result: o.result === undefined ? null : json(o.result),
     })).where("id", "=", id));
   });
-}
-
-/** The effects of the items done at `since` or later. */
-export async function effectsDoneSince(db: Db, items: readonly ItemKey[], since: string): Promise<EffectRow[]> {
-  if (!items.length) return [];
-  const q = queryDb(db);
-  const out: EffectRow[] = [];
-  for (const chunk of kx.chunks([...items]))
-    for (const r of await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where(kx.refIn(db, "effects", chunk.map((i): [string, number] => [i.repo, i.number])))
-      .where("state", "=", "done").where("done_at", ">=", since)))
-      out.push(effectRowOf(r as EffectDbRow));
-  return out;
 }
 
 export async function effectsOf(db: Db, item: ItemKey): Promise<EffectRow[]> {

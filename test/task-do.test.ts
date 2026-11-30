@@ -104,7 +104,7 @@ test("an autorepin waits on its open upstream pull request and runs once it merg
   await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('demo', 'acme', 'main')").run();
   await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Use the new API'), ('craft-libs', 12, 'pr', 'OPEN', ?, 'ann', 'New API')").run(HEAD, "c".repeat(40));
   await ensureItemRow(db, item, "pr", NOW);
-  await insertTask(db, { item, kind: "do", scope: "push", pushes: true, instruction: "craft-libs#12", trigger: { preset: "autorepin", replyTo: { via: "github" } }, requestedBy: by, headAtStart: HEAD }, NOW);
+  await insertTask(db, { item, kind: "do", scope: "push", pushes: true, instruction: "craft-libs#12", trigger: { preset: "autorepin", upstream: { repo: "craft-libs", number: 12 }, replyTo: { via: "github" } }, requestedBy: by, headAtStart: HEAD }, NOW);
   const deps: Partial<FactsDeps> = {
     freshness: async () => ({ unknown: "no git in this test" }), layerHealthy: async () => true,
     ownDiffs: async () => ({ ok: false, error: "no git in this test" }), readHead: async () => { throw new Error("no CI logs in this test"); },

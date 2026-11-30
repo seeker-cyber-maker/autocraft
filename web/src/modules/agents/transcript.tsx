@@ -1,88 +1,25 @@
-// The full transcript of one attempt of a model call: model text, thinking, each tool call with its arguments and result.
-import { useState } from "react";
-import { BrainIcon, ChatTextIcon, DownloadSimpleIcon, FlagCheckeredIcon, GearSixIcon, TerminalWindowIcon, UserIcon, WrenchIcon } from "@phosphor-icons/react";
+// The full transcript of one attempt of a model call as a thread (thread.tsx): the model's text in full, tool calls with their
+// results, thinking and events folded to a line each. A run's
+// page (`/agents/<run>/transcript`) shows its newest stored transcript, or, until one is stored, the events its Task Runner
+// sent while the call ran, following them as they come.
+import { useEffect, useRef, useState } from "react";
+import { DownloadSimpleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
-import type { AgentRunTranscript, TranscriptEntry, TranscriptView } from "../../api/types";
+import type { AgentRunTranscript, RunTranscriptView, TranscriptEntry, TranscriptView } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { num } from "../../lib/format";
 import { Badge } from "../../ui/atoms/Badge";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { HostFrame, Page } from "../../ui/organisms/Page";
-import { cn } from "../../ui/cn";
+import { TranscriptThread } from "./thread";
 
-const KIND: Record<TranscriptEntry["kind"], { label: string; Icon: typeof ChatTextIcon }> = {
-  system: { label: "Session", Icon: GearSixIcon },
-  user: { label: "Prompt", Icon: UserIcon },
-  text: { label: "Model", Icon: ChatTextIcon },
-  thinking: { label: "Thinking", Icon: BrainIcon },
-  tool: { label: "Tool call", Icon: WrenchIcon },
-  result: { label: "Tool result", Icon: TerminalWindowIcon },
-  final: { label: "Result", Icon: FlagCheckeredIcon },
-  event: { label: "Event", Icon: GearSixIcon },
-};
 const OUTCOME: Record<AgentRunTranscript["outcome"], { label: string; tone: "ok" | "bad" | "warn" }> = {
   done: { label: "Done", tone: "ok" },
   failed: { label: "Failed", tone: "bad" },
   refused: { label: "Refused", tone: "warn" },
 };
-/** Lines of a long tool call or result shown before "Show all". */
-const FOLD_LINES = 14;
-
-const clock = (iso: string | null) => (iso ? new Date(iso).toISOString().slice(11, 19) : "");
 const kib = (n: number) => (n < 1024 * 1024 ? `${num(Math.max(1, Math.round(n / 1024)))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
-
-function EntryText({ e }: { e: TranscriptEntry }) {
-  const lines = e.text.split("\n");
-  const foldable = (e.kind === "tool" || e.kind === "result" || e.kind === "event") && lines.length > FOLD_LINES;
-  const [open, setOpen] = useState(false);
-  const shown = foldable && !open ? lines.slice(0, FOLD_LINES).join("\n") : e.text;
-  const mono = e.kind !== "text" && e.kind !== "thinking" && e.kind !== "user";
-  return (
-    <>
-      {e.text && (
-        <pre className={cn("whitespace-pre-wrap break-words text-sm leading-relaxed", mono ? "code rounded border border-line bg-sunken p-2 text-xs" : "font-sans", e.kind === "thinking" && "text-ink/70", e.isError && "border-bad/40")}>
-          {shown}
-        </pre>
-      )}
-      {(foldable || (e.truncated ?? 0) > 0) && (
-        <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-ink/60">
-          {foldable && (
-            <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="min-h-7 font-medium text-accent-ink hover:underline max-md:min-h-11">
-              {open ? t("Show less") : `${t("Show all")} (${num(lines.length)} ${t("lines")})`}
-            </button>
-          )}
-          {(e.truncated ?? 0) > 0 && (
-            <span>
-              {num(e.truncated!)} {t("more characters in the download")}
-            </span>
-          )}
-        </div>
-      )}
-    </>
-  );
-}
-
-function Entry({ e }: { e: TranscriptEntry }) {
-  const k = KIND[e.kind];
-  return (
-    <li className={cn("flex gap-3 py-3", e.sub && "border-l-2 border-line pl-3")}>
-      <k.Icon aria-hidden className={cn("mt-0.5 shrink-0 text-[16px]", e.isError ? "text-bad" : "text-ink/55")} />
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-baseline gap-x-2 text-xs">
-          <span className="font-semibold text-ink/80">{t(k.label)}</span>
-          {e.name && <span className="code text-ink">{e.name}</span>}
-          {e.sub && <span className="text-ink/60">{t("subagent")}</span>}
-          {e.isError && <span className="font-medium text-bad">{t("error")}</span>}
-          <span className="num ml-auto text-ink/50">{clock(e.at)}</span>
-        </div>
-        <div className="mt-1">
-          <EntryText e={e} />
-        </div>
-      </div>
-    </li>
-  );
-}
 
 function TranscriptBody({ v }: { v: TranscriptView }) {
   const x = v.transcript;
@@ -108,17 +45,98 @@ function TranscriptBody({ v }: { v: TranscriptView }) {
           {t("Download JSONL")}
         </a>
       </div>
-      <ol className="mt-3 divide-y divide-line">
-        {v.entries.map((e, i) => (
-          <Entry key={i} e={e} />
-        ))}
-      </ol>
+      <TranscriptThread entries={v.entries} />
       {v.omitted > 0 && (
         <p className="mt-2 text-sm text-ink/60">
           {num(v.omitted)} {t("more entries in the download")}
         </p>
       )}
     </>
+  );
+}
+
+/** Live entries as the page holds them: read from the start, then added to from the cursor. */
+type Live = { entries: TranscriptEntry[]; events: number; earlier: number; cursor: number };
+/** The most entries the page keeps; older ones count as earlier. */
+const LIVE_KEEP = 4000;
+
+/** The live events of a run with no stored transcript. The status line announces only the event count, politely. */
+function LiveBody({ v, live }: { v: RunTranscriptView; live: Live }) {
+  return (
+    <>
+      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+        <span className="num font-medium">
+          {t("Run")} {v.runId}
+        </span>
+        <Badge tone={v.running ? "accent" : "neutral"}>{v.running ? t("Running") : t("Ended")}</Badge>
+        <span className="num text-ink/65" role="status" aria-live="polite">
+          {num(live.events)} {t("events")}
+        </span>
+      </div>
+      {live.earlier > 0 && (
+        <p className="mt-2 text-sm text-ink/60">
+          {num(live.earlier)} {t("earlier entries not shown")}
+        </p>
+      )}
+      <TranscriptThread entries={live.entries} base={live.earlier} live={v.running} />
+    </>
+  );
+}
+
+function StoredTranscript({ runId, id }: { runId: number; id: number }) {
+  const q = useQuery<TranscriptView>(`transcript-${runId}-${id}`, (a) => a.agents.transcript(runId, id));
+  if (q.error) return <ErrorLine error={q.error.message} className="mt-3" />;
+  return q.data ? <TranscriptBody v={q.data} /> : <p className="mt-3 text-sm text-ink/50">{t("Loading.")}</p>;
+}
+
+/**
+ * A run's transcript. Live events are read once from the start, then only what came after the cursor, and added to what the
+ * page holds. The read follows its topic while the run runs or while a stored transcript may still come.
+ */
+export function RunTranscriptPage({ params }: ViewProps) {
+  const runId = Number(params.id);
+  const cursor = useRef(0);
+  const [live, setLive] = useState<Live | null>(null);
+  const [follow, setFollow] = useState(true);
+  const q = useQuery<RunTranscriptView>(`run-transcript:${runId}`, (a) => a.agents.runTranscript(runId, cursor.current), { enabled: follow });
+  const v = q.data;
+  const { refetch } = q;
+  useEffect(() => {
+    if (!v) return;
+    setFollow(!v.transcript && (v.running || v.storeOn));
+    const got = v.live;
+    if (!got) return;
+    if (got.from === 0) setLive({ entries: got.entries, events: got.events, earlier: got.earlier, cursor: got.cursor });
+    else if (got.from === cursor.current) {
+      setLive((l) => {
+        if (!l) return l;
+        const all = [...l.entries, ...got.entries], drop = Math.max(0, all.length - LIVE_KEEP);
+        return { entries: drop ? all.slice(drop) : all, events: l.events + got.events, earlier: l.earlier + drop, cursor: got.cursor };
+      });
+    } else return;
+    cursor.current = got.cursor;
+    if (got.more) refetch();
+  }, [v, refetch]);
+  return (
+    <HostFrame.Provider value={{ title: t("Transcript"), back: { to: "/agents", label: t("Agents") } }}>
+      <Page title={t("Transcript")}>
+        {q.error && <ErrorLine error={q.error.message} className="mt-3" />}
+        {!v && !q.error && <p className="mt-3 text-sm text-ink/50">{t("Loading.")}</p>}
+        {v?.transcript && <StoredTranscript runId={runId} id={v.transcript.id} />}
+        {v && !v.transcript && live && <LiveBody v={v} live={live} />}
+        {v && !v.transcript && !live && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+            <span className="num font-medium">
+              {t("Run")} {v.runId}
+            </span>
+            <Badge tone={v.running ? "accent" : "neutral"}>{v.running ? t("Running") : t("Ended")}</Badge>
+            <span className="text-ink/65">
+              {!v.running ? t("This run has no transcript.") : v.sendsLive === false ? t("This Task Runner does not send live events.") : t("No events yet.")}
+            </span>
+          </div>
+        )}
+      </Page>
+    </HostFrame.Provider>
   );
 }
 

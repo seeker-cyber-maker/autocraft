@@ -9,9 +9,9 @@ import { taskChoiceOf } from "../../src/remote/my-tasks.ts";
 const CORE_TASK_CHOICES = ["review", "fixup", "fix", "postmerge"];
 import type { SessionDeps } from "../../src/task/session.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
-import type { FakeRunners } from "./contract.ts";
+import type { FakeRunners, SessionWork, SimEnd } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
-import { TURN_CALL } from "../../src/task/session.ts";
+import { SESSION_LIMIT_DEFAULTS } from "../../src/task/contract.ts";
 import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/calls.ts";
 import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
 import { markLoginRenewal } from "../../src/data/runners/index.ts";
@@ -29,7 +29,7 @@ export type SimRunners = FakeRunners & {
   /** Turns taken, by kind. */
   turns(): Partial<Record<TaskKind, number>>;
   /** Replaces what the next turns of `kind` on `item` return. */
-  rescript(item: ItemKey, kind: TaskKind, ends: (SessionReport | InfraLayer)[]): void;
+  rescript(item: ItemKey, kind: TaskKind, ends: SimEnd[]): void;
   /**
    * The runner's Claude login ends in `inMs` and lasts `lifetimeMs` after each refresh (G10). The runner, the claim and the
    * routing then go as in production: the claim cuts a call to the login's room, the runner's claims note the renewal once
@@ -48,7 +48,7 @@ export function defaultReport(kind: TaskKind, readOnly: boolean): SessionReport 
 export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
   const { q, clock } = state;
   const runners = new Map<string, RunnerSim>();
-  const scripts = new Map<string, (SessionReport | InfraLayer)[]>();
+  const scripts = new Map<string, SimEnd[]>();
   const taken: Partial<Record<TaskKind, number>> = {};
   let latencyMs = 0;
   const scriptKey = (item: ItemKey, kind: TaskKind) => `${itemId(item)}|${kind}`;
@@ -107,11 +107,29 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
    */
   const loginWait = async (r: RunnerSim, item: ItemKey): Promise<void> => {
     const c = r.claude!, from = clock.ms();
-    const fits = () => roomMs(c, clock.ms()) >= Math.min(TURN_CALL.timeoutSeconds * 1000, LOGIN_CUT_MIN_MS);
+    const fits = () => roomMs(c, clock.ms()) >= Math.min(SESSION_LIMIT_DEFAULTS.capMinutes * 60_000, LOGIN_CUT_MIN_MS);
     if (fits()) return;
     await clock.sleep(Math.min(claudeLoginRoom(creds(c), from)!.refreshAt, from + GIVE_BACK_AFTER_MS) - from);
     state.classEvents.push({ kind: "idle", at: new Date(from).toISOString(), item, login: r.login, ms: clock.ms() - from, why: `the call waited for the Claude login's refresh with ${r.slots - r.busy} of ${r.slots} slots free` });
     if (!fits()) throw new InfraError("runner", `call given back: ${r.login}'s Task Runner can no longer take it (login-refresh)`);
+  };
+
+  /**
+   * One turn of session work in `wsId` (the turn's latency already passed): a stall takes the idle limit and adds nothing; else
+   * the turn works until the work is done or the cap stops it, and the workspace keeps what was done. Null when the work is done.
+   */
+  const sessionWork = async (w: SessionWork, wsId: string): Promise<{ limit: "idle" | "cap"; error: string; lastText: string } | null> => {
+    if (w.stalls) {
+      w.stalls--;
+      await clock.sleep(SESSION_LIMIT_DEFAULTS.idleMinutes * 60_000);
+      return { limit: "idle", error: "stopped without progress", lastText: "Waiting for the build." };
+    }
+    const left = w.minutes * 60_000 - pods.worked(wsId);
+    const cap = SESSION_LIMIT_DEFAULTS.capMinutes * 60_000;
+    const ms = Math.min(left, cap);
+    await clock.sleep(ms);
+    pods.work(wsId, ms);
+    return left > cap ? { limit: "cap", error: "timed out at the cap", lastText: "Running the tests again." } : null;
   };
 
   const sim: SimRunners = {
@@ -161,7 +179,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     runner: (login) => runners.get(login),
     turns: () => ({ ...taken }),
 
-    async turn({ session, readOnly }) {
+    async turn({ session, readOnly, workspace }) {
       const k = session.item;
       const task = await q.get(q.k.selectFrom("main.tasks").select(["id", "kind"]).where("repo", "=", k.repo).where("number", "=", k.number).where("state", "=", "running").where("pushes", "=", readOnly ? 0 : 1).orderBy("id", "desc"));
       if (!task) throw new Error(`sim: a turn on ${itemId(k)} with no running ${readOnly ? "read-only" : "pushing"} task`);
@@ -178,7 +196,15 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
       }
       if (login && !runners.get(login)?.online) throw new InfraError("runner", `${login}'s Task Runner went offline`);
       taken[kind] = (taken[kind] ?? 0) + 1;
-      const end = scripts.get(scriptKey(k, kind))?.shift();
+      const queue = scripts.get(scriptKey(k, kind));
+      const first = queue?.[0];
+      let end: SessionReport | InfraLayer | undefined;
+      if (first !== undefined && typeof first === "object" && "minutes" in first) {
+        const stop = await sessionWork(first, workspace.id);
+        if (stop) return { callId: `sim-call-${state.seq++}`, report: null, cost: null, stopped: stop };
+        queue!.shift();
+        end = defaultReport(kind, readOnly);
+      } else end = queue?.shift() as SessionReport | InfraLayer | undefined;
       if (typeof end === "string") throw new InfraError(end, `simulated ${end} failure`);
       const it = state.items.get(itemId(k));
       // A failure that shows only merged with the default branch (G12) reproduces only in a workspace seeded at that merge.

@@ -24,6 +24,7 @@ import { Segmented } from "../../../ui/molecules/Segmented";
 import { useUser } from "../../../shell/UserContext";
 import { githubItemUrl } from "../../../lib/links";
 import { openKey } from "./itemsUrl";
+import { TextButton } from "../../../ui/atoms/TextButton";
 import { RequestBox } from "./RequestBox";
 import { RowFacts, Who } from "./RowFacts";
 import { labelText } from "./StateLine";
@@ -246,7 +247,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
           <>
             {staff && (
               <div className="flex items-center gap-3 px-4 pt-2 text-sm">
-                <button type="button" className="text-accent-ink underline max-md:min-h-11" disabled={loading} onClick={() => void selectAll()}>{next ? t("Select all in this result") : t("Select all")}</button>
+                <TextButton disabled={loading} onClick={() => void selectAll()}>{next ? t("Select all in this result") : t("Select all")}</TextButton>
               </div>
             )}
             <ul ref={list} aria-label={t("Items")} className="divide-y divide-line">
@@ -285,7 +286,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
         <section aria-label={t("Command for selected items")} className="shrink-0 border-t border-line-strong bg-raised px-4 py-3">
           <div className="mb-2 flex items-center gap-3 text-sm">
             <span className="font-medium">{t("{n} selected", { n: chosen.length })}</span>
-            <button type="button" className="text-accent-ink underline max-md:min-h-11" onClick={() => setPicked(new Set())}>{t("Clear")}</button>
+            <TextButton onClick={() => setPicked(new Set())}>{t("Clear")}</TextButton>
           </div>
           <RequestBox items={chosen} label={t("Command for the selected items")} placeholder={t("merge, review, hold, backlog")} onDone={() => refetch()} />
         </section>

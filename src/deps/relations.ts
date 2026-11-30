@@ -1,7 +1,9 @@
 // The item-to-item relations as the item page and the Items rows show them: what an item waits on and what waits on it, with
-// the other item's state. A person's autorepin counts while its task is live; found links while they are recorded.
+// the other item's state. A person's autorepin counts while its task is live; found links while they are recorded and the
+// waiting item's row does not ignore them.
 import type { Db } from "../db/index.ts";
-import { loadLinks, type ItemLink, type LinkSource } from "../data/deps/index.ts";
+import { linkIgnored, loadLinks, type ItemLink, type LinkSource } from "../data/deps/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 
@@ -10,9 +12,8 @@ export type Relation = { item: ItemKey; source: LinkSource; state: "open" | "mer
 export type Relations = { waitsOn: Relation[]; neededBy: Relation[] };
 
 const keyOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
-const live = (l: ItemLink): boolean => l.source !== "command" || l.taskLive;
 
-/** The relations of `keys`, by `<repo>#<n>`; `visible`: whether the reader may see a repo's items. 2 statements. */
+/** The relations of `keys`, by `<repo>#<n>`; `visible`: whether the reader may see a repo's items. 4 statements. */
 export async function relationsOf(db: Db, keys: readonly ItemKey[], visible: (repo: string) => boolean = () => true): Promise<Map<string, Relations>> {
   const out = new Map<string, Relations>();
   if (!keys.length) return out;
@@ -20,7 +21,12 @@ export async function relationsOf(db: Db, keys: readonly ItemKey[], visible: (re
   const others = new Map<string, ItemKey>();
   for (const ls of from.values()) for (const l of ls) others.set(keyOf(l.on), l.on);
   for (const ls of to.values()) for (const l of ls) others.set(keyOf(l.item), l.item);
-  const states = others.size ? await loadItems(db, [...others.values()], "ref") : new Map<string, { state: string }>();
+  const waiting = new Map<string, ItemKey>([...from.values(), ...to.values()].flat().map((l) => [keyOf(l.item), l.item]));
+  const [states, rows] = await db.together(() => Promise.all([
+    others.size ? loadItems(db, [...others.values()], "ref") : Promise.resolve(new Map<string, { state: string }>()),
+    loadItemRows(db, [...waiting.values()]),
+  ]));
+  const live = (l: ItemLink): boolean => !linkIgnored(rows.get(keyOf(l.item))?.ignored ?? [], l);
   const stateOf = (k: ItemKey): Relation["state"] => {
     const s = states.get(keyOf(k))?.state;
     return s === "OPEN" ? "open" : s === "MERGED" ? "merged" : s === undefined ? "unknown" : "closed";

@@ -51,12 +51,17 @@ export function shownOf(result: RequestResult): Shown {
 
 /**
  * Sends one Discord command through request(). `items`: the context items (replied-to message, thread) a text naming none acts on.
- * `messageId` makes the request idempotent: a replayed gateway event applies once.
+ * `messageId` (the message, or the interaction of a slash command) keys what the request records, so a replayed gateway event
+ * records and applies it once. `replyLater`: text only a model can read is recorded as a message and read by a job, whose answer
+ * comes as one late reply to the message (@-commands); without it the request waits for the reading and the outcome stays in the
+ * caller's reply (the slash command's private interaction reply). `author`: the sender's keyed hash, which the late reply's thread
+ * follow records.
  */
 export async function discordRequest(db: Db, o: {
   login: string; text: string; items: readonly { repo: string; number: number }[]; messageId: string;
   /** Where the message or interaction was sent: a reply is posted there. */
   guildId?: string | null; channelId?: string | null;
+  replyLater: boolean; author?: string;
   read?: ReadDeps; permission?: PermissionFn;
 }): Promise<Shown> {
   const access = writeAccess(db, o.login, o.permission);
@@ -67,7 +72,9 @@ export async function discordRequest(db: Db, o: {
     text: o.text,
     via: "discord",
     replyTo: replyRef({ guildId: o.guildId ?? "", channelId: o.channelId ?? "", messageId: o.messageId }),
-  }, { canWrite: access.canWrite, ...(o.read ? { readers: o.read } : {}) });
+    ...(o.author ? { replyAuthor: o.author } : {}),
+  // Its sender waits for the outcome.
+  }, { canWrite: access.canWrite, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
   return shownOf(result);
 }
 

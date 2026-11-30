@@ -2,6 +2,7 @@
 // pin (an autorepin's, an implementation's that bumps a pin). Pure.
 import type { ItemKey } from "../../item/contract.ts";
 import { ownedBy } from "../../owners.ts";
+import { parseBranch } from "../../github/branch-name.ts";
 
 /** A pull request as a command names it: `owner/name#12`, `name#12` (owner null: whichever owner the tracked repo has) or its GitHub URL. */
 export type PrRef = { owner: string | null; name: string; number: number };
@@ -15,19 +16,6 @@ export function parsePrRef(s: string): PrRef | null {
   if (!m) return null;
   const number = Number(m[3] ?? m[6]);
   return number > 0 ? { owner: m[1] ?? m[4] ?? null, name: (m[2] ?? m[5])!, number } : null;
-}
-
-/** Path components of a branch: letters, digits, `_`, `-` and inner dots; never a leading dot or `-`, never `..` or `.lock` at the end. */
-const COMPONENT = /^(?![.-])(?!.*\.\.)(?!.*\.lock$)[A-Za-z0-9._-]+(?<!\.)$/;
-
-/**
- * The branch a command names after `via`, or null for a name git would refuse or that could be read as anything but a branch
- * (an option, a revision expression, a ref path). It ends up in a fetch refspec, so only plain names pass.
- */
-export function parseBranch(s: string): string | null {
-  if (s.length > 100 || /^(?:HEAD|refs)(?:\/|$)/.test(s)) return null;
-  const parts = s.split("/");
-  return parts.every((p) => COMPONENT.test(p)) ? s : null;
 }
 
 /** The pull request an autorepin follows, and the branch it pins through. */

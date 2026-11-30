@@ -6,7 +6,7 @@
 import { allocation } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
 import {
-  addWorkspaceCalls, claimQueuedCalls, countKeptImages, loadCallResult, loadRunningCalls, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
+  addWorkspaceCalls, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
 } from "../data/build/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { assertFence } from "../db/fence.ts";
@@ -27,9 +27,14 @@ const SAFETY_POLL_MS = scaled(10_000);
 export const KEPT_IMAGES = 60;
 /** Kept image bytes are dropped this long after their workspace ended. */
 export const IMAGE_KEEP_MS = 30 * 24 * 3600_000;
+/**
+ * A call no job has taken this long after it was queued is refused: the job that serves the workspace is not running. The
+ * helper counts an open tool call as progress up to the tool's own limit plus this long (TOOL_GRACE_MS in worker/autocraft.mjs).
+ */
+export const QUEUED_LIMIT_MS = scaled(5 * 60_000);
 
 /** What the job runs a tool call on: a WorkspaceSession, or a stand-in in tests. */
-export type ToolSession = Pick<WorkspaceSession, "call">;
+export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<WorkspaceSession, "stopShells">>;
 
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 const iso = (): string => new Date().toISOString();
@@ -83,7 +88,7 @@ function parseResult(text: string): WorkspaceToolResult {
  * Dashboard side: queues tool `name` of the lease's workspace, with the arguments whole, and waits for the row's result.
  * `live` says whether the lease still holds (checked on each poll; a call still queued when it ends is withdrawn, one
  * already running is left to finish in the job), `signal` is the client going away, `tick` is called about every 15 s
- * while waiting.
+ * while a job runs the call. A call no job takes within QUEUED_LIMIT_MS is withdrawn.
  */
 export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: number | null }, name: string, args: unknown,
   opts: { live: () => Promise<boolean>; signal?: AbortSignal; tick?: () => void }): Promise<WorkspaceToolResult> {
@@ -97,6 +102,7 @@ export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: num
       workspace_id: ws.id, n: null, run_id: lease.runId, tool: name, args: JSON.stringify(args ?? {}), state: "queued", result: null, created_at: iso(), started_at: null, deadline_at: null, finished_at: null,
     }]))[0]!;
     await db.notify(CALL_CHANNEL, String(ws.id));
+    const queuedAt = Date.now();
     let lastTick = Date.now(), listening = false;
     for (;;) {
       await waker.wait(Math.min(listening ? SAFETY_POLL_MS : allocation.pollMs, TICK_MS), opts.signal);
@@ -108,12 +114,23 @@ export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: num
         if (out.images) await settleImages(db, ws.id, lease.runId, id, r.result);
         return out;
       }
+      if (r?.state === "queued" && Date.now() - queuedAt >= QUEUED_LIMIT_MS) {
+        const why = `no job took the call within ${Math.round(QUEUED_LIMIT_MS / 60_000)} min, so nothing serves the workspace now; the call did not run`;
+        // A job that claimed it meanwhile runs it: the wait goes on.
+        if ((await markCalls(db, [{ id, where: ["queued"], set: { state: "failed", result: JSON.stringify(refusal(why)), finished_at: iso() } }])).size) return refusal(why);
+        continue;
+      }
       const gone = opts.signal?.aborted ? "the request was cancelled" : !r ? "the call is gone" : !await opts.live() ? "the lease is gone" : null;
       if (gone) {
         const withdrawn = await markCalls(db, [{ id, where: ["queued"], set: { state: "failed", result: JSON.stringify(refusal(gone)), finished_at: iso() } }]);
-        return withdrawn.size ? refusal(gone) : { text: `call ${id} did not finish before ${gone}; it runs on in the workspace (for a shell command: shell_status ${id})`, isError: true };
+        if (withdrawn.size) return refusal(gone);
+        // A foreground command whose caller left (the harness ended the request, or the connection dropped) has nobody to read
+        // its result, and its build would hold cargo's locks against the call the session makes next: it is killed. A lease that
+        // is over has its commands killed by the job instead (WorkspaceServer: a failed call, or the call's next lease).
+        if (opts.signal?.aborted && name === "shell" && (args as { background?: unknown } | null)?.background !== true && await opts.live()) await abandon(db, ws.id, lease.runId, id);
+        return { text: `call ${id} did not finish before ${gone}; it runs on in the workspace (for a shell command: shell_status ${id})`, isError: true };
       }
-      if (opts.tick && Date.now() - lastTick >= TICK_MS) {
+      if (opts.tick && r?.state === "running" && Date.now() - lastTick >= TICK_MS) {
         lastTick = Date.now();
         opts.tick();
       }
@@ -121,6 +138,14 @@ export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: num
   } finally {
     sub?.off();
   }
+}
+
+/** Queues a shell_kill of foreground shell call `id` under the lease's run, which is live, for the job that serves the workspace. */
+async function abandon(db: Db, workspaceId: number, runId: number | null, id: number): Promise<void> {
+  await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, run_id: runId, tool: "shell_kill", args: JSON.stringify({ id }), state: "queued", result: null, created_at: iso(), started_at: null, deadline_at: null, finished_at: null,
+  }]);
+  await db.notify(CALL_CHANNEL, String(workspaceId));
 }
 
 /**
@@ -183,6 +208,10 @@ export class WorkspaceServer {
   #sub: { off(): void } | null = null;
   /** Rows this process handed to the session and that have not settled. */
   readonly #running = new Set<number>();
+  /** The model run (lease) whose calls this server ran last. */
+  #runId: number | null = null;
+  /** The kill of the previous run's shells, which the new run's calls wait for. */
+  #stopping: Promise<void> | null = null;
 
   private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession) {
     this.db = db;
@@ -218,13 +247,21 @@ export class WorkspaceServer {
   async serve(): Promise<void> {
     const { db } = this;
     // One transaction: a call claimed by a pass that then fails would stay running with nothing that runs it.
-    const parsed = await db.write(async () => {
+    const { parsed, runId } = await db.write(async () => {
       const rows = (await claimQueuedCalls(db, this.workspaceId, this.callId)).filter((r) => !this.#running.has(r.id));
       // The session gets the whole arguments; the row keeps them cut to its record size.
       const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args) }));
       if (parsed.length) await markCalls(db, parsed.map((r) => ({ id: r.id, set: { args: JSON.stringify(capJson(r.parsed ?? {})) } })));
-      return parsed;
+      return { parsed, runId: rows.find((r) => r.runId !== null)?.runId ?? null };
     });
+    // A later lease of the call: the earlier one ended without its reply (stopped, lost or given back), so its shells are
+    // killed before the new run's calls start. The kills exec in the pod, so they run after the claim's transaction.
+    if (runId !== null && runId !== this.#runId) {
+      const old = this.#runId;
+      this.#runId = runId;
+      if (old !== null) this.#stopping = this.#stopRun(old).catch(() => { /* the pod's own limits end them */ });
+    }
+    if (this.#stopping) await this.#stopping;
     for (const r of parsed) this.#run(r.id, r.tool, r.parsed);
   }
 
@@ -245,9 +282,18 @@ export class WorkspaceServer {
     return (await markCalls(this.db, [{ id, where: ["queued", "running"], set: { state, result: JSON.stringify(res), finished_at: iso() } }])).has(id);
   }
 
+  /** Kills the shell commands the run started that still run (WorkspaceSession.stopShells). */
+  async #stopRun(runId: number): Promise<void> {
+    if (!this.session.stopShells) return;
+    const rows = await loadRunShells(this.db, this.workspaceId, runId);
+    if (rows.length) await this.session.stopShells(rows);
+  }
+
   /**
    * The call has ended: stops listening and refuses the calls of its last lease that nobody will run. Refusing needs no
-   * live lease, since nothing runs. Calls running on the session finish and settle their rows.
+   * live lease, since nothing runs. Calls running on the session finish and settle their rows. A call that failed (stopped at
+   * its limits, its lease lost for good, withdrawn) has the shell commands of its last run killed: no session reads them, and
+   * their builds would hold cargo's locks against the next run. A call still queued or leased (a job restart) keeps them.
    */
   async end(): Promise<void> {
     try {
@@ -258,5 +304,7 @@ export class WorkspaceServer {
     const { db } = this;
     const refused = await refuseQueuedCalls(db, this.workspaceId, this.callId, JSON.stringify(refusal("the model call is over")));
     for (const id of refused) await db.notify(REPLY_CHANNEL, String(id));
+    const failed = await loadFailedRunOf(db, this.callId);
+    if (failed !== null) await this.#stopRun(failed);
   }
 }

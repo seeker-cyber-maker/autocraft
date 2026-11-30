@@ -1,6 +1,6 @@
 // The item's Events: every entry of its log oldest first with day dividers, filtered to People, AutoCraft or GitHub, with
 // bookkeeping folded behind one toggle. A task unfolds its runs (try, Task Runner, model, turns, time, cost); failure text and the
-// prompt and transcript link show only when the read carries them (staff). The header holds the filter and the item's total cost.
+// transcript link show only when the read carries them (staff). The header holds the filter and the item's total cost.
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { CaretDownIcon, CaretRightIcon, GearSixIcon, GithubLogoIcon, UserIcon, type Icon as PhosphorIcon } from "@phosphor-icons/react";
@@ -8,20 +8,24 @@ import { t } from "../../../../../src/i18n/index.ts";
 import type { EventGroup, ItemEntry } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
 import { Button } from "../../../ui/atoms/Button";
+import { TextButton } from "../../../ui/atoms/TextButton";
+import { Th } from "../../../ui/atoms/Th";
 import { Logo } from "../../../ui/atoms/Logo";
 import { cn } from "../../../ui/cn";
 import { Segmented } from "../../../ui/molecules/Segmented";
 import { safeHref } from "../../../ui/safeHref";
-import { money, viaWords, withDays } from "./logParts";
+import { costText, viaWords, withDays } from "./logParts";
 
 type Filter = "all" | "people" | "autocraft" | "github";
 /** The most earlier pages read to find the entry `event=` names. */
 const FOCUS_PAGES = 5;
 const ICON: Record<EventGroup, PhosphorIcon | "logo"> = { people: UserIcon, autocraft: "logo", github: GithubLogoIcon, bookkeeping: GearSixIcon };
 
-export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOlder }: {
+export function ItemEvents({ entries, cost, costUnreported, focus, hasOlder, loadingOlder, onOlder }: {
   entries: ItemEntry[];
   cost: number;
+  /** Turns of the item's runs that reported no cost. */
+  costUnreported?: number;
   /** The entry to scroll to and unfold (`event=` in the URL). */
   focus: string | null;
   hasOlder: boolean;
@@ -59,7 +63,7 @@ export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOld
         <Segmented label={t("Show events")} value={filter} onChange={setFilter}
           options={[{ value: "all", label: t("All") }, { value: "people", label: t("People") }, { value: "autocraft", label: "AutoCraft" }, { value: "github", label: t("GitHub") }]} />
         <span className="flex-1" />
-        <span className="num text-xs text-ink/75">{t("Cost {sum}", { sum: money(cost) })}</span>
+        <span className="num text-xs text-ink/75">{t("Cost {sum}", { sum: costText(cost, costUnreported) })}</span>
       </div>
       {hasOlder && <div className="flex justify-center px-4 pt-2"><Button onClick={onOlder} loading={loadingOlder}>{t("Show earlier events")}</Button></div>}
       <ol aria-label={t("Events")} className="flex flex-col px-4 py-2">
@@ -68,9 +72,9 @@ export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOld
       </ol>
       {filter === "all" && bookCount > 0 && (
         <div className="px-4 pb-4">
-          <button type="button" onClick={() => setBooks(!books)} aria-pressed={books} className="text-xs text-accent-ink underline max-md:min-h-11">
+          <TextButton onClick={() => setBooks(!books)} aria-pressed={books} className="text-xs">
             {books ? t("Hide {n} bookkeeping events", { n: bookCount }) : t("Show {n} bookkeeping events", { n: bookCount })}
-          </button>
+          </TextButton>
         </div>
       )}
     </div>
@@ -107,7 +111,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
             </>
           )}
         </span>
-        {e.cost !== null && e.cost > 0 && <span className="num shrink-0 text-xs text-ink/75">{money(e.cost)}</span>}
+        {((e.cost ?? 0) > 0 || !!e.costUnreported) && <span className="num shrink-0 text-xs text-ink/75">{costText(e.cost ?? 0, e.costUnreported)}</span>}
         {runs.length > 0 && (
           <button type="button" aria-expanded={open} aria-controls={`runs-${e.id}`} onClick={onToggle} aria-label={t("{n} runs of {what}", { n: runs.length, what: e.line })}
             className="inline-flex shrink-0 items-center gap-1 rounded px-1 text-xs text-ink/65 hover:bg-ink/[0.06] hover:text-ink max-md:min-h-11">
@@ -119,7 +123,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
         <div id={`runs-${e.id}`} className="ml-12 mt-1 overflow-x-auto">
           <table className="w-full min-w-[22rem] text-xs">
             <thead className="text-left text-ink/60">
-              <tr><th className="font-medium">{t("Try")}</th><th className="font-medium">{t("Task Runner")}</th><th className="font-medium">{t("Model")}</th><th className="font-medium">{t("Turns")}</th><th className="font-medium">{t("Time")}</th><th className="text-right font-medium">{t("Cost")}</th></tr>
+              <tr><Th className="h-auto px-0 pr-2">{t("Try")}</Th><Th className="h-auto px-0 pr-2">{t("Task Runner")}</Th><Th className="h-auto px-0 pr-2">{t("Model")}</Th><Th className="h-auto px-0 pr-2">{t("Turns")}</Th><Th className="h-auto px-0 pr-2">{t("Time")}</Th><Th className="h-auto px-0 pr-2" right>{t("Cost")}</Th></tr>
             </thead>
             <tbody>
               {runs.map((r) => (
@@ -128,15 +132,18 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
                   <td>{r.runner ?? "–"}</td>
                   <td>{r.model ?? "–"}</td>
                   <td className="num">{r.turns}</td>
-                  <td>{r.durationMs !== null ? span(r.durationMs) : t("running")}</td>
-                  <td className="num text-right">{money(r.cost)}</td>
+                  <td>
+                    {r.durationMs !== null ? span(r.durationMs) : t("running")}
+                    {r.durationMs === null && r.progress && <span className="block max-w-[10rem] break-words text-ink/65">{r.progress}</span>}
+                  </td>
+                  <td className="num text-right">{costText(r.cost, r.costUnreported)}</td>
                 </tr>
               ))}
               {runs.filter((r) => r.error || r.agentRun).map((r) => (
                 <tr key={`x${r.id}`}>
                   <td colSpan={6} className="pt-1 text-ink/75">
                     {r.error && <span className="block break-words text-bad">{t("Try {n}", { n: r.try })}: {r.error}</span>}
-                    {r.agentRun && <Link to={`/agents/${r.agentRun}`} className="text-accent-ink underline">{t("Prompt and transcript of try {n}", { n: r.try })}</Link>}
+                    {r.agentRun && <Link to={`/agents/${r.agentRun}/transcript`} className="text-accent-ink underline">{t("Transcript of try {n}", { n: r.try })}</Link>}
                   </td>
                 </tr>
               ))}

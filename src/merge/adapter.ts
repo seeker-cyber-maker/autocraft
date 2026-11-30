@@ -8,7 +8,7 @@ import { guardQueuedBatch, guardQueuedMerge } from "../github/guard.ts";
 import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
 import { loadJobs } from "../data/jobs/index.ts";
-import { resolutionAt } from "../data/task/index.ts";
+import { loadLanding, type Resolution } from "../data/landing/index.ts";
 import { mergeQueueRows } from "../data/item/index.ts";
 import { compareQueueRank } from "./rank.ts";
 import { getBatch, loadBatchRun, loadBatches } from "../data/merge/index.ts";
@@ -32,6 +32,11 @@ export type MergeQueueEntry = {
   fresh: boolean;
   /** A red-main PR's targets: its CI merges when these are fixed and nothing new fails. */
   redMain: FailingTest[] | null;
+  /**
+   * The conflict resolution AutoCraft made on its own side for the head (PrFacts.landing): a batch merges the head with it. Null
+   * when there is none.
+   */
+  resolution: Resolution | null;
 };
 
 /** One repo's queue, in rank order. Items left out since the last queue leave any batch at its next safe point. */
@@ -174,7 +179,7 @@ export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchVie
     // A PR whose branch cannot take that merge brings the gated resolution with it (`resolution`).
     notFixable: async () => "conflicts with the members before it: resolved by a conflict task once they land, not in the batch",
     redMain: (number) => at.get(number)?.redMain ?? null,
-    resolution: (number, head) => resolutionAt(db, { repo, number }, head),
+    resolution: async (number, head) => queuedAt(number, head)?.resolution ?? null,
     grant: (ref, live) => guardQueuedMerge(db, { repo, number: ref.number }, ref.head, live),
     batchGrant: (batch, members, live) => guardQueuedBatch(db, { repo, number: batch.number, head: batch.head }, members, live),
   };
@@ -221,7 +226,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         // the same head since any earlier read, and a row queued after this read is a new round's.
         const rows = await mergeQueueRows(db, repo);
         seen = new Set(rows.map(markOf));
-        batches.push(...await onePass(db, rankQueue(repo, rows), job, apply, deps, log));
+        batches.push(...await onePass(db, await rankedQueue(db, repo, rows), job, apply, deps, log));
       } finally {
         await release(db, queueLease(repo), job.id);
       }
@@ -325,17 +330,23 @@ export async function mergeCallLive(db: Db, started: MergeStarted): Promise<bool
  * (higher first), then start order. A projection of next()'s results; it judges no readiness of its own (design 4.1 lives in next() only).
  */
 export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
-  return rankQueue(repo, await mergeQueueRows(db, repo));
+  return await rankedQueue(db, repo, await mergeQueueRows(db, repo));
 }
 
-/** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says. */
-function rankQueue(repo: string, rows: readonly ItemRow[]): MergeQueue {
+/** The queue of `rows` with each queued head's conflict resolution, which the core keeps for the merge (src/data/landing). */
+async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Promise<MergeQueue> {
+  return rankQueue(repo, rows, await loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head }))));
+}
+
+/** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says, with each head's resolution. */
+function rankQueue(repo: string, rows: readonly ItemRow[], landing: ReadonlyMap<string, { resolution: Resolution | null }>): MergeQueue {
   if (!rows.length) return { repo, entries: [] };
   const entries = rows.map((r): MergeQueueEntry => ({
     item: r.item, head: r.mergeQueued!.head,
     approver: runsAs(r),
     rank: { redMain: r.redMain !== null, weight: r.weight, startedAt: r.started?.at ?? r.mergeQueued!.at },
     fresh: r.mergeQueued!.mode === "direct", redMain: r.redMain,
+    resolution: landing.get(refOf(repo, r.item.number))?.resolution ?? null,
   }));
   entries.sort((a, b) => compareQueueRank({ rank: a.rank, number: a.item.number }, { rank: b.rank, number: b.item.number }));
   return { repo, entries };

@@ -21,7 +21,7 @@ import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
-import type { Wait } from "./item/contract.ts";
+import { itemId, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 
 /** Thresholds, in one place. */
@@ -562,13 +562,13 @@ async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
 /** Core faults shown this long after they happened; a deploy that fixes the code makes the next try pass. */
 const CORE_FAULT_SHOWN_MS = 24 * 3_600_000;
 
-/** AutoCraft's own faults in item core tasks of the last day (src/runner/core-health.ts), while the core is on. */
+/** AutoCraft's own faults in item core tasks of the last day (task_runs.fault, FaultEnd), while the core is on. */
 async function coreFaultsCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   if (!f.core.on) return [];
-  const { faults } = await (await import("./runner/core-health.ts")).loadCoreHealth(db);
-  const out: Check[] = faults.filter((x) => nowMs - Date.parse(x.at) < CORE_FAULT_SHOWN_MS).map((x) => ({
-    id: `core-fault:${x.taskId}`, state: "warn", group: "steps", repo: x.item.split("#")[0], since: x.at, to: itemPath(...splitRef(x.item)),
-    text: `${x.item}: task ${x.taskId} (${x.kind}) stopped on AutoCraft's own fault: ${clip(x.error, 200)}`, brief: "A task stopped on AutoCraft's own fault",
+  const faults = await (await import("./data/task/index.ts")).ownFaultsSince(db, new Date(nowMs - CORE_FAULT_SHOWN_MS).toISOString());
+  const out: Check[] = faults.map((x) => ({
+    id: `core-fault:${x.taskId}`, state: "warn", group: "steps", repo: x.item.repo, since: x.at, to: itemPath(x.item.repo, x.item.number),
+    text: `${itemId(x.item)}: task ${x.taskId} (${x.kind}) stopped on AutoCraft's own fault: ${clip(x.error, 200)}`, brief: "A task stopped on AutoCraft's own fault",
   }) satisfies Check);
   return out.length ? out : [ok("core-faults", "/pipeline", { group: "steps" })];
 }
@@ -584,11 +584,6 @@ async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
   }) satisfies Check);
   return out.length ? out : [ok("core-passes", "/pipeline", { group: "steps" })];
 }
-
-const splitRef = (ref: string): [string, number] => {
-  const i = ref.lastIndexOf("#");
-  return [ref.slice(0, i), Number(ref.slice(i + 1))];
-};
 
 const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
 

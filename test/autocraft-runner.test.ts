@@ -364,3 +364,14 @@ test("Codex gets at most its top effort; Claude takes the whole ladder", () => {
   assert.equal(helper.harnessEffort("medium", "xhigh"), "medium");
   assert.equal(helper.harnessEffort("max", "max"), "max");
 });
+
+test("an open tool call counts as progress up to its own limit and the grace, and the run counts as idle after that", () => {
+  const line = (name: string, input: unknown) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name, input }] } });
+  const build = helper.claudeActivity(line("mcp__work__shell", { command: "cargo build", timeout_sec: 600 }))!.opened[0]!;
+  const quick = helper.claudeActivity(line("mcp__work__shell", { command: "ls" }))!.opened[0]!;
+  assert.ok(build.limitMs > quick.limitMs, "a shell call's limit is its own timeout");
+  const until = build.limitMs + helper.TOOL_GRACE_MS;
+  assert.equal(helper.idleFor(until - 1, 0, [until]), 0, "covered within its limit and the grace");
+  assert.ok(helper.idleFor(until + 60_000, 0, [until]) > 0, "idle once the cover ends, while the call is still open");
+  assert.ok(helper.idleFor(until + 60_000, until + 30_000, [until]) < helper.idleFor(until + 60_000, 0, [until]), "an output line is progress");
+});

@@ -2,7 +2,8 @@
 // prompt's time limit, times its attempts, plus a turn for each lint round, times the items of the job. The registry's `maxMin` (src/stages/registry.ts) is the floor from the history of finished jobs;
 // the deadline is the larger of the two, so a job is never stopped while the code would still let it work.
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
-import { TRY_TURNS_MAX, TURN_CALL, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
+import { TRY_TURNS_MAX, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
+import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 import { stepMaxMin } from "../stages/registry.ts";
 
 /** How long a part of the runner's work fails before it counts as failing (the health check, and which failure it shows). */
@@ -60,21 +61,25 @@ export const SLICE_SHARE = 0.5;
 /** Margin on the bound: a quarter and a few minutes for the work around the calls (git, GitHub, the database). */
 const margin = (min: number): number => Math.ceil(min * 1.25) + 5;
 
+/** The settings job deadlines follow: the hard cap of an item session's turn (setting `session_cap_minutes`). */
+export type DeadlineLimits = { sessionCapMinutes: number };
+const DEFAULT_LIMITS: DeadlineLimits = { sessionCapMinutes: SESSION_LIMIT_DEFAULTS.capMinutes };
+
 /**
  * The item core's task job (src/runner/core-steps.ts): one try of one task, at most TRY_TURNS_MAX turns, each waiting for
- * its Task Runner at most TURN_QUEUE_WAIT_MS and running at most its call's time limit.
+ * its Task Runner at most TURN_QUEUE_WAIT_MS and running at most a session's hard cap (most turns end far sooner).
  */
-const CORE_BOUNDS: Record<string, () => { bound: number; longest: number }> = {
-  task: () => {
-    const turn = TURN_CALL.timeoutSeconds / 60 + TURN_QUEUE_WAIT_MS / 60_000;
+const CORE_BOUNDS: Record<string, (l: DeadlineLimits) => { bound: number; longest: number }> = {
+  task: (l) => {
+    const turn = l.sessionCapMinutes + TURN_QUEUE_WAIT_MS / 60_000;
     return { bound: TRY_TURNS_MAX * turn, longest: turn };
   },
 };
 
-/** The deadline of a job of `step` in minutes. `items`: the job's `limit` param, when it has one. */
-export function stepDeadlineMin(step: string, items?: number): number {
+/** The deadline of a job of `step` in minutes. `items`: the job's `limit` param, when it has one; `limits`: the settings as they are now. */
+export function stepDeadlineMin(step: string, items?: number, limits: DeadlineLimits = DEFAULT_LIMITS): number {
   const core = CORE_BOUNDS[step];
-  if (core) return Math.max(stepMaxMin(step), margin(core().bound));
+  if (core) return Math.max(stepMaxMin(step), margin(core(limits).bound));
   const bound = stepBoundMin(step, items);
   return Math.max(stepMaxMin(step), bound === null ? 0 : margin(bound));
 }
@@ -86,8 +91,8 @@ export function longestCallMin(step: string): number | null {
 }
 
 /** Minutes a job of `step` may show no progress (no new job log line): its longest single call plus 10; the registry floor for a step with no model call. */
-export function stepNoProgressMin(step: string): number {
+export function stepNoProgressMin(step: string, limits: DeadlineLimits = DEFAULT_LIMITS): number {
   const core = CORE_BOUNDS[step];
-  const call = core ? core().longest : longestCallMin(step);
+  const call = core ? core(limits).longest : longestCallMin(step);
   return call === null ? stepMaxMin(step) : Math.ceil(call) + 10;
 }

@@ -4,7 +4,7 @@ import type { View } from "../src/item/contract.ts";
 import { MARKER, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
 
 const base: View = {
-  item: { repo: "r", number: 7 }, kind: "pr", state: "waiting", label: "Waiting", line: "Waiting for CI.", delayed: false, goal: "merge", fullReview: false,
+  item: { repo: "r", number: 7 }, kind: "pr", state: "waiting", label: "Waiting", line: "Waiting for CI.", headline: "Waiting for CI.", delayed: false, goal: "merge", fullReview: false,
   weight: 5, people: { startedBy: "ann", approvedBy: "ann", heldBy: null, answeredBy: null }, question: null, parts: [], task: null, queue: null, link: null, history: [],
 };
 const o = { slug: "bot", base: null };
@@ -23,12 +23,11 @@ test("an open question shows what a yes runs and how to answer", () => {
   assert.ok(!s.line.includes(MARKER));
 });
 
-test("the GitHub comment shows only the state's first clause, without runner, counts or what ends it", () => {
+test("the GitHub comment shows the state's headline, not its whole sentence, and a headline that is only the label once", () => {
   const o = { slug: "bot", base: null };
-  const working = statusText({ ...base, state: "working", label: "Working", line: "Implementing the issue (on mira's Task Runner); ends when the run finishes." }, o).line;
+  const working = statusText({ ...base, state: "working", label: "Working", line: "Implementing the issue (on mira's Task Runner); ends when the run finishes.", headline: "Implementing the issue." }, o).line;
   assert.ok(working.startsWith("**Working.** Implementing the issue."));
   assert.ok(!/Task Runner|ends when/.test(working));
-  const ci = (running: number): string => statusText({ ...base, line: `Waiting for CI on batch 4 (${running} of 7 checks running); ends when the checks settle.` }, o).line;
-  assert.equal(ci(2), ci(5), "a changing count does not edit the comment");
+  assert.match(statusText({ ...base, state: "merged", label: "Merged", line: "Merged.", headline: "Merged." }, o).line, /^\*\*Merged\.\*\*\n/);
 });
 

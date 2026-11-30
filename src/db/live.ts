@@ -60,11 +60,11 @@ export const TOPICS: string[] = [
   "outside", "plans", "jobs", "limits", "usage", "agents", "envs", "build-features", "pr-builds", "nightly", "workspaces", "tasks", "actions",
   "conversations", "fixes", "verify", "preapprovals", "discord", "discord-links", "discord-verify", "downloads", "security", "postmerge", "access", "settings",
   "steps", "rank-inputs", "trace", "remote-helpers", "remote-queue", "remote-room", "remote-calls", "plan-inputs", "job-ends", "task-ends", "github", "auto-stops",
-  "statement-sources", "chat", "prompts", "core",
+  "statement-sources", "chat", "prompts", "core", "live-transcripts",
 ];
 
 /** Topics that read tables other topics already watch: their triggers have names of their own. */
-const OWN_NAMES = new Set(["steps", "trace", "limits", "build-features", "rank-inputs", "remote-queue", "remote-room", "plan-inputs", "job-ends", "task-ends", "auto-stops", "statement-sources"]);
+const OWN_NAMES = new Set(["steps", "trace", "limits", "build-features", "rank-inputs", "remote-queue", "remote-room", "plan-inputs", "job-ends", "task-ends", "auto-stops", "statement-sources", "live-transcripts"]);
 
 /** Topics whose counter moves also send a notification on the channel of the same name (Postgres), for `Db.listen`. */
 export const NOTIFY_TOPICS = ["settings", "prompts"];

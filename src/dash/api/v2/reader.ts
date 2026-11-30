@@ -5,11 +5,17 @@ import type { HiddenRepos } from "../../../hidden-sql.ts";
 import type { Db } from "../../../db/index.ts";
 import type { Req } from "../../types.ts";
 import { canSeeInternals } from "../staff.ts";
-import { hiddenRepos } from "../visible.ts";
+import { blankIfHidden, hiddenRepos } from "../visible.ts";
 
-export type Reader = { staff: boolean; hidden: HiddenRepos; /** Quiet pull requests as `repo#number`; empty for staff, who see them. */ quiet: Set<string> };
+export type Reader = {
+  staff: boolean; hidden: HiddenRepos; /** Quiet pull requests as `repo#number`; empty for staff, who see them. */ quiet: Set<string>;
+  /** Whether the reader may read the text: an operator reads all of it, anyone else none that names a repo hidden from them. */
+  sees(text: string | null | undefined): boolean;
+};
 
 export async function readerOf(db: Db, req: Req): Promise<Reader> {
   const staff = canSeeInternals(req);
-  return { staff, hidden: await hiddenRepos(db, req), quiet: staff ? new Set() : await listQuietPrs(db) };
+  const operator = req.user.role === "operator";
+  const hidden = await hiddenRepos(db, req);
+  return { staff, hidden, quiet: staff ? new Set() : await listQuietPrs(db), sees: (text) => operator || !text || blankIfHidden(text, hidden) !== "" };
 }

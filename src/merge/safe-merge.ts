@@ -51,26 +51,31 @@ export function acceptedFailures(v: PrView, allowFailed: string[]): string[] {
 export const DRAFT_REFUSAL = "PR is a draft";
 
 /**
- * The refusal when every check that stops the merge failed and is accepted here, but GitHub's merge state is BLOCKED: branch protection
- * requires them. The names follow as a JSON array, so the caller can tell which (requiredAccepted).
+ * A refusal: its reason, and `required` when every check that stops the merge failed and is accepted here, but GitHub's merge
+ * state is BLOCKED: branch protection requires those checks.
  */
-const REQUIRED_ACCEPTED = "checks not green: only accepted failures that GitHub's branch protection requires: ";
+export type Refusal = { why: string; required?: string[] };
 
-/** The checks a REQUIRED_ACCEPTED refusal names, or null for any other text. */
-export function requiredAccepted(text: string): string[] | null {
-  const i = text.indexOf(REQUIRED_ACCEPTED);
-  if (i === -1) return null;
+/**
+ * The merge command's stdout on a refusal: one line, the refusal's fields as JSON, beside its reason on stderr. A merge command
+ * that writes nothing there refuses with a reason only.
+ */
+export const refusalLine = (r: Refusal): string => JSON.stringify(r.required?.length ? { required: r.required } : {});
+
+/** The checks GitHub's branch protection requires that a refusal's stdout line (refusalLine) names, or null. */
+export function requiredOf(stdout: string): string[] | null {
+  const line = stdout.trim().split("\n").pop() ?? "";
   try {
-    const v = JSON.parse(text.slice(i + REQUIRED_ACCEPTED.length).trim()) as unknown;
+    const v = (JSON.parse(line) as { required?: unknown }).required;
     return Array.isArray(v) && v.length > 0 && v.every((n) => typeof n === "string") ? (v as string[]) : null;
   } catch { return null; }
 }
 
-/** The reason the PR may not merge on its own state and checks, or null. */
-export function refuseView(v: PrView, allow: string[] = [], allowFailed: string[] = []): string | null {
-  if (v.state !== "OPEN") return `state is ${v.state}`;
-  if (v.isDraft !== false) return DRAFT_REFUSAL;
-  if (v.mergeable !== "MERGEABLE") return `mergeable is ${v.mergeable}`;
+/** Why the PR may not merge on its own state and checks, or null. */
+export function refuseView(v: PrView, allow: string[] = [], allowFailed: string[] = []): Refusal | null {
+  if (v.state !== "OPEN") return { why: `state is ${v.state}` };
+  if (v.isDraft !== false) return { why: DRAFT_REFUSAL };
+  if (v.mergeable !== "MERGEABLE") return { why: `mergeable is ${v.mergeable}` };
   const allowed = allow.filter((a) => a !== "");
   const failOk = failureAllowance(v, allowFailed);
   const rollup = v.statusCheckRollup ?? [];
@@ -87,10 +92,13 @@ export function refuseView(v: PrView, allow: string[] = [], allowFailed: string[
       bad.push(`${name}: ${done ? result : "not finished"}${blocked ? " (accepted here, but GitHub's branch protection requires it)" : ""}`);
     }
   }
-  if (bad.length && held.length === bad.length) return `${REQUIRED_ACCEPTED}${JSON.stringify([...new Set(held)])}`;
-  if (bad.length) return `checks not green:\n${bad.join("\n")}`;
-  if (!rollup.length) return "no checks have run";
-  if (!rollup.some((c) => (c.conclusion ?? c.state) === "SUCCESS")) return "no check succeeded (only skipped or neutral)";
+  if (bad.length && held.length === bad.length) {
+    const required = [...new Set(held)];
+    return { why: `checks not green: only accepted failures that GitHub's branch protection requires: ${required.join(", ")}`, required };
+  }
+  if (bad.length) return { why: `checks not green:\n${bad.join("\n")}` };
+  if (!rollup.length) return { why: "no checks have run" };
+  if (!rollup.some((c) => (c.conclusion ?? c.state) === "SUCCESS")) return { why: "no check succeeded (only skipped or neutral)" };
   return null;
 }
 
@@ -181,7 +189,7 @@ export async function ghExec(args: string[]): Promise<string> {
   });
 }
 
-export type SafeMergeResult = { merged: true; message: string } | { merged: false; reason: string };
+export type SafeMergeResult = { merged: true; message: string } | { merged: false; reason: string; required?: string[] };
 
 export async function safeMerge(
   repo: string, pr: string, method: Method, allow: string[], allowFailed: string[] = [],
@@ -191,16 +199,16 @@ export async function safeMerge(
   /** The head the caller reviewed; a different head on GitHub is refused. */
   expectHead?: string,
 ): Promise<SafeMergeResult> {
-  const refuse = (why: string): SafeMergeResult => ({ merged: false, reason: `REFUSED ${repo}#${pr}: ${why}` });
+  const refuse = (why: string, required?: string[]): SafeMergeResult => ({ merged: false, reason: `REFUSED ${repo}#${pr}: ${why}`, ...(required && { required }) });
   const v = JSON.parse(await gh(["pr", "view", pr, "-R", repo, "--json", "state,isDraft,mergeable,mergeStateStatus,headRefOid,statusCheckRollup"])) as PrView;
   const head = v.headRefOid;
   if (expectHead !== undefined && head !== expectHead) return refuse(`head is ${head.slice(0, 7)}, not the reviewed ${expectHead.slice(0, 7)}`);
-  let why = refuseView(v, allow, allowFailed);
-  if (why) return refuse(why);
+  const viewed = refuseView(v, allow, allowFailed);
+  if (viewed) return refuse(viewed.why, viewed.required);
   const runs = JSON.parse(await gh(["api", `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`])) as { workflow_runs?: Run[] };
   const failOk = failureAllowance(v, allowFailed);
   const allowed = allow.filter((a) => a !== "");
-  why = refuseRuns(runs.workflow_runs ?? [], allowed, failOk, await runJobsOf(repo, runs.workflow_runs ?? [], allowed, failOk, gh));
+  let why = refuseRuns(runs.workflow_runs ?? [], allowed, failOk, await runJobsOf(repo, runs.workflow_runs ?? [], allowed, failOk, gh));
   if (why) return refuse(why);
   why = await refuseChangesRequested(repo, pr, gh) ?? refuseAuthors(JSON.parse(await gh(["pr", "view", pr, "-R", repo, "--json", "author,commits"])) as Commits, method);
   if (why) return refuse(why);
@@ -241,7 +249,11 @@ export const commands = {
       try {
         const r = await safeMerge(a.repo, a.pr, a.method, a.allow, a.allowFailed, ghExec, undefined, true, a.head);
         if (r.merged) console.log(`safe-merge: ${r.message}`);
-        else { console.error(`safe-merge: ${r.reason}`); process.exit(1); }
+        else {
+          console.log(refusalLine({ why: r.reason, ...(r.required && { required: r.required }) }));
+          console.error(`safe-merge: ${r.reason}`);
+          process.exit(1);
+        }
       } catch (e) {
         console.error(`safe-merge: ${(e as Error).message}`);
         process.exit(1);

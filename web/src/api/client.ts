@@ -1,9 +1,9 @@
 import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useRef } from "react";
-import { topicsFor } from "./topics";
+import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
 import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
-import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView } from "./types";
+import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -126,7 +126,7 @@ export interface Api {
     /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
     repos(): Promise<MaintainRepo[]>;
     /** Open questions addressed to the reader. */
-    asked(): Promise<{ count: number }>;
+    asked(): Promise<{ count: number; questions: number; notes: number }>;
   };
   repoSwitch: {
     get(repo: RepoName): Promise<RepoSwitch>;
@@ -251,6 +251,8 @@ export interface Api {
   agents: {
     /** One full transcript of a run; operators and maintainers only. */
     transcript(runId: number, id: number): Promise<TranscriptView>;
+    /** A run's newest stored transcript, or its live events after batch `after` while none is stored; operators and maintainers only. */
+    runTranscript(runId: number, after?: number): Promise<RunTranscriptView>;
   };
   /** Operator only: where model-call transcripts are stored. `test` without input checks the active store. */
   transcriptStore: {
@@ -362,6 +364,9 @@ export function useQuery<T>(key: string, fn: (api: Api) => Promise<T>, opts: { p
   return { data: q.data, error: q.error ?? undefined, loading: q.isPending || q.isPlaceholderData, refetch: again };
 }
 
+/** A key's topics with `more` added; a key that follows every change keeps doing so. */
+const withTopics = (base: Topic[] | null, more: Topic[] | undefined): Topic[] | null => (base && more?.length ? [...base, ...more] : base);
+
 export interface PagedQuery<P> {
   /** Every loaded page, first to last; undefined until the first one arrives. */
   pages?: P[];
@@ -378,7 +383,7 @@ export interface PagedQuery<P> {
  * A cursor-paged list in the shared cache. A change event refetches every loaded page in order, so
  * "Show more" keeps its place. `next` gives the cursor of the page after `page`, or null on the last one.
  */
-export function usePagedQuery<P>(key: string, fn: (api: Api, cursor: string | undefined) => Promise<P>, next: (page: P) => string | null | undefined, opts: { keepPageMs?: number } = {}): PagedQuery<P> {
+export function usePagedQuery<P>(key: string, fn: (api: Api, cursor: string | undefined) => Promise<P>, next: (page: P) => string | null | undefined, opts: { keepPageMs?: number; /** Topics followed besides the key's, for as long as they are passed. */ moreTopics?: Topic[] } = {}): PagedQuery<P> {
   const api = useApi();
   // With `keepPageMs`, a change event refetches the first page only; a later page is read again when its cursor changed or its copy is older than that.
   const kept = useRef(new Map<string, { page: P; at: number }>());
@@ -399,7 +404,8 @@ export function usePagedQuery<P>(key: string, fn: (api: Api, cursor: string | un
     },
     initialPageParam: undefined,
     getNextPageParam: (last) => next(last) ?? undefined,
-    meta: { topics: topicsFor(key) },
+    // The observer hands its latest options to the query on every render, so a change of `moreTopics` applies at once.
+    meta: { topics: withTopics(topicsFor(key), opts.moreTopics) },
     placeholderData: keepPreviousData,
   });
   const { refetch, fetchNextPage } = q;

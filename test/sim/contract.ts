@@ -30,13 +30,23 @@ export interface FakeGithub {
   writes(): { at: string; item: ItemKey | null; kind: string; as: string | null }[];
 }
 
+/**
+ * Session work with a duration: the task needs `minutes` of session time in its workspace, counted across the runs that go
+ * on in that workspace. A turn runs at most the session cap (SESSION_LIMIT_DEFAULTS.capMinutes) and is then stopped at the
+ * cap; the rest is done by the run that goes on from the same workspace. `stalls`: that many turns first show no progress and
+ * are stopped at the idle limit. When the work is done the turn reports `pushed`.
+ */
+export type SessionWork = { minutes: number; stalls?: number };
+/** How a scripted turn ends: a report, an InfraLayer (that layer's InfraError), or session work with a duration. */
+export type SimEnd = SessionReport | InfraLayer | SessionWork;
+
 /** Task Runners: who is connected, and how each task kind's turns end. */
 export interface FakeRunners {
   /** `optIn` null switches the runner to Manual only. */
   connect(login: string, o?: { slots?: number; optIn?: { repos: string[] | "all"; kinds?: TaskKind[] } | null }): Promise<void>;
   disconnect(login: string): Promise<void>;
   /** The reports the next turns of `kind` on `item` return, in order; an InfraLayer instead throws that layer's InfraError. */
-  script(item: ItemKey, kind: TaskKind, ends: (SessionReport | InfraLayer)[]): void;
+  script(item: ItemKey, kind: TaskKind, ends: SimEnd[]): void;
   /** How long a turn takes on the clock. */
   latency(ms: number): void;
 }

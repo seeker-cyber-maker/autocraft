@@ -14,5 +14,5 @@ export async function get(db: Db, req: Req): Promise<StatsResponse> {
   const r = await reader(db, req);
   const now = Date.now();
   const s = await taskStats(db, repos, new Date(now - DAYS * 24 * 3600_000).toISOString());
-  return { now: new Date(now).toISOString(), days: DAYS, kinds: s.kinds.map((k) => ({ ...k, kind: k.kind as TaskKind })), queued: s.queued, running: s.running, cost: r.staff ? s.cost : null };
+  return { now: new Date(now).toISOString(), days: DAYS, kinds: s.kinds.map((k) => ({ ...k, kind: k.kind as TaskKind })), queued: s.queued, running: s.running, cost: r.staff ? s.cost : null, ...(r.staff && s.costUnreported > 0 && { costUnreported: s.costUnreported }) };
 }

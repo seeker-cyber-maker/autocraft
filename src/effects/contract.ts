@@ -2,7 +2,7 @@
 // sends them through src/github/write.ts, idempotently. A failed effect is retried by the infra rule and never changes the
 // item's state. The two exceptions of design 3.6, a refused merge and a missing token, come from the merge mechanics as
 // MergeEvents (src/merge/adapter.ts), never from an effect's outcome.
-import type { ItemKey } from "../item/contract.ts";
+import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
@@ -22,8 +22,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "comment-edit"; commentId: string; body: string }
   /** The one status comment per started item, edited when the state line changes. */
   | { kind: "status-comment"; line: string; body: string }
-  /** A reply on the surface that asked (a Discord interaction, an agent call), besides the item's conversation. */
-  | { kind: "reply"; via: "github" | "discord" | "agent" | "dashboard"; ref: string | null; body: string }
+  /**
+   * A reply on the surface that asked (a Discord interaction, an agent call), besides the item's conversation. A message's reply
+   * (ReplyEvent) also carries every item's line and what a follow records: on Discord its thread follows the items that ran.
+   */
+  | { kind: "reply"; via: "github" | "discord" | "agent" | "dashboard"; ref: string | null; body: string; items?: ReplyLine[]; follow?: ReplyFollow }
   | { kind: "approve-runs"; head: string }
   | { kind: "rerun-failed"; head: string; runIds: string[] }
   /**

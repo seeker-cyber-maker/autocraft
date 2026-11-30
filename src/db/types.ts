@@ -1266,9 +1266,6 @@ export interface ItemEventInbox {
   next_at: string;
   created_at: string;
   failed_at: string | null;
-  linked_head: string | null;
-  linked_body: string | null;
-  linked_at: string | null;
   error: string | null;
 }
 
@@ -1295,7 +1292,6 @@ export interface ItemLinks {
   source: string;
   head: string | null;
   pin: string | null;
-  task_id: number | null;
   at: string;
 }
 
@@ -1464,6 +1460,7 @@ export interface ItemState {
   red_main: string | null;
   version: Generated<number>;
   updated_at: string;
+  ignored: Generated<string>;
 }
 
 export interface ItemStatus {
@@ -1641,6 +1638,16 @@ export interface Jobs {
   effects: number | null;
 }
 
+export interface LandingRefusals {
+  repo: string;
+  number: number;
+  head: string;
+  why: string;
+  detail: string;
+  task_id: number | null;
+  at: string;
+}
+
 export interface LaneNext {
   lane: string;
   total: number;
@@ -1662,6 +1669,17 @@ export interface LeaderLeases {
   holder: string;
   epoch: number;
   expires_ms: number;
+}
+
+export interface LiveTranscriptChunks {
+  id: Generated<number>;
+  run_id: number;
+  call_id: number;
+  lines: string;
+  events: number;
+  omitted: Generated<number>;
+  bytes: number;
+  at_ms: number;
 }
 
 export interface LivenessItems {
@@ -2168,6 +2186,7 @@ export interface PrChecks {
   maintainer_can_modify: number | null;
   fetched_at: string;
   merge_state: string | null;
+  rerun_at: string | null;
 }
 
 export interface PrCommits {
@@ -2194,9 +2213,6 @@ export interface PrDeps {
   fails: Generated<number>;
   failed_since: string | null;
   failed_at: string | null;
-  linked_head: string | null;
-  linked_body: string | null;
-  linked_at: string | null;
 }
 
 export interface PrFiles {
@@ -2407,6 +2423,7 @@ export interface RemoteCalls {
   for_login: string | null;
   own_lane: Generated<number>;
   bound_slot: Generated<number>;
+  lane: string | null;
   released_by: string | null;
   released_at: number | null;
   release_wait_ms: number | null;
@@ -2432,6 +2449,7 @@ export interface RemoteCalls {
   refusals: Generated<number>;
   refused_token: number | null;
   lease_timeout_ms: number | null;
+  stop: string | null;
 }
 
 export interface RemoteChecks {
@@ -2559,6 +2577,19 @@ export interface Repos {
   synced_at: string | null;
   high_water: string | null;
   reconciled_at: string | null;
+}
+
+export interface Resolutions {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  head: string;
+  base: string;
+  commit_sha: string | null;
+  remote: string | null;
+  branch: string | null;
+  task_id: number | null;
+  at: string;
 }
 
 export interface ReviewBlockers {
@@ -2905,11 +2936,14 @@ export interface TaskRuns {
   outcome: string | null;
   layer: string | null;
   error: string | null;
+  fault: string | null;
   end_data: string | null;
   gate: string | null;
   turns: Generated<number>;
   cost: Generated<number>;
   transcript: string | null;
+  login_cuts: Generated<number>;
+  cost_unreported: Generated<number>;
 }
 
 export interface Tasks {
@@ -3274,9 +3308,11 @@ export interface DB {
   job_items: JobItems;
   job_log_chunks: JobLogChunks;
   jobs: Jobs;
+  landing_refusals: LandingRefusals;
   lane_next: LaneNext;
   lane_state: LaneState;
   leader_leases: LeaderLeases;
+  live_transcript_chunks: LiveTranscriptChunks;
   liveness_items: LivenessItems;
   liveness_state: LivenessState;
   main_ci: MainCi;
@@ -3348,6 +3384,7 @@ export interface DB {
   reporter_states: ReporterStates;
   reporter_tokens: ReporterTokens;
   repos: Repos;
+  resolutions: Resolutions;
   review_blockers: ReviewBlockers;
   review_followups: ReviewFollowups;
   review_gates: ReviewGates;
@@ -3517,9 +3554,11 @@ export interface DB {
   "main.job_items": JobItems;
   "main.job_log_chunks": JobLogChunks;
   "main.jobs": Jobs;
+  "main.landing_refusals": LandingRefusals;
   "main.lane_next": LaneNext;
   "main.lane_state": LaneState;
   "main.leader_leases": LeaderLeases;
+  "main.live_transcript_chunks": LiveTranscriptChunks;
   "main.liveness_items": LivenessItems;
   "main.liveness_state": LivenessState;
   "main.main_ci": MainCi;
@@ -3591,6 +3630,7 @@ export interface DB {
   "main.reporter_states": ReporterStates;
   "main.reporter_tokens": ReporterTokens;
   "main.repos": Repos;
+  "main.resolutions": Resolutions;
   "main.review_blockers": ReviewBlockers;
   "main.review_followups": ReviewFollowups;
   "main.review_gates": ReviewGates;
@@ -3740,9 +3780,9 @@ export const COLUMNS = {
   item_areas: ["repo", "number", "area", "source", "confidence", "list_version", "at"],
   item_changes: ["seq", "repo", "number"],
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
-  item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "linked_head", "linked_body", "linked_at", "error"],
+  item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "error"],
   item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
-  item_links: ["repo", "number", "on_repo", "on_number", "source", "head", "pin", "task_id", "at"],
+  item_links: ["repo", "number", "on_repo", "on_number", "source", "head", "pin", "at"],
   item_notes: ["id", "repo", "number", "from_login", "to_login", "text", "at", "read_at"],
   item_plans: ["repo", "number", "kind", "head", "state", "item_state", "actions", "wait", "reasons", "note", "view", "planned_at"],
   item_plans_rev: ["id", "rev"],
@@ -3755,7 +3795,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -3764,9 +3804,11 @@ export const COLUMNS = {
   job_items: ["id", "job_id", "repo", "number", "outcome", "at", "ref"],
   job_log_chunks: ["job_id", "seq", "start", "next_start", "chunk", "at"],
   jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects"],
+  landing_refusals: ["repo", "number", "head", "why", "detail", "task_id", "at"],
   lane_next: ["lane", "total", "items", "at"],
   lane_state: ["kind", "step", "repo", "value", "job_id", "at"],
   leader_leases: ["role", "holder", "epoch", "expires_ms"],
+  live_transcript_chunks: ["id", "run_id", "call_id", "lines", "events", "omitted", "bytes", "at_ms"],
   liveness_items: ["repo", "number", "kind", "verdict", "cause", "state", "wait", "phase", "since", "checked_at"],
   liveness_state: ["id", "checked_at", "open"],
   main_ci: ["repo", "head_sha", "branch", "state", "failing", "checks", "committed_at", "headline", "first_seen_at", "state_changed_at", "updated_at", "settled_state"],
@@ -3808,9 +3850,9 @@ export const COLUMNS = {
   postmerge_followups: ["repo", "number", "review_at", "finding", "title", "issue_number", "url", "state", "at", "duplicate_of", "attempts", "note"],
   postmerge_reviews: ["repo", "number", "merge_sha", "at", "model", "run_id", "findings", "error", "tries"],
   pr_builds: ["repo", "number", "head_sha", "base_sha", "scope", "task_id", "retried", "state", "summary", "ci_overall", "disagree", "created_at", "finished_at"],
-  pr_checks: ["repo", "number", "head_oid", "state", "is_draft", "overall", "checks", "mergeable", "maintainer_can_modify", "fetched_at", "merge_state"],
+  pr_checks: ["repo", "number", "head_oid", "state", "is_draft", "overall", "checks", "mergeable", "maintainer_can_modify", "fetched_at", "merge_state", "rerun_at"],
   pr_commits: ["repo", "number", "oid", "committed_at", "author", "first_seen_at", "co_authors", "message", "seen_at"],
-  pr_deps: ["repo", "number", "head", "ecosystems", "pins", "note", "read_at", "fail_head", "fails", "failed_since", "failed_at", "linked_head", "linked_body", "linked_at"],
+  pr_deps: ["repo", "number", "head", "ecosystems", "pins", "note", "read_at", "fail_head", "fails", "failed_since", "failed_at"],
   pr_files: ["repo", "number", "head", "path", "additions", "deletions", "change_type"],
   pr_head_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   pr_status_comments: ["repo", "number", "comment_id", "author", "line", "steps", "final", "failures", "retry_at", "updated_at", "pinged", "ping_failures"],
@@ -3823,7 +3865,7 @@ export const COLUMNS = {
   release_apps: ["repo", "name", "stars", "updated_at"],
   release_assets: ["asset_id", "repo", "release_id", "tag", "release_name", "published_at", "prerelease", "name", "platform", "processor", "format", "downloads", "first_seen", "updated_at", "gone_at"],
   remote_call_items: ["call_id", "pos", "repo", "number"],
-  remote_calls: ["id", "job_id", "step", "stage", "run_id", "prompt_id", "prompt_version", "tier", "effort", "asked_model", "bundle", "state", "items", "repo", "class", "level", "since", "seen_at", "queued_since", "queued_ms", "user_login", "harness", "harness_version", "model", "lease_secret_hash", "token_id", "leased_at", "heartbeat_at", "started_at", "claim_id", "attempt", "max_attempts", "timeout_ms", "parent_id", "sticky_login", "for_login", "own_lane", "bound_slot", "released_by", "released_at", "release_wait_ms", "setup_retries", "progress", "reply", "usage", "turns", "session_id", "duration_ms", "error", "ended_at", "reference_repo", "root", "authors", "picked_by", "picked_at", "pick_until", "no_taker_since", "bundle_hash", "consumed_at", "base_stdin", "refusals", "refused_token", "lease_timeout_ms"],
+  remote_calls: ["id", "job_id", "step", "stage", "run_id", "prompt_id", "prompt_version", "tier", "effort", "asked_model", "bundle", "state", "items", "repo", "class", "level", "since", "seen_at", "queued_since", "queued_ms", "user_login", "harness", "harness_version", "model", "lease_secret_hash", "token_id", "leased_at", "heartbeat_at", "started_at", "claim_id", "attempt", "max_attempts", "timeout_ms", "parent_id", "sticky_login", "for_login", "own_lane", "bound_slot", "lane", "released_by", "released_at", "release_wait_ms", "setup_retries", "progress", "reply", "usage", "turns", "session_id", "duration_ms", "error", "ended_at", "reference_repo", "root", "authors", "picked_by", "picked_at", "pick_until", "no_taker_since", "bundle_hash", "consumed_at", "base_stdin", "refusals", "refused_token", "lease_timeout_ms", "stop"],
   remote_checks: ["id", "call_id", "run_id", "input", "state", "result", "requested_at", "ended_at"],
   remote_cooloffs: ["login", "until", "reason", "failures", "failures_since"],
   remote_helpers: ["token_id", "login", "readiness", "until", "reason", "harness", "models", "reserve", "usage", "reported_at", "slots", "busy", "last_error", "helper_version", "login_renews_at", "idle_claim_at", "idle_tiers", "idle_repos", "machine"],
@@ -3838,6 +3880,7 @@ export const COLUMNS = {
   reporter_states: ["state_hash", "reporter", "expires_at", "verifier"],
   reporter_tokens: ["reporter", "github_id", "login", "token_enc", "version", "updated_at", "status"],
   repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "reconciled_at"],
+  resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
   review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures"],
@@ -3864,7 +3907,7 @@ export const COLUMNS = {
   sync_requests: ["repo", "number", "event", "requested_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
-  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "end_data", "gate", "turns", "cost", "transcript"],
+  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at"],

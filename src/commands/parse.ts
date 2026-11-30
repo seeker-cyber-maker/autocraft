@@ -24,7 +24,8 @@
 // can we, ?) leave a message unread, except the hold phrases "not yet", "not now" and "don't merge yet"; inside a fix's words too.
 // Quoted lines and code are not read; inline code in a fix's words stays part of them.
 import { commentLines } from "../github/comment-lines.ts";
-import { parseBranch, parsePrRef } from "../task/kinds/repin-manifest.ts";
+import { parsePrRef } from "../task/kinds/repin-manifest.ts";
+import { parseBranch } from "../github/branch-name.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
 import { commandOf, COMMANDS, HOLD_WORDS, weightWord, YES_TRAILERS, YES_WORDS } from "./vocab.ts";
 

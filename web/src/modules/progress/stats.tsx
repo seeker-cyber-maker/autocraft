@@ -3,7 +3,7 @@
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
 import { Pending } from "../../ui/atoms/Pending";
-import { num } from "../../lib/format";
+import { costText, num } from "../../lib/format";
 import { Overview } from "./views";
 
 function TasksBlock() {
@@ -15,7 +15,7 @@ function TasksBlock() {
       <div className="flex h-10 items-center gap-2 border-b border-line px-4">
         <h2 id="work-h" className="text-sm font-semibold">{t("Work of the last {n} days", { n: s.days })}</h2>
         <span className="ml-auto text-xs text-ink/50">
-          {t("{q} queued, {r} running", { q: s.queued, r: s.running })}{s.cost !== null ? ` · $${s.cost.toFixed(2)}` : ""}
+          {t("{q} queued, {r} running", { q: s.queued, r: s.running })}{s.cost !== null ? ` · ${costText(s.cost, s.costUnreported)}` : ""}
         </span>
       </div>
       {s.kinds.length === 0 ? <p className="p-4 text-sm text-ink/60">{t("No tasks yet.")}</p> : (

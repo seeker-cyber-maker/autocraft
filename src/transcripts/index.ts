@@ -32,7 +32,7 @@ export const SETTING_KEY = "transcript_store";
 const SECRET_AAD = "settings:transcript_store";
 /** Per entry and per page, what the transcript view returns; the download has everything. */
 const ENTRY_TEXT_MAX = 20_000;
-const ENTRIES_MAX = 4000;
+export const ENTRIES_MAX = 4000;
 
 type Saved = { kind: "local" } | { kind: "s3"; endpoint: string; bucket: string; prefix: string; accessKeyId: string; secret: string | null };
 export type ActiveStore =
@@ -210,7 +210,8 @@ const asText = (c: unknown): string => {
 
 /** The readable entries of one stored event: Claude's stream-json events by block, Codex's completed items; anything else as JSON. */
 export function entriesOf(at: string | null, ev: any): TranscriptEntry[] {
-  const sub = typeof ev?.parent_tool_use_id === "string" ? { sub: true } : {};
+  const sub = typeof ev?.parent_tool_use_id === "string" ? { sub: true, parent: ev.parent_tool_use_id.slice(0, 200) } : {};
+  const idOf = (v: unknown): { id?: string } => (typeof v === "string" && v ? { id: v.slice(0, 200) } : {});
   const e = (kind: TranscriptEntry["kind"], text: string, more: Partial<TranscriptEntry> = {}): TranscriptEntry => ({ at, kind, ...cap(text), ...sub, ...more });
   switch (ev?.type) {
     case "system":
@@ -223,8 +224,8 @@ export function entriesOf(at: string | null, ev: any): TranscriptEntry[] {
       return content.flatMap((b: any): TranscriptEntry[] => {
         if (b?.type === "text") return [e(ev.type === "user" ? "user" : "text", String(b.text ?? ""))];
         if (b?.type === "thinking") return [e("thinking", String(b.thinking ?? ""))];
-        if (b?.type === "tool_use") return [e("tool", JSON.stringify(b.input ?? null, null, 2), { name: String(b.name ?? "tool") })];
-        if (b?.type === "tool_result") return [e("result", asText(b.content), { ...(b.is_error === true && { isError: true }) })];
+        if (b?.type === "tool_use") return [e("tool", JSON.stringify(b.input ?? null, null, 2), { name: String(b.name ?? "tool"), ...idOf(b.id) })];
+        if (b?.type === "tool_result") return [e("result", asText(b.content), { ...idOf(b.tool_use_id), ...(b.is_error === true && { isError: true }) })];
         return [];
       });
     }
@@ -235,8 +236,8 @@ export function entriesOf(at: string | null, ev: any): TranscriptEntry[] {
       if (it.type === "agent_message") return [e("text", String(it.text ?? ""))];
       if (it.type === "reasoning") return [e("thinking", String(it.text ?? ""))];
       if (it.type === "mcp_tool_call") {
-        return [e("tool", JSON.stringify(it.arguments ?? null, null, 2), { name: `mcp__${String(it.server ?? "")}__${String(it.tool ?? "")}` }),
-          e("result", asText(it.result?.content ?? it.error ?? ""), { ...(it.status === "failed" && { isError: true }) })];
+        return [e("tool", JSON.stringify(it.arguments ?? null, null, 2), { name: `mcp__${String(it.server ?? "")}__${String(it.tool ?? "")}`, ...idOf(it.id) }),
+          e("result", asText(it.result?.content ?? it.error ?? ""), { ...idOf(it.id), ...(it.status === "failed" && { isError: true }) })];
       }
       return [e("event", JSON.stringify(it, null, 2))];
     }

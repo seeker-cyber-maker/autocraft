@@ -3,7 +3,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { triesKey, type By, type ItemKey, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import type { CannotBlock, GateRecord, InfraLayer, RunEnd, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, TaskTrigger } from "../../task/contract.ts";
+import { STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
@@ -124,17 +125,18 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
 
 /**
  * Whether a task's end leaves what started it in place: a nothing-to-do, a pushing kind that only replied, or a delta review
- * with no accepted verdict.
+ * with no accepted verdict. A nothing-to-do moved the item on when it marked parts fixed (a fix that found them made), found
+ * that the branch cannot take the default branch's merge (`landing`: the PR goes to a merge batch), or kept the head as it is
+ * for a batch (`resolution`).
  */
+/** The landing an older release kept in a task's result (`forkWorkflows`, `pushDenied`), which its tries still read as progress. */
+const legacyLanding = (result: TaskResult | null): boolean => {
+  const old = result as { forkWorkflows?: string[]; pushDenied?: string } | null;
+  return !!old?.forkWorkflows?.length || !!old?.pushDenied;
+};
+
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  // A nothing-to-do that marked parts fixed (a fix that found them made) moved the item on, and so did a ci-fix of a fork's own
-  // CI that found nothing on a branch that cannot take the default branch: the PR goes to a merge batch (next() 16). So did a
-  // conflict task that left the merge to a batch: it resolved the conflict on AutoCraft's side, or found it cannot reach the
-  // branch, and next() starts that resolution (next() 13).
-  if (outcome === "nothing-to-do") {
-    if (task.kind === "conflict" && (result?.resolution || result?.forkWorkflows?.length || result?.pushDenied)) return false;
-    return !result?.fixedParts?.length && !(task.kind === "ci-fix" && result?.forkWorkflows?.length);
-  }
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution && !legacyLanding(result);
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
@@ -147,8 +149,9 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
  * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. Not counted:
- * AutoCraft's own faults (layer `harness`) and the newest run of a running task, whose end the reducer is applying now.
- * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as layer `harness`) counts under the code it
+ * AutoCraft's own faults (FaultEnd), progress stops, and the newest run of a running task, whose end the reducer is applying
+ * now. A progress stop the retry rule did not let go on (its task had a stop that went on already) was a failed work try.
+ * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
  * ended, it no longer counts, so the step is tried again under the new code, unless the newest counted try of its key was
  * the work's failure. A null head counts the tasks at every head:
@@ -168,7 +171,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const tasks = scoped(q.k.selectFrom("tasks as t")
     .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
-  const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.ended_at"])
+  const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
   const endedSince = new Set(runRows.filter((r) => since !== null && r.ended_at !== null && (r.ended_at as string) >= since).map((r) => Number(r.task_id)));
@@ -192,8 +195,6 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const result = parse<TaskResult | null>(t.result as string | null, null);
     const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], result);
     if (stalled) { e.work += 1; stalledTasks.add(Number(t.id)); }
-    if (t.state === "done" && result?.forkWorkflows?.length) e.forkWorkflows = true;
-    if (t.state === "done" && result?.pushDenied) e.pushDenied = true;
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }
@@ -204,6 +205,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const releasable = new Map<TriesKey, number>();
   const lastTry = new Map<TriesKey, { at: string; own: boolean }>();
   const tried = (key: TriesKey, at: string, own: boolean) => { if (at >= (lastTry.get(key)?.at ?? "")) lastTry.set(key, { at, own }); };
+  // Per task: its stops that a later run went on from, before the run read now (stopsOfRuns).
+  const wentOn = new Map<number, number>();
   for (const r of runRows) {
     if (r.ended_at === null) continue;
     const taskId = Number(r.task_id);
@@ -212,62 +215,35 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const ended = r.ended_at as string;
     const applying = running.has(taskId) && newest.get(taskId) === Number(r.id);
     const key = keyOfTask.get(taskId)!;
-    if (r.end_kind === "infra" && r.layer !== "harness" && (since === null || ended >= since) && !applying) e.infra += 1;
+    // A progress stop is never an own fault.
+    const stopped = r.end_kind === "infra" && isStopLayer(r.layer as string | null);
+    const own = !stopped && ownFault(r);
+    const before = wentOn.get(taskId) ?? 0;
+    if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
+    // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
+    const countedStop = stopped && before >= STOPS_CONTINUED_MAX;
+    if (r.end_kind === "infra" && !stopped && !own && (since === null || ended >= since) && !applying) e.infra += 1;
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
-    if (r.outcome === "failed" && left > 0 && !applying) {
+    if (countedStop && left > 0 && !applying) {
       triesLeft.set(taskId, left - 1);
-      const own = r.layer === "harness";
+      tried(key, ended, false);
+    } else if (r.outcome === "failed" && left > 0 && !applying) {
+      triesLeft.set(taskId, left - 1);
       tried(key, ended, own);
       if (own && releasedAt !== null && ended < releasedAt) releasable.set(key, (releasable.get(key) ?? 0) + 1);
       else if (own) e.own = (e.own ?? 0) + 1;
     } else if (r.end_kind === "outcome" && stalledTasks.has(taskId) && newest.get(taskId) === Number(r.id)) tried(key, ended, false);
     if (e.lastEndedAt === undefined || ended >= e.lastEndedAt) {
       e.lastEndedAt = ended;
-      if (r.end_kind === "infra") e.lastLayer = r.layer as InfraLayer;
-      else delete e.lastLayer;
+      delete e.lastLayer;
+      delete e.lastFault;
+      if (r.end_kind === "infra" && own) e.lastFault = true;
+      else if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
     }
   }
   for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
-  // The resolution is the batch's whatever the tries count since (resolutionAt): a reset of the tries keeps it.
-  const res = head === null ? null : await resolutionRow(db, item, head);
-  if (res) (out.conflict ??= { head, since, work: 0, infra: 0 }).resolution = { commit: res.commit, at: res.at };
   return out;
-}
-
-/**
- * The newest conflict resolution AutoCraft made on its own side for a PR at `head` (`TaskResult.resolution`), for the merge
- * batch to take: the resolved merge commit and the repository and branch that hold it, or a null commit when the default branch merged
- * cleanly then. Null when there is none.
- */
-export async function resolutionAt(db: Db, item: ItemKey, head: string): Promise<{ commit: string | null; remote?: string; branch?: string } | null> {
-  const r = await resolutionRow(db, item, head);
-  return r ? { commit: r.commit, ...(r.remote ? { remote: r.remote } : {}), ...(r.branch ? { branch: r.branch } : {}) } : null;
-}
-
-/** The newest conflict resolution at `head` (resolutionAt) with when its task ended. */
-async function resolutionRow(db: Db, item: ItemKey, head: string): Promise<NonNullable<TaskResult["resolution"]> & { at: string } | null> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(["result", "ended_at", "created_at"]).where("repo", "=", item.repo).where("number", "=", item.number)
-    .where("kind", "=", "conflict").where("state", "=", "done").where("outcome", "=", "nothing-to-do").where("head_at_start", "=", head).orderBy("id", "desc"));
-  for (const r of rows) {
-    const res = parse<TaskResult | null>(r.result as string | null, null)?.resolution;
-    if (res) return { ...res, at: (r.ended_at as string | null) ?? (r.created_at as string) };
-  }
-  return null;
-}
-
-/** The branches AutoCraft pushed an item's conflict resolutions to, each with its repository (owner/name), once each. */
-export async function resolutionBranches(db: Db, item: ItemKey): Promise<{ remote: string; branch: string }[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(["result"]).where("repo", "=", item.repo).where("number", "=", item.number)
-    .where("kind", "=", "conflict").where("state", "=", "done").where("outcome", "=", "nothing-to-do"));
-  const out = new Map<string, { remote: string; branch: string }>();
-  for (const r of rows) {
-    const res = parse<TaskResult | null>(r.result as string | null, null)?.resolution;
-    if (res?.remote && res.branch) out.set(`${res.remote}:${res.branch}`, { remote: res.remote, branch: res.branch });
-  }
-  return [...out.values()];
 }
 
 // ---- task_runs
@@ -275,25 +251,41 @@ export async function resolutionBranches(db: Db, item: ItemKey): Promise<{ remot
 type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
-  error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; transcript: string | null;
+  fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
 };
 const RUN_COLS = kx.cols("task_runs");
 
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
 
+/** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
+type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
+
+/**
+ * Whether a run failed on AutoCraft's own fault: fault `own`, or layer `harness`, the only mark of a release before the fault
+ * column. Drop the layer test with the layer write in endRun, after the next deploy after 2026-12-07.
+ */
+const ownFault = (r: { fault: string | null; layer: string | null }): boolean => r.fault === "own" || r.layer === "harness";
+
 function endOf(r: RunDbRow): RunEnd | null {
   if (r.end_kind === null) return null;
-  if (r.end_kind === "infra") return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
+  if (r.end_kind === "infra" && isStopLayer(r.layer)) {
+    const d = parse<StoppedData>(r.end_data, { limit: "cap", note: "" });
+    const wentOn = wentOnOfLayer(r.layer as string);
+    return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
+  }
+  const own = ownFault(r);
+  if (r.end_kind === "infra") return own ? { end: "fault", error: r.error ?? "" } : { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
   const d = parse<OutcomeData>(r.end_data, {});
-  if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}), ...(r.layer === "harness" ? { own: true as const } : {}) };
+  if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}), ...(own ? { own: true as const } : {}) };
   return { end: "outcome", outcome: r.outcome as "pushed", result: d.result ?? { summary: "" }, ...(d.pushedHead ? { pushedHead: d.pushedHead } : {}) };
 }
 
 const runOf = (r: RunDbRow): TaskRun => ({
   id: Number(r.id), taskId: Number(r.task_id), try: Number(r.try),
   runner: r.runner_login === null ? null : { login: r.runner_login, helper: r.runner_helper }, callId: r.call_id, workspaceId: r.workspace_id,
-  claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost), transcript: r.transcript,
+  claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost),
+  ...(Number(r.cost_unreported) > 0 && { costUnreported: Number(r.cost_unreported) }), transcript: r.transcript,
 });
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
@@ -312,18 +304,48 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
 export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; turns?: number; cost?: number; transcript?: string | null }): Promise<boolean> {
   const q = queryDb(db);
   let error: string | null = null, endData: string | null = null;
-  // An own fault's failed try keeps layer `harness`, which triesAt reads to release it under new code; a cannot end is never one.
-  const ownFault = end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot;
-  if (end.end === "infra") error = end.error;
-  else if (end.outcome === "failed") {
+  // An own fault (and an own failed try, which triesAt releases under new code; a cannot end is never one) is fault `own`.
+  // AutoCraft's own fault is stored as an end without an outcome, as an infra end is. Layer `harness` beside fault `own` keeps
+  // a rollback to the release before the fault column reading both as AutoCraft's own; drop it after the next deploy after
+  // 2026-12-07 (with ownFault's layer test).
+  const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
+  if (end.end === "infra" || end.end === "fault") error = end.error;
+  else if (end.end === "stopped") {
+    error = end.error;
+    endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
+  } else if (end.outcome === "failed") {
     error = end.why;
     endData = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : ownFault ? "harness" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
+}
+
+/** Whether a run ended on AutoCraft's own fault (FaultEnd) after `after`, or ever when `after` is null. */
+export async function ownFaultAfter(db: Db, after: string | null): Promise<boolean> {
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("task_runs").select("id").where((eb) => eb.or([eb("fault", "=", "own"), eb("layer", "=", "harness")])).where("end_kind", "=", "infra");
+  if (after !== null) sel = sel.where("ended_at", ">", after);
+  return (await q.get(sel.limit(1))) !== undefined;
+}
+
+/** The runs that ended on AutoCraft's own fault (FaultEnd) at or after `since`, newest task first, one per task. */
+export async function ownFaultsSince(db: Db, since: string): Promise<{ taskId: number; kind: string; item: ItemKey; at: string; error: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
+    .select(["r.task_id", "t.kind", "t.repo", "t.number", "r.ended_at", "r.error"])
+    .where((eb) => eb.or([eb("r.fault", "=", "own"), eb("r.layer", "=", "harness")])).where("r.end_kind", "=", "infra").where("r.ended_at", ">=", since).orderBy("r.id", "desc").limit(50));
+  const seen = new Set<number>();
+  return rows.flatMap((r) => {
+    const taskId = Number(r.task_id);
+    if (seen.has(taskId)) return [];
+    seen.add(taskId);
+    return [{ taskId, kind: r.kind as string, item: { repo: r.repo as string, number: Number(r.number) }, at: r.ended_at as string, error: (r.error as string | null) ?? "" }];
+  }).slice(0, 20);
 }
 
 export async function addGateRecord(db: Db, runId: number, record: GateRecord): Promise<void> {
@@ -353,17 +375,30 @@ export async function runsOfTasks(db: Db, taskIds: readonly number[]): Promise<M
   return out;
 }
 
-/** What the runs of all of an item's tasks cost together. */
-export async function itemRunCost(db: Db, item: ItemKey): Promise<number> {
+/** What the runs of all of an item's tasks cost together: the reported costs, and the turns that reported none. */
+export async function itemRunCost(db: Db, item: ItemKey): Promise<{ cost: number; costUnreported: number }> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select((eb) => eb.fn.sum<number | string | null>("r.cost").as("cost")).where("t.repo", "=", item.repo).where("t.number", "=", item.number));
-  return Number(r?.cost ?? 0);
+    .select((eb) => [eb.fn.sum<number | string | null>("r.cost").as("cost"), eb.fn.sum<number | string | null>("r.cost_unreported").as("unreported")])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
+  return { cost: Number(r?.cost ?? 0), costUnreported: Number(r?.unreported ?? 0) };
 }
 
 export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
   const q = queryDb(db);
   return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
+}
+
+/** A task's progress stops as its runs show them (stopsOfRuns); `exclude`: the run whose end is being applied. 1 statement. */
+export async function taskStops(db: Db, taskId: number, exclude: number | null = null): Promise<TaskStops> {
+  return stopsOfRuns(await runsOf(db, taskId), exclude);
+}
+
+/** Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). 1 statement. */
+export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
+    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS))));
 }
 
 /** Runs claimed and not ended, for the sweep and the runner lease checks. */
@@ -401,3 +436,4 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
   return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
 }
 export * from "./sessions.ts";
+export * from "./stops.ts";

@@ -8,13 +8,19 @@
 // Rows go with their thread, the channel the command was sent in, the bot's reply, a deletion request by user id, or once no command
 // has named the item there for FOLLOW_KEEP_DAYS.
 //
-// The status changes and results of the followed items are posted by src/discord/results.ts, through sendToFollow.
+// The status changes and results of the followed items are posted by src/discord/results.ts, through sendToFollow. A command's
+// answer and its follow are made by answerAndFollow: at once for a command the parser reads, and by the late reply (reply-v2.ts)
+// for one a model reads after the request returned.
 import * as dc from "../data/discord/index.ts";
 import type { FollowRow } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
+import { forgetReplyAuthor } from "../data/item/index.ts";
 import type { ItemRef } from "../commands/parsed.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { DiscordRest, MessageBody } from "./rest.ts";
+
+/** The REST calls an answer that may start a thread makes. */
+export type ThreadRest = Pick<DiscordRest, "createMessage"> & { startThread(channelId: string, messageId: string, name: string): Promise<{ id: string }> };
 
 /** Days a target keeps following an item that no command named there since. */
 export const FOLLOW_KEEP_DAYS = 30;
@@ -78,8 +84,57 @@ export async function sendToFollow(rest: Pick<DiscordRest, "createMessage">, tar
   });
 }
 
-/** Part of a deletion request by Discord user id: opens every row to find the sender's. */
+/**
+ * Part of a deletion request by Discord user id: opens every row to find the sender's, and removes the sender's keyed hash from the
+ * late-read messages, their replies and reply effects that carry it for a follow (data/item forgetReplyAuthor). Returns the follow
+ * rows removed.
+ */
 export async function forgetFollowsOf(db: Db, keys: DiscordKeys, userId: string): Promise<number> {
   const want = keys.hash("author", userId);
+  await forgetReplyAuthor(db, want);
   return await dc.removeSealedFollows(db, (await dc.loadSealedFollows(db)).filter((r) => keys.open(r.sealed, r.targetHash)?.author === want));
+}
+
+/** "review · photocraft#123 (+2)", within Discord's 100 characters. */
+export const threadName = (command: string, items: readonly ItemRef[]): string =>
+  `${command.slice(0, 60)} · ${items[0]!.repo.split("/").pop()!}#${items[0]!.number}${items.length > 1 ? ` (+${items.length - 1})` : ""}`.slice(0, 100);
+
+/**
+ * Posts the answer to a person's command message and makes its target follow the items that ran (`ran`). A message sent in a
+ * thread (one the bot follows, or any thread of a watched channel) is answered there, and the thread follows. Otherwise, when
+ * anything ran and `threads` allows it (the bot's permissions in the channel, where known), a public thread is started on the
+ * message and the answer posted in it; when that fails (`threadFailed` hears why) or is not tried, the answer is a plain reply,
+ * which follows what ran. Never mentions anyone. `author`: the sender's keyed hash.
+ */
+export async function answerAndFollow(db: Db, keys: DiscordKeys, rest: ThreadRest, o: {
+  guildId: string; channelId: string; messageId: string; content: string; ran: readonly ItemRef[]; command: string; login: string; author: string; at: string;
+  threads: boolean; threadFailed?: (e: unknown) => void;
+}): Promise<{ id: string }> {
+  const here = await followOf(db, keys, threadTarget(keys, o.channelId));
+  const where = (await dc.loadWatchedChannels(db, [o.channelId])).get(o.channelId);
+  const guildId = o.guildId || where?.guildId || "";
+  const keep = async (targetHash: string, channelHash: string, target: FollowTarget): Promise<void> =>
+    await follow(db, keys, { targetHash, channelHash, target, author: o.author, items: o.ran, command: o.command, login: o.login, at: o.at });
+  const reply = { content: o.content, allowed_mentions: { parse: [] }, message_reference: { message_id: o.messageId, fail_if_not_exists: false } };
+  if (here || where?.parentId) {
+    const sent = await rest.createMessage(o.channelId, reply);
+    const target: FollowTarget = here?.target ?? { kind: "thread", guildId, channelId: o.channelId, messageId: o.channelId };
+    await keep(threadTarget(keys, o.channelId), here?.channelHash ?? keys.hash("channel", where!.parentId!), target);
+    return sent;
+  }
+  if (o.ran.length && o.threads) {
+    let thread: { id: string } | null = null;
+    try {
+      thread = await rest.startThread(o.channelId, o.messageId, threadName(o.command, o.ran));
+    } catch (e) {
+      o.threadFailed?.(e);
+    }
+    if (thread) {
+      await keep(threadTarget(keys, thread.id), keys.hash("channel", o.channelId), { kind: "thread", guildId, channelId: thread.id, messageId: o.messageId });
+      return await rest.createMessage(thread.id, { content: o.content, allowed_mentions: { parse: [] } });
+    }
+  }
+  const sent = await rest.createMessage(o.channelId, reply);
+  if (o.ran.length) await keep(replyTarget(keys, sent.id), keys.hash("channel", o.channelId), { kind: "reply", guildId, channelId: o.channelId, messageId: sent.id });
+  return sent;
 }

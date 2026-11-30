@@ -87,11 +87,15 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
     for (const part of kx.batches([...sync.values()])) {
       await q.run(k.insertInto("main.activity_sync").values(part).onConflict((oc: any) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "updated_at", "read_at", "error", "retry_at"]))));
     }
-    // The item core hears of the files in this transaction (src/mirror-events.ts).
+    // The item core hears of the files in this transaction (src/mirror-events.ts), and open PRs that pin a commit these PRs
+    // hold find their links again (src/deps/links.ts).
     const read = o.reads.flatMap((r) => (r.pr ? [{ item: { repo: r.repo, number: r.number }, head: r.pr.head }] : []));
     if (read.length) {
       const { emitFilesRead } = await import("../../mirror-events.ts");
       await emitFilesRead(db, read);
+      const held = o.reads.flatMap((r) => (r.pr ? r.pr.commits.map((c) => ({ repo: r.repo, oid: c.oid })) : []));
+      const { relinkPinners } = await import("../../deps/links.ts");
+      await relinkPinners(db, held, new Date().toISOString());
     }
   });
 }

@@ -19,6 +19,11 @@ export type SimPods = FakePods & {
   starts(): Record<Pool, number>;
   /** The seed of the item's last workspace. */
   seedOf(item: ItemKey): Seed | undefined;
+  /** Session time worked in a workspace (its tree keeps the work), and adding to it. */
+  worked(wsId: string): number;
+  work(wsId: string, ms: number): void;
+  /** Whether the workspace was released (a run cannot go on in it). */
+  released(wsId: string): boolean;
 };
 
 export function fakePods(state: SimState): SimPods {
@@ -27,6 +32,9 @@ export function fakePods(state: SimState): SimPods {
   const changes = new Set<string>();
   const owners = new Map<string, ItemKey>();
   const seeds = new Map<string, Seed>();
+  const heads = new Map<string, string>();
+  const worked = new Map<string, number>();
+  const released = new Set<string>();
   const started: Record<Pool, number> = { workspace: 0, build: 0 };
   const poolKey = (pool: Pool, repo: string) => `${pool}:${repo}`;
 
@@ -44,7 +52,12 @@ export function fakePods(state: SimState): SimPods {
       const id = `sim-ws-${state.seq++}`;
       owners.set(id, session.item);
       seeds.set(itemId(session.item), seed);
+      // The tree's commit, as a run that goes on reads it: the seed's (a merge commit for a conflict), else the head.
+      heads.set(id, (seed as { ref?: string }).ref ?? head);
       return { id, repo: session.item.repo, head };
+    },
+    async workspaceAsIs(_db, session, id) {
+      return owners.has(id) && !released.has(id) ? { id, repo: session.item.repo, head: heads.get(id) ?? "" } : null;
     },
     async placeInputs() {},
     async readChange(_db, ws) {
@@ -54,6 +67,7 @@ export function fakePods(state: SimState): SimPods {
     },
     async releaseWorkspace(_db, ws) {
       owners.delete(ws.id);
+      released.add(ws.id);
     },
   };
 
@@ -99,5 +113,8 @@ export function fakePods(state: SimState): SimPods {
     },
     starts: () => ({ ...started }),
     seedOf: (item) => seeds.get(itemId(item)),
+    worked: (id) => worked.get(id) ?? 0,
+    work: (id, ms) => void worked.set(id, (worked.get(id) ?? 0) + ms),
+    released: (id) => released.has(id),
   };
 }

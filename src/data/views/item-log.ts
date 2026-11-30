@@ -18,7 +18,7 @@ export type LogActivity = { id: string; kind: string; at: string; actor: string 
 /** One GitHub write: `identity` is `app`, `user:<login>` or `legacy` (the box account); `state` started, done or failed. */
 export type LogWrite = { rowid: number; at: string; action: string; identity: string; state: string; url: string | null; commit: string | null; writeKey: string | null; error: string | null };
 /** The model call a run's last turn went to: the model the Task Runner declared, else the one asked for, and its agent run. */
-export type LogCall = { model: string | null; agentRun: number | null };
+export type LogCall = { model: string | null; agentRun: number | null; progress: string | null };
 
 export type ItemLog = {
   events: LogEvent[];
@@ -30,8 +30,9 @@ export type ItemLog = {
   activity: LogActivity[];
   /** By the run's `callId`. */
   calls: Map<string, LogCall>;
-  /** The runs of every task of the item, not only the page's. */
+  /** What the runs of every task of the item cost, not only the page's: the reported costs, and the turns that reported none. */
   cost: number;
+  costUnreported: number;
 };
 
 const parse = (text: string | null): Record<string, unknown> => {
@@ -72,8 +73,8 @@ export async function loadItemLog(db: Db, item: ItemKey, o: { atMost: string | n
   const callIds = [...new Set([...runs.values()].flat().map((r) => r.callId).filter((c): c is string => c !== null && /^\d{1,15}$/.test(c)))];
   const calls = new Map<string, LogCall>();
   if (callIds.length) {
-    const rows = await q.all(q.k.selectFrom("remote_calls").select(["id", "model", "asked_model", "run_id"]).where(kx.inList(db, "id", callIds.map(Number), "bigint")));
-    for (const r of rows) calls.set(String(r.id), { model: r.model ?? r.asked_model ?? null, agentRun: r.run_id === null ? null : Number(r.run_id) });
+    const rows = await q.all(q.k.selectFrom("remote_calls").select(["id", "model", "asked_model", "run_id", "state", "progress"]).where(kx.inList(db, "id", callIds.map(Number), "bigint")));
+    for (const r of rows) calls.set(String(r.id), { model: r.model ?? r.asked_model ?? null, agentRun: r.run_id === null ? null : Number(r.run_id), progress: r.state === "leased" ? r.progress ?? null : null });
   }
   return {
     events: events.map((r) => ({
@@ -91,6 +92,6 @@ export async function loadItemLog(db: Db, item: ItemKey, o: { atMost: string | n
     }),
     comments: comments.map((r) => ({ id: r.id, kind: r.kind === "review" ? "review" : "comment", author: r.author, at: r.created_at!, body: r.body ?? "", reviewState: r.review_state, url: r.url })),
     activity: activity.map((r) => ({ id: r.id, kind: r.kind, at: r.at, actor: r.actor, label: r.label, afterOid: r.after_oid })),
-    calls, cost,
+    calls, cost: cost.cost, costUnreported: cost.costUnreported,
   };
 }

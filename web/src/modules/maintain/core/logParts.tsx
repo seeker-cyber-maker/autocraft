@@ -27,7 +27,7 @@ const VIA: Record<string, string> = { dashboard: "in the dashboard", github: "on
 /** "on GitHub", "on Discord"; empty for AutoCraft's own sources. */
 export const viaWords = (via: string | null) => (via && VIA[via] ? t(VIA[via]!) : "");
 
-export const money = (n: number) => `$${n.toFixed(2)}`;
+export { costText, money } from "../../../lib/format";
 
 /** The entries of every loaded page, oldest first; pages arrive newest first, and a page boundary may repeat an entry. */
 export function entriesOf(pages: { entries: ItemEntry[] }[] | undefined): ItemEntry[] {

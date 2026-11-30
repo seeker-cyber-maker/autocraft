@@ -1,5 +1,6 @@
 // Dependencies between tracked repos and items (src/deps): `repo_deps` (a default branch's pins on tracked repos), `pr_deps`
-// (an open PR head's manifests) and `item_links` (an item waits on another one).
+// (an open PR head's manifests), `item_links` (the mirror found that an item waits on another one) and the live autorepins
+// whose task names its upstream (`tasks.trigger.upstream`).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -41,11 +42,7 @@ export async function saveRepoDeps(db: Db, rows: { repo: string; sha: string; de
  * A PR's manifest reads: `head` the head last read (null: none read yet) with its `ecosystems` and `pins`; `fail` the head
  * whose read failed most recently, how often in a row, since when and when last (null: the last read went through).
  */
-export type PrDeps = {
-  head: string | null; ecosystems: string[]; pins: DepPin[]; note: string | null; readAt: string | null; fail: PrDepsFail | null;
-  /** The head and text hash the links were last brought up to date at, and when (markLinked). */
-  linked: { head: string; body: string; at: string } | null;
-};
+export type PrDeps = { head: string | null; ecosystems: string[]; pins: DepPin[]; note: string | null; readAt: string | null; fail: PrDepsFail | null };
 export type PrDepsFail = { head: string; count: number; since: string; at: string };
 
 /** The stored PR head reads, by `<repo>#<n>`. 1 statement. */
@@ -56,8 +53,7 @@ export async function loadPrDeps(db: Db, keys: readonly Key[]): Promise<Map<stri
   const rows = await q.all(q.k.selectFrom("pr_deps as d").selectAll().where(kx.refIn(db, "d", keys.map((k) => [k.repo, k.number] as const))), { label: "deps.loadPrDeps" });
   for (const r of rows) {
     const fail = r.fail_head && r.failed_since && r.failed_at ? { head: r.fail_head, count: Number(r.fails), since: r.failed_since, at: r.failed_at } : null;
-    const linked = r.linked_head && r.linked_body !== null && r.linked_at ? { head: r.linked_head, body: r.linked_body, at: r.linked_at } : null;
-    out.set(refOf(r.repo, r.number), { head: r.head, ecosystems: parse<string[]>(r.ecosystems, []), pins: parse<DepPin[]>(r.pins, []), note: r.note, readAt: r.read_at, fail, linked });
+    out.set(refOf(r.repo, r.number), { head: r.head, ecosystems: parse<string[]>(r.ecosystems, []), pins: parse<DepPin[]>(r.pins, []), note: r.note, readAt: r.read_at, fail });
   }
   return out;
 }
@@ -68,17 +64,6 @@ export async function savePrDeps(db: Db, item: Key, d: { head: string; ecosystem
   const row = { repo: item.repo, number: item.number, head: d.head, ecosystems: JSON.stringify(d.ecosystems), pins: JSON.stringify(d.pins), note: null, read_at: d.readAt, fail_head: null, fails: 0, failed_since: null, failed_at: null };
   await db.write(() => q.run(q.k.insertInto("main.pr_deps").values(row)
     .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "ecosystems", "pins", "note", "read_at", "fail_head", "fails", "failed_since", "failed_at"])))));
-}
-
-/**
- * Records that the item's links were brought up to date at `head` with a text whose hash is `body` (refreshItemLinks skips a
- * refresh that would read the same). 1 statement.
- */
-export async function markLinked(db: Db, item: Key, head: string, body: string, at: string): Promise<void> {
-  const q = queryDb(db);
-  const row = { repo: item.repo, number: item.number, head: null, ecosystems: "[]", pins: "[]", note: null, read_at: null, linked_head: head, linked_body: body, linked_at: at };
-  await db.write(() => q.run(q.k.insertInto("main.pr_deps").values(row)
-    .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["linked_head", "linked_body", "linked_at"])))));
 }
 
 /** Records a failed read of `head` (`note`: why); the last good read stays. Returns the failure as stored. 1 transaction. */
@@ -94,63 +79,75 @@ export async function failPrDeps(db: Db, item: Key, head: string, note: string, 
   });
 }
 
+/** `manifest` and `body`: links the mirror found (item_links); `command`: a person's live autorepin, read from its task. */
 export type LinkSource = "manifest" | "body" | "command";
-/** `ignored`: a person said the item goes on without its link to `on` (ignoreLink); never a relation. */
-type StoredSource = LinkSource | "ignored";
-/** A person's `ignore`: the item never waits on `on` for its text, and not for a pin at `head` (the head it was said at). */
-export type Ignored = { on: Key; head: string | null };
+type StoredSource = Exclude<LinkSource, "command">;
 
 /**
  * One relation: `item` waits on `on`. `head`/`pin`: the PR head a manifest link was read at and the commit or branch that
- * names `on`; `taskId`/`taskLive`: a command link's autorepin task and whether it is queued or running.
+ * names `on`; `taskId`: a command link's autorepin task (queued or running).
  */
-export type ItemLink = { item: Key; on: Key; source: LinkSource; head: string | null; pin: string | null; taskId: number | null; taskLive: boolean; at: string };
+export type ItemLink = { item: Key; on: Key; source: LinkSource; head: string | null; pin: string | null; taskId: number | null; at: string };
 
-/**
- * The links from and to `keys`, by `<repo>#<n>`: what each waits on (`from`), what waits on it (`to`), and the text links a
- * person dropped from it (`ignored`). 1 statement.
- */
-export async function loadLinks(db: Db, keys: readonly Key[]): Promise<{ from: Map<string, ItemLink[]>; to: Map<string, ItemLink[]>; ignored: Map<string, Ignored[]> }> {
-  const from = new Map<string, ItemLink[]>(), to = new Map<string, ItemLink[]>(), ignored = new Map<string, Ignored[]>();
-  if (!keys.length) return { from, to, ignored };
+/** A live autorepin a person asked for, with the upstream its task names (TaskTrigger.upstream). */
+type LiveRepin = { id: number; item: Key; on: Key; at: string };
+
+/** The live autorepins people asked for whose task names an upstream. 1 statement. */
+async function liveRepins(db: Db): Promise<LiveRepin[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(["id", "repo", "number", "trigger", "created_at"])
+    .where("kind", "=", "do").where(kx.inList(db, "state", ["queued", "running"])).where("requested_by", "is not", null)
+    .where("trigger", "like", '%"preset":"autorepin"%'), { label: "deps.liveRepins" });
+  return rows.flatMap((r) => {
+    const on = parse<{ upstream?: Key }>(r.trigger, {}).upstream;
+    return on && typeof on.repo === "string" && Number.isInteger(on.number) ? [{ id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, on, at: r.created_at }] : [];
+  });
+}
+
+/** The links from and to `keys`, by `<repo>#<n>`: what each waits on (`from`) and what waits on it (`to`). 2 statements. */
+export async function loadLinks(db: Db, keys: readonly Key[]): Promise<{ from: Map<string, ItemLink[]>; to: Map<string, ItemLink[]> }> {
+  const from = new Map<string, ItemLink[]>(), to = new Map<string, ItemLink[]>();
+  if (!keys.length) return { from, to };
   const q = queryDb(db);
   const pairs = keys.map((k) => [k.repo, k.number] as const);
   const onPairs = kx.tupleIn(db, ["l.on_repo", "l.on_number"], pairs, ["text", "bigint"]);
-  const rows = await q.all(q.k.selectFrom("item_links as l").leftJoin("tasks as t", "t.id", "l.task_id")
-    .select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "l.head", "l.pin", "l.task_id", "l.at", "t.state as task_state"])
-    .where((eb) => eb.or([kx.refIn(db, "l", pairs), onPairs])), { label: "deps.loadLinks" });
+  const [rows, repins] = await Promise.all([
+    q.all(q.k.selectFrom("item_links as l").select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "l.head", "l.pin", "l.at"])
+      .where(kx.inList(db, "l.source", ["manifest", "body"])).where((eb) => eb.or([kx.refIn(db, "l", pairs), onPairs])), { label: "deps.loadLinks" }),
+    liveRepins(db),
+  ]);
   const want = new Set(keys.map((k) => refOf(k.repo, k.number)));
-  for (const r of rows) {
-    if ((r.source as StoredSource) === "ignored") {
-      const a = refOf(r.repo, Number(r.number));
-      if (want.has(a)) (ignored.get(a) ?? ignored.set(a, []).get(a)!).push({ on: { repo: r.on_repo, number: Number(r.on_number) }, head: r.head });
-      continue;
-    }
-    const link: ItemLink = {
-      item: { repo: r.repo, number: Number(r.number) }, on: { repo: r.on_repo, number: Number(r.on_number) }, source: r.source as LinkSource,
-      head: r.head, pin: r.pin, taskId: r.task_id === null ? null : Number(r.task_id), taskLive: r.task_state === "queued" || r.task_state === "running", at: r.at,
-    };
+  const links: ItemLink[] = [
+    ...rows.map((r): ItemLink => ({
+      item: { repo: r.repo, number: Number(r.number) }, on: { repo: r.on_repo, number: Number(r.on_number) }, source: r.source as StoredSource,
+      head: r.head, pin: r.pin, taskId: null, at: r.at,
+    })),
+    ...repins.map((t): ItemLink => ({ item: t.item, on: t.on, source: "command", head: null, pin: null, taskId: t.id, at: t.at })),
+  ];
+  for (const link of links) {
     const a = refOf(link.item.repo, link.item.number), b = refOf(link.on.repo, link.on.number);
     if (want.has(a)) (from.get(a) ?? from.set(a, []).get(a)!).push(link);
     if (want.has(b)) (to.get(b) ?? to.set(b, []).get(b)!).push(link);
   }
-  return { from, to, ignored };
+  return { from, to };
 }
 
 /**
  * Replaces an item's links of `sources` with `links` (each `{ on, source, head, pin }`); returns the items whose links to it
  * were added or removed. 1 transaction; writes nothing when nothing changed.
  */
-export async function replaceLinks(db: Db, item: Key, sources: readonly LinkSource[], links: readonly { on: Key; source: LinkSource; head: string | null; pin: string | null }[], at: string): Promise<Key[]> {
+export async function replaceLinks(db: Db, item: Key, sources: readonly StoredSource[], links: readonly { on: Key; source: StoredSource; head: string | null; pin: string | null }[], at: string): Promise<Key[]> {
   const q = queryDb(db);
-  const was = (await loadLinks(db, [item])).from.get(refOf(item.repo, item.number))?.filter((l) => sources.includes(l.source)) ?? [];
+  const was = (await q.all(q.k.selectFrom("item_links").select(["on_repo", "on_number", "source", "head", "pin"])
+    .where("repo", "=", item.repo).where("number", "=", item.number).where(kx.inList(db, "source", sources)), { label: "deps.replaceLinks" }))
+    .map((r) => ({ on: { repo: r.on_repo, number: Number(r.on_number) }, source: r.source, head: r.head, pin: r.pin }));
   const sig = (l: { on: Key; source: string; head: string | null; pin: string | null }): string => `${refOf(l.on.repo, l.on.number)}\n${l.source}\n${l.head ?? ""}\n${l.pin ?? ""}`;
   const before = new Set(was.map(sig)), after = new Set(links.map(sig));
   if (before.size === after.size && [...after].every((s) => before.has(s))) return [];
   await db.write(async () => {
     await q.run(q.k.deleteFrom("main.item_links").where("repo", "=", item.repo).where("number", "=", item.number).where(kx.inList(db, "source", sources)));
     const values = [...new Map(links.map((l) => [`${refOf(l.on.repo, l.on.number)}\n${l.source}`, l])).values()].map((l) => ({
-      repo: item.repo, number: item.number, on_repo: l.on.repo, on_number: l.on.number, source: l.source, head: l.head, pin: l.pin, task_id: null, at,
+      repo: item.repo, number: item.number, on_repo: l.on.repo, on_number: l.on.number, source: l.source, head: l.head, pin: l.pin, at,
     }));
     for (const part of kx.batches(values)) await q.run(q.k.insertInto("main.item_links").values(part));
   });
@@ -158,14 +155,6 @@ export async function replaceLinks(db: Db, item: Key, sources: readonly LinkSour
   for (const l of was) if (!after.has(sig(l))) ons.set(refOf(l.on.repo, l.on.number), l.on);
   for (const l of links) if (!before.has(sig(l))) ons.set(refOf(l.on.repo, l.on.number), l.on);
   return [...ons.values()];
-}
-
-/** Records the relation of a person's autorepin: the item waits on `on` while task `taskId` is live. */
-export async function addCommandLink(db: Db, item: Key, on: Key, taskId: number, at: string): Promise<void> {
-  const q = queryDb(db);
-  const row = { repo: item.repo, number: item.number, on_repo: on.repo, on_number: on.number, source: "command", head: null, pin: null, task_id: taskId, at };
-  await db.write(() => q.run(q.k.insertInto("main.item_links").values(row)
-    .onConflict((oc) => oc.columns(["repo", "number", "on_repo", "on_number", "source"]).doUpdateSet(kx.excluded(["task_id", "at"])))));
 }
 
 /** A PR a pin may name, in any state; `head`: the pin is its head commit. */
@@ -219,24 +208,29 @@ export async function prsOnOwnBranch(db: Db, repo: string, branch: string, slug:
 }
 
 /**
- * The PRs open items pin (a manifest link, or a person's autorepin while its task is live) or say they depend on while those
- * are open, whatever their own state: a build of the pinned commit needs its head while anything pins it. Each with its state,
- * its head repo (`owner/name`; null: the repo itself) and whether a person started or approved it. 3 statements.
+ * The PRs open items pin (a manifest link, or a person's live autorepin) or say they depend on while those are open, whatever
+ * their own state: a build of the pinned commit needs its head while anything pins it. Each with its state, its head repo
+ * (`owner/name`; null: the repo itself) and the items that pin it. 3 statements.
  */
 export async function loadPinnedTargets(db: Db): Promise<{ repo: string; number: number; state: string; headRepo: string | null; dependants: Key[] }[]> {
   const q = queryDb(db);
-  const links = await q.all(q.k.selectFrom("item_links as l")
-    .innerJoin("items as d", (j) => j.onRef("d.repo", "=", "l.repo").onRef("d.number", "=", "l.number"))
-    .leftJoin("tasks as t", "t.id", "l.task_id")
-    .select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "t.state as task_state"])
-    .where("d.state", "=", "OPEN"), { label: "deps.loadPinnedTargets" });
-  const live = links.filter((l) => l.source !== "command" || l.task_state === "queued" || l.task_state === "running");
-  const byTarget = new Map<string, { on: Key; body: boolean; pins: boolean; dependants: Key[] }>();
-  for (const l of live) {
-    const k = refOf(l.on_repo, Number(l.on_number));
-    const e = byTarget.get(k) ?? byTarget.set(k, { on: { repo: l.on_repo, number: Number(l.on_number) }, body: false, pins: false, dependants: [] }).get(k)!;
-    if (l.source === "body") e.body = true; else e.pins = true;
-    e.dependants.push({ repo: l.repo, number: Number(l.number) });
+  const [links, repins] = await Promise.all([
+    q.all(q.k.selectFrom("item_links as l")
+      .innerJoin("items as d", (j) => j.onRef("d.repo", "=", "l.repo").onRef("d.number", "=", "l.number"))
+      .select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source"])
+      .where("d.state", "=", "OPEN").where(kx.inList(db, "l.source", ["manifest", "body"])), { label: "deps.loadPinnedTargets" }),
+    liveRepins(db),
+  ]);
+  const all = [
+    ...links.map((l) => ({ item: { repo: l.repo, number: Number(l.number) }, on: { repo: l.on_repo, number: Number(l.on_number) }, body: l.source === "body" })),
+    ...repins.map((t) => ({ item: t.item, on: t.on, body: false })),
+  ];
+  const byTarget = new Map<string, { on: Key; pins: boolean; dependants: Key[] }>();
+  for (const l of all) {
+    const k = refOf(l.on.repo, l.on.number);
+    const e = byTarget.get(k) ?? byTarget.set(k, { on: l.on, pins: false, dependants: [] }).get(k)!;
+    if (!l.body) e.pins = true;
+    e.dependants.push(l.item);
   }
   if (!byTarget.size) return [];
   const targets = [...byTarget.values()];
@@ -252,52 +246,132 @@ export async function loadPinnedTargets(db: Db): Promise<{ repo: string; number:
 }
 
 /**
- * Drops an item's text and manifest links to `on` and keeps them out at later reads (a person's `ignore`, recorded as source
- * `ignored` with the head it was said at): the text link for good, a pin while the head is `head`. 1 transaction.
+ * The open PRs whose stored head read (pr_deps, at the PR's current head) pins one of `oids` (a `rev`, or the commit the
+ * lockfile resolved) on a repo of `upstreams`: when such a commit turns up in another PR, their links are found again. 1
+ * statement.
  */
-export async function ignoreLink(db: Db, item: Key, on: Key, head: string | null, at: string): Promise<void> {
+export async function prsPinning(db: Db, upstreams: readonly string[], oids: readonly string[]): Promise<Key[]> {
+  if (!upstreams.length || !oids.length) return [];
   const q = queryDb(db);
-  await db.write(async () => {
-    await q.run(q.k.deleteFrom("main.item_links").where("repo", "=", item.repo).where("number", "=", item.number)
-      .where("on_repo", "=", on.repo).where("on_number", "=", on.number).where(kx.inList(db, "source", ["body", "manifest"])));
-    await q.run(q.k.insertInto("main.item_links").values({ repo: item.repo, number: item.number, on_repo: on.repo, on_number: on.number, source: "ignored", head, pin: null, task_id: null, at })
-      .onConflict((oc) => oc.columns(["repo", "number", "on_repo", "on_number", "source"]).doUpdateSet(kx.excluded(["head", "at"]))));
-  });
+  const rows = await q.all(q.k.selectFrom("pr_deps as d")
+    .innerJoin("items as i", (j) => j.onRef("i.repo", "=", "d.repo").onRef("i.number", "=", "d.number").onRef("i.head_oid", "=", "d.head"))
+    .select(["d.repo", "d.number", "d.pins"]).where("i.state", "=", "OPEN").where("d.pins", "<>", "[]"), { label: "deps.prsPinning" });
+  const want = new Set(oids.map((o) => o.toLowerCase()));
+  const ups = new Set(upstreams.map((u) => u.toLowerCase()));
+  return rows.filter((r) => parse<DepPin[]>(r.pins, []).some((p) => {
+    const named = p.repo.split("/").pop()?.toLowerCase() ?? "";
+    return ups.has(named) && [p.commit, p.ref].some((c) => !!c && want.has(c.toLowerCase()));
+  })).map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
 /**
- * A chain of waits that comes back to `start`: `start` waits on an open item that waits on … that waits on `start`, along
- * manifest and text links and live command links, `maxDepth` steps at most. The chain from `start` to the item that waits on
- * it; null when there is none. 2 statements per step.
+ * One edge of the wait graph: an open PR with goal merge, not parked, waits on another open item through a link it did not
+ * ignore. The graph of every open link, read at once, so a cycle is followed in memory (findCycle).
  */
-export async function findWaitCycle(db: Db, start: Key, maxDepth = 8): Promise<Key[] | null> {
+export type WaitEdge = { item: Key; on: Key };
+
+/** The wait graph (WaitEdge) of the open items. 3 statements. */
+export async function loadWaitGraph(db: Db): Promise<WaitEdge[]> {
   const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_links as l")
+    .innerJoin("items as d", (j) => j.onRef("d.repo", "=", "l.repo").onRef("d.number", "=", "l.number"))
+    .innerJoin("items as o", (j) => j.onRef("o.repo", "=", "l.on_repo").onRef("o.number", "=", "l.on_number"))
+    .innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "l.repo").onRef("s.number", "=", "l.number"))
+    .select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "l.head", "s.ignored"])
+    .where("d.state", "=", "OPEN").where("o.state", "=", "OPEN").where("s.goal", "=", "merge").where("s.parked_kind", "is", null)
+    .where(kx.inList(db, "l.source", ["manifest", "body"])), { label: "deps.loadWaitGraph" });
+  const repins = await liveRepins(db);
+  const open = repins.length ? await q.all(q.k.selectFrom("items as i").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
+    .select(["i.repo", "i.number"]).where("i.state", "=", "OPEN").where("s.goal", "=", "merge").where("s.parked_kind", "is", null)
+    .where(kx.refIn(db, "i", repins.map((t) => [t.item.repo, t.item.number] as const))), { label: "deps.loadWaitGraph" }) : [];
+  const onOpen = repins.length ? new Set((await q.all(q.k.selectFrom("items as i").select(["i.repo", "i.number"]).where("i.state", "=", "OPEN")
+    .where(kx.refIn(db, "i", repins.map((t) => [t.on.repo, t.on.number] as const))), { label: "deps.loadWaitGraph" })).map((r) => refOf(r.repo, Number(r.number)))) : new Set<string>();
+  const waiting = new Set(open.map((r) => refOf(r.repo, Number(r.number))));
+  return [
+    ...rows.filter((r) => !linkIgnored(parse<Ignore[]>(r.ignored, []), { on: { repo: r.on_repo, number: Number(r.on_number) }, source: r.source as StoredSource, head: r.head }))
+      .map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, on: { repo: r.on_repo, number: Number(r.on_number) } })),
+    ...repins.filter((t) => waiting.has(refOf(t.item.repo, t.item.number)) && onOpen.has(refOf(t.on.repo, t.on.number))).map((t) => ({ item: t.item, on: t.on })),
+  ];
+}
+
+/** A person's `ignore` as the item row stores it (ItemRow.ignored). */
+type Ignore = { item: Key; head: string | null };
+
+/**
+ * Whether a person's `ignore` drops a link: a text link to that item for good, a manifest link while it was read at the head
+ * the person said it at.
+ */
+export function linkIgnored(ignored: readonly Ignore[], l: { on: Key; source: LinkSource; head: string | null }): boolean {
+  if (l.source === "command") return false;
+  return ignored.some((x) => x.item.repo === l.on.repo && x.item.number === l.on.number && (l.source === "body" || x.head === l.head));
+}
+
+/**
+ * The chain of waits from `start` that comes back to it along `edges`, `maxDepth` steps at most: `start` first, then each item
+ * it waits on in turn, ending with the item that waits on `start`. Null when there is none. In memory.
+ */
+export function findCycle(edges: readonly WaitEdge[], start: Key, maxDepth = 8): Key[] | null {
+  const out = new Map<string, Key[]>();
+  for (const e of edges) (out.get(refOf(e.item.repo, e.item.number)) ?? out.set(refOf(e.item.repo, e.item.number), []).get(refOf(e.item.repo, e.item.number))!).push(e.on);
   const startKey = refOf(start.repo, start.number);
   const prev = new Map<string, string | null>([[startKey, null]]);
   const keyed = new Map<string, Key>([[startKey, start]]);
-  let frontier: Key[] = [start];
+  let frontier: string[] = [startKey];
   for (let depth = 0; depth < maxDepth && frontier.length; depth++) {
-    const { from } = await loadLinks(db, frontier);
-    const edges = frontier.flatMap((k) => (from.get(refOf(k.repo, k.number)) ?? []).filter((l) => l.source !== "command" || l.taskLive).map((l) => [refOf(k.repo, k.number), l.on] as const));
-    if (!edges.length) return null;
-    const ons = [...new Map(edges.map(([, on]) => [refOf(on.repo, on.number), on])).values()];
-    const open = new Set((await q.all(q.k.selectFrom("items as i").select(["i.repo", "i.number"]).where("i.state", "=", "OPEN")
-      .where(kx.refIn(db, "i", ons.map((o) => [o.repo, o.number] as const))), { label: "deps.findWaitCycle" })).map((r) => refOf(r.repo, Number(r.number))));
-    const next: Key[] = [];
-    for (const [by, on] of edges) {
-      const k = refOf(on.repo, on.number);
-      if (!open.has(k)) continue;
-      if (k === startKey) {
-        const chain: Key[] = [];
-        for (let at: string | null = by; at !== null; at = prev.get(at) ?? null) chain.unshift(keyed.get(at)!);
-        return chain;
+    const next: string[] = [];
+    for (const by of frontier) {
+      for (const on of out.get(by) ?? []) {
+        const k = refOf(on.repo, on.number);
+        if (k === startKey) {
+          const chain: Key[] = [];
+          for (let at: string | null = by; at !== null; at = prev.get(at) ?? null) chain.unshift(keyed.get(at)!);
+          return chain;
+        }
+        if (prev.has(k)) continue;
+        prev.set(k, by);
+        keyed.set(k, on);
+        next.push(k);
       }
-      if (prev.has(k)) continue;
-      prev.set(k, by);
-      keyed.set(k, on);
-      next.push(on);
     }
     frontier = next;
   }
   return null;
+}
+
+/** The open PRs with a goal, at their mirrored head: those whose head manifests the mirror may read. 1 statement. */
+export async function openPrsWithGoal(db: Db): Promise<{ item: Key; head: string; goal: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("items as i").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
+    .select(["i.repo", "i.number", "i.head_oid", "s.goal"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
+    .where("i.head_oid", "is not", null).where("s.goal", "is not", null).orderBy("i.repo").orderBy("i.number"), { label: "deps.openPrsWithGoal" });
+  return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, head: r.head_oid as string, goal: r.goal as string }));
+}
+
+/**
+ * The open PRs of tracked repos whose text names a pull request (`#` or a pull link) beside a word that may say it depends on
+ * it (`depend`, `needs`, `requires`, `blocked`, `built`, any case), with their text: the PRs whose text links the caller reads
+ * (src/deps/text.ts). 1 statement.
+ */
+export async function openPrsNaming(db: Db): Promise<{ item: Key; body: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("items as i").innerJoin("tracked_repos as t", "t.name", "i.repo")
+    .select(["i.repo", "i.number", "i.body"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
+    .where((eb) => eb.or([eb("i.body", "like", "%#%"), eb("i.body", "like", "%/pull/%")]))
+    .where((eb) => eb.or(["%depend%", "%needs%", "%requires%", "%blocked%", "%built%"].map((w) => eb(eb.fn("lower", ["i.body"]), "like", w)))), { label: "deps.openPrsNaming" });
+  return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, body: r.body ?? "" }));
+}
+
+/**
+ * Of `keys`, the PRs whose files at their current head include a file named one of `names` (at any depth): only the manifest
+ * names are read, not the PRs' file lists. 1 statement.
+ */
+export async function prsTouching(db: Db, keys: readonly Key[], names: readonly string[]): Promise<Set<string>> {
+  if (!keys.length || !names.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("pr_files as f")
+    .innerJoin("items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+    .select(["f.repo", "f.number"]).distinct()
+    .where(kx.refIn(db, "f", keys.map((k) => [k.repo, k.number] as const)))
+    .where((eb) => eb.or(names.flatMap((n) => [eb("f.path", "=", n), eb("f.path", "like", `%/${n}`)]))), { label: "deps.prsTouching" });
+  return new Set(rows.map((r) => refOf(r.repo, Number(r.number))));
 }

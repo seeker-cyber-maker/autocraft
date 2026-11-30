@@ -20,7 +20,7 @@ export async function get(db: Db, req: Req): Promise<AgentsResponse> {
   const shape = (t: Task, run: TaskRun | undefined): AgentTask => ({
     id: t.id, item: t.item, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, title: veiled(r, t.item) ? null : cards.get(refOf(t.item))?.title ?? null,
     requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt, notBefore: t.notBefore, runner: r.staff ? run?.runner?.login ?? null : null,
-    claimedAt: run?.claimedAt ?? null, turns: run?.turns ?? 0, cost: run?.cost ?? 0,
+    claimedAt: run?.claimedAt ?? null, turns: run?.turns ?? 0, cost: run?.cost ?? 0, ...(run?.costUnreported && { costUnreported: run.costUnreported }),
     outcome: t.outcome, layer: run?.end?.end === "infra" ? run.end.layer : null, endedAt: t.endedAt,
   });
   const running = live.filter((t) => t.state === "running").map((t) => shape(t, runs.get(t.id)));
@@ -29,6 +29,9 @@ export async function get(db: Db, req: Req): Promise<AgentsResponse> {
   const logins = r.staff ? new Set([...byRunner.keys(), ...costs.keys()]) : new Set<string>();
   return {
     queued: live.filter((t) => t.state === "queued").map((t) => shape(t, runs.get(t.id))), running, recent: recent.map((t) => shape(t, runs.get(t.id))),
-    byRunner: [...logins].map((login) => ({ login, running: byRunner.get(login) ?? 0, cost24h: costs.get(login) ?? 0 })),
+    byRunner: [...logins].map((login) => {
+      const c = costs.get(login);
+      return { login, running: byRunner.get(login) ?? 0, cost24h: c?.cost ?? 0, ...(c?.costUnreported && { costUnreported24h: c.costUnreported }) };
+    }),
   };
 }

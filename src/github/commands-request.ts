@@ -3,6 +3,7 @@
 // it was written at, the expiry) is src/github/commands.ts; nothing here reads or writes the item itself.
 import type { Db } from "../db/index.ts";
 import { request } from "../commands/request.ts";
+import { READ_BACKGROUND_WAIT_MS } from "../commands/read.ts";
 
 export type CommentRequest = {
   repo: string;
@@ -31,12 +32,14 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
     via: "github",
     replyTo: `comment:${o.commentId}`,
     ...(o.head ? { head: o.head } : {}),
-  }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, ...(o.now ? { now: o.now } : {}) });
+  // A comment's reading runs while the comment queue waits, with the longer wait nobody is held by; a `do` waits on the item
+  // for the sender's runner.
+  }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, readWaitMs: READ_BACKGROUND_WAIT_MS, ...(o.now ? { now: o.now } : {}) });
   switch (res.kind) {
     case "applied": return { ok: res.items.some((i) => i.ok), line: res.items.map((i) => i.line).join(" ") };
     case "ambiguous": return { ok: false, line: res.line };
     case "refused": return { ok: false, line: res.line, ...(res.code === "core-off" ? { coreOff: true as const } : {}) };
-    // Only the dashboard reads later or takes notes; a comment is read while the drain waits.
+    // A comment takes neither late readings nor notes.
     case "waiting": case "noted": return { ok: true, line: res.line };
   }
 }

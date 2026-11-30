@@ -23,7 +23,7 @@ const FROM = "a".repeat(40), TO = "b".repeat(40);
 const row: ItemRow = {
   item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: { login: "mira", at: T0, via: "github" },
   acceptedHead: FROM, seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null,
-  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 0, updatedAt: T0,
+  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 0, updatedAt: T0,
 };
 const task: Task = {
   id: 1, item, kind: "review", scope: "delta", pushes: false, instruction: null, trigger: { from: FROM }, requestedBy: null, headAtStart: TO,

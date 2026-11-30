@@ -24,7 +24,9 @@
 // confirmation lines there, the lines GitHub shows (an item of a private or quiet repo shows a status line and its link only); a command sent in a thread is answered in that thread. Without Create Public
 // Threads, Send Messages in Threads or Read Message History in the channel, or when starting the thread fails, the answer is a plain
 // reply (logged once per channel). The thread, or that reply, then follows the items that ran (threads.ts). A command that ran nothing
-// gets a plain reply. No reply mentions anyone.
+// gets a plain reply. No reply mentions anyone. Text only a model can read is recorded and read by a job (request.ts): the bot
+// replies at once that it is reading it, and the reading's outcome comes later as one reply for the message (reply-v2.ts), which
+// answers and follows the same way (threads.ts answerAndFollow).
 import * as dc from "../data/discord/index.ts";
 import type { PermissionFn } from "../remote/permission.ts";
 import type { Db } from "../db/index.ts";
@@ -41,8 +43,7 @@ import { parseRefs, withoutRefs, type ItemKey, type TextMessage } from "./refs.t
 import { messageItems, trackedRepos } from "./store.ts";
 import { loginOf, mayCommand } from "./links.ts";
 import { CREATE_PUBLIC_THREADS, READ_MESSAGE_HISTORY, SEND_MESSAGES_IN_THREADS, guildPerms } from "./perms.ts";
-import type { DiscordRest } from "./rest.ts";
-import { follow, followOf, replyTarget, threadTarget, type Follow, type FollowTarget } from "./threads.ts";
+import { answerAndFollow, followOf, replyTarget, threadTarget, type Follow, type ThreadRest } from "./threads.ts";
 import { WindowLimits } from "./window-limit.ts";
 import { discordRequest, publicShown, type Shown } from "./request-v2.ts";
 
@@ -84,7 +85,7 @@ export type AtMessage = {
   referenced_message?: ({ author?: { id?: string } } & TextMessage) | null;
 };
 
-export type AtRest = Pick<DiscordRest, "createMessage"> & { startThread(channelId: string, messageId: string, name: string): Promise<{ id: string }> };
+export type AtRest = ThreadRest;
 export type AtDeps = {
   db: Db; keys: DiscordKeys; rest: AtRest; log: (line: string) => void; read?: ReadDeps; now?: () => number;
   /** Replaces the GitHub App permission lookup (tests). */
@@ -100,10 +101,6 @@ function commandLabel(p: Parsed): string {
   if (p.kind === "commands") return describe(p.parts) || t("command");
   return p.kind === "yes" ? "yes" : t("command");
 }
-
-/** "review · photocraft#123 (+2)", within Discord's 100 characters. */
-export const threadName = (command: string, items: readonly ItemRef[]): string =>
-  `${command.slice(0, 60)} · ${refOf(items[0]!)}${items.length > 1 ? ` (+${items.length - 1})` : ""}`.slice(0, 100);
 
 /** The Discord error code in an error from rest.ts, else the message's first words. */
 function discordCode(e: unknown): string {
@@ -200,14 +197,14 @@ export class AtCommands {
     // The text as the conversation settled it (a bare number written out as repo#n); the items it acts on when it names none.
     const items = d.named.length ? [] : replied.length ? replied : d.context;
     const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
-    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
+    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, replyLater: true, author: keys.hash("author", userId), ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
     if (shown.readOnly) {
       // A question is answered by a reply to its message, where it was asked: no thread, nothing to follow.
       const content = (await publicShown(db, shown)).join("\n").slice(0, 1990) || t("Nothing ran.");
       await this.#d.rest.createMessage(m.channel_id, { content, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
       return;
     }
-    await this.#answer(m, d, shown, here, login);
+    await this.#answer(m, d, shown, login);
     if (shown.items.some((o) => o.outcome === "run")) this.#d.followed?.();
   }
 
@@ -218,41 +215,18 @@ export class AtCommands {
     await this.#d.rest.createMessage(m.channel_id, { content: line, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
   }
 
-  async #answer(m: AtMessage, d: DoText, result: Shown, here: Follow | null, login: string): Promise<void> {
+  async #answer(m: AtMessage, d: DoText, result: Shown, login: string): Promise<void> {
     const { db, keys, rest } = this.#d;
     const content = (await publicShown(db, result)).join("\n").slice(0, 1990) || t("Nothing ran.");
     const ran = result.items.filter((o) => o.outcome === "run").map((o) => ({ repo: o.repo, number: o.number }));
-    const command = commandLabel(d.parsed);
-    const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
-    const guildId = m.guild_id ?? where?.guildId ?? "";
-    const at = new Date((this.#d.now ?? Date.now)()).toISOString();
-    const keep = async (targetHash: string, channelHash: string, target: FollowTarget): Promise<void> =>
-      await follow(db, keys, { targetHash, channelHash, target, author: keys.hash("author", m.author!.id), items: ran, command, login, at });
-    const reply = { content, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } };
-    // Sent in a thread (one the bot started, or any thread of a watched channel): answered there, and the thread follows what ran.
-    if (here || where?.parentId) {
-      await rest.createMessage(m.channel_id, reply);
-      const target: FollowTarget = here?.target ?? { kind: "thread", guildId, channelId: m.channel_id, messageId: m.channel_id };
-      await keep(threadTarget(keys, m.channel_id), here?.channelHash ?? keys.hash("channel", where!.parentId!), target);
-      return;
-    }
-    if (ran.length && guildPerms.has(guildId, m.channel_id, THREAD_PERMS)) {
-      let thread: { id: string } | null = null;
-      try {
-        thread = await rest.startThread(m.channel_id, m.id, threadName(command, ran));
-      } catch (e) {
-        this.#logOnce(m.channel_id, `starting a thread failed (${(e as Error).message}); answering with a reply`, discordCode(e));
-      }
-      if (thread) {
-        await keep(threadTarget(keys, thread.id), keys.hash("channel", m.channel_id), { kind: "thread", guildId, channelId: thread.id, messageId: m.id });
-        await rest.createMessage(thread.id, { content, allowed_mentions: { parse: [] } });
-        return;
-      }
-    } else if (ran.length) {
-      this.#logOnce(m.channel_id, "missing Create Public Threads, Send Messages in Threads or Read Message History; answering with a reply", "perms");
-    }
-    const sent = await rest.createMessage(m.channel_id, reply);
-    if (ran.length) await keep(replyTarget(keys, sent.id), keys.hash("channel", m.channel_id), { kind: "reply", guildId, channelId: m.channel_id, messageId: sent.id });
+    const guildId = m.guild_id ?? (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id)?.guildId ?? "";
+    const threads = guildPerms.has(guildId, m.channel_id, THREAD_PERMS);
+    if (ran.length && !threads) this.#logOnce(m.channel_id, "missing Create Public Threads, Send Messages in Threads or Read Message History; answering with a reply", "perms");
+    await answerAndFollow(db, keys, rest, {
+      guildId, channelId: m.channel_id, messageId: m.id, content, ran, command: commandLabel(d.parsed), login, author: keys.hash("author", m.author!.id),
+      at: new Date((this.#d.now ?? Date.now)()).toISOString(), threads,
+      threadFailed: (e) => this.#logOnce(m.channel_id, `starting a thread failed (${(e as Error).message}); answering with a reply`, discordCode(e)),
+    });
   }
 
   /** Once per channel and cause (`cause`: the Discord error code, or a fixed word). */

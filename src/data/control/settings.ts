@@ -11,6 +11,8 @@ import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
 import { loadTrips } from "./trips.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
+import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
+import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
@@ -85,6 +87,10 @@ export const SETTINGS = {
     const v = jsonOf(r);
     return Array.isArray(v) && v.every((x) => typeof x === "string" && REPO_LIST_NAME.test(x)) ? [...new Set((v as string[]).map((n) => n.trim()))].sort() : [];
   }),
+  /** The reusable workflow a repo's CI calls for its build environment (`owner/repo/.github/workflows/<file>.yml`); null: no repo has a gate. */
+  buildGateWorkflow: reg<string | null>("build_gate_workflow", "text", null, { owner: "build" }, (r) => { const v = r?.trim(); return v && parseGateWorkflow(v) ? v : null; }),
+  /** The gate's extra read-only checkouts (src/worker/ext-checkouts.ts); a stored value that does not check counts as none. */
+  buildExtCheckouts: reg<ExtCheckout[]>("build_ext_checkouts", "json", [], { owner: "build" }, (r) => { try { return parseExtCheckouts(jsonOf(r ?? "[]")); } catch { return []; } }),
   prBuildsPerDay: reg("pr_builds_per_day", "int", 10, { owner: "build", shown: false }, (r) => intIn(r, 0, Infinity, 10)),
   /** Whether AutoCraft starts implementing the follow-up issues of regressions and off-purpose defects (src/effects/followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
@@ -99,6 +105,10 @@ export const SETTINGS = {
   /** The raw `remote_models` object (model families per tier and effort floors); the runners module checks and applies it. */
   remoteModels: reg<Record<string, unknown>>("remote_models", "json", {}, { owner: "runners" }, (r) => { const v = jsonOf(r); return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}; }),
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),
+  /** An item session's turn is stopped after this long without progress (src/task/contract.ts SESSION_LIMIT_DEFAULTS). */
+  sessionIdleMinutes: reg("session_idle_minutes", "int", SESSION_LIMIT_DEFAULTS.idleMinutes, { owner: "core" }, (r) => intIn(r, 1, 24 * 60, SESSION_LIMIT_DEFAULTS.idleMinutes)),
+  /** The hard cap of an item session's turn, however it progresses. */
+  sessionCapMinutes: reg("session_cap_minutes", "int", SESSION_LIMIT_DEFAULTS.capMinutes, { owner: "core" }, (r) => intIn(r, 5, 12 * 60, SESSION_LIMIT_DEFAULTS.capMinutes)),
   jevEnabled: reg("jev_enabled", "bool", true, { owner: "inference" }, (r) => r !== "no"),
   /** Where model-call transcripts are stored (src/transcripts): JSON with the bucket's secret sealed; read through src/transcripts only. */
   transcriptStore: reg<string | null>("transcript_store", "json", null, { owner: "inference", shown: false }, (r) => r ?? null),

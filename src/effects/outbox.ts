@@ -8,6 +8,7 @@ import { onRegression } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
+import { markChecksRerun } from "../data/mirror/index.ts";
 
 export type EffectSender = (db: Db, row: EffectRow) => Promise<EffectOutcome>;
 
@@ -41,7 +42,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     if (RUN_KINDS.includes(row.effect.kind)) {
       const it = await loadItemRow(db, row.effect.item);
       if (it && (it.state === "parked" || it.state === "asking")) {
-        if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: { skipped: `item is ${it.state}` } })) out.sent++;
+        if (await settleDone(db, row, now, { skipped: `item is ${it.state}` })) out.sent++;
         continue;
       }
     }
@@ -73,7 +74,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       }
     }
     if (outcome.ok) {
-      if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: outcome.result ?? null })) {
+      if (await settleDone(db, row, now, outcome.result ?? null)) {
         out.sent++;
         // A write the limit held went through: the limit freed, so every item waiting on it is re-checked.
         const held = pacedResultOf(row.result);
@@ -104,6 +105,19 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
 }
 
 const wasPaced = (row: EffectRow): boolean => pacedResultOf(row.result) !== null;
+
+/**
+ * Settles a claimed effect as done. A rerun of failed runs is also marked on the PR's stored checks, in the same write: the
+ * first checks read after it is a change of the PR even when GitHub shows the same reading (src/github/pr-checks.ts), which
+ * ends the rerun in flight (src/item/facts.ts ciEffects).
+ */
+async function settleDone(db: Db, row: EffectRow, now: string, result: unknown): Promise<boolean> {
+  return await db.write(async () => {
+    if (!(await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result }))) return false;
+    if (row.effect.kind === "rerun-failed") await markChecksRerun(db, row.effect.item, row.effect.head, now);
+    return true;
+  });
+}
 
 /** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */
 const NOT_WAITED_ON: readonly EffectKind[] = ["status-comment", "comment-edit", "notify", "assignment"];

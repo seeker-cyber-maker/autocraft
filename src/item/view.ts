@@ -11,7 +11,7 @@ import { queueViewIn } from "../remote/queue-view.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
 import { queueOf } from "../merge/adapter.ts";
-import { commandsText, delayed, stateLine } from "./line.ts";
+import { commandsText, delayed, headline, stateSaid } from "./line.ts";
 
 /** The task a row shows: a running one first, the pushing one before read-only ones, else the oldest queued. */
 function shownTask(tasks: Task[]): Task | null {
@@ -121,12 +121,14 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
   const yes = question?.recommendation ?? [];
+  const said = stateSaid(row, { question, task, runner: o.runner, held: o.held ?? null });
   return {
     item: row.item,
     kind: row.kind,
     state: row.state,
     label: labelOf(row),
-    line: stateLine(row, { question, task, runner: o.runner, held: o.held ?? null }),
+    line: said.line,
+    headline: headline(said),
     delayed: row.state === "waiting" && row.wait ? delayed(row.wait, o.now, o.ciMedianMs) : false,
     goal: row.goal,
     fullReview: row.fullReview,

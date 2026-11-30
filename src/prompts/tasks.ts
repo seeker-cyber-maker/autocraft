@@ -3,6 +3,7 @@
 // own data (the item, its parts, logs, instructions and earlier work) is one placeholder the kind fills (src/task/kinds). The
 // push check is one call without tools. No Node imports: the dashboard's mock imports the registry.
 import type { ClaudePrompt } from "./index.ts";
+import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 
 /** A task's turn message: the kind's data block (`task`), and the repository's guidance when it has one. */
 export type TaskTurnInput = { ref: string; task: string; repo_guidance?: string };
@@ -24,7 +25,8 @@ export const REPO_GUIDANCE_DOC = "The repository's guidance from its maintainers
 export const PUSH_CHECK_DIFF_CAP = 150_000;
 
 const RESULT = "A Task Runner runs the turn with the claude CLI in the item's workspace pod (`--output-format json`); its `result` text is the reply. A result with `is_error` set or no `result` text counts as no reply.";
-const SESSION_LIMITS = { perCall: 1, attempts: 1, timeoutSeconds: 3600 };
+// The hard cap of a turn by default; a turn without progress stops sooner (SESSION_LIMIT_DEFAULTS.idleMinutes).
+const SESSION_LIMITS = { perCall: 1, attempts: 1, timeoutSeconds: SESSION_LIMIT_DEFAULTS.capMinutes * 60 };
 const SESSION_TOOLS = "The workspace tools (shell, shell_status, shell_kill, read, edit, write, glob, grep, app_start, app_stop, screenshot, fetch_dependencies) in the item's workspace pod with no network, and the item tools; a task that may not change files has no edit or write";
 const SESSION_TURNS = 200;
 const TURN_WHERE = "A turn of the item's session on a Task Runner, by its routing (the approver's or starter's runner first, then runners that opted in for the repo and task kind). item.session is the system prompt; this text, with the task's data, is the whole message on stdin. Follow-ups within the task (a request for the report, the gate's refusals) are messages on the same session";
@@ -73,7 +75,7 @@ Rules:
 - Add or change a dependency only in an implementation or on a maintainer's instructions, and only a crate whose licence the project allows.
 - Use --offline with cargo; nothing can be downloaded. Check formatting with cargo fmt --check, and run cargo clippy and the tests of the crates you change.
 - Leave a change in the working tree; do not commit, stash, reset or push. AutoCraft reads it as a diff against the commit the task started from, checks it (protected paths, formatting and clippy, and a check of the change against the task's scope) and pushes it. When its checks refuse the change, it says why in a follow-up message.
-- A task starts from a clean tree at the commit it names; edits of an earlier task that were not pushed are gone.
+- A task starts from a clean tree at the commit it names; edits of an earlier task that were not pushed are gone. When the task's message says an earlier session on this task was stopped, /work/src keeps that session's edits instead: go on from them.
 
 When the task is done, or you cannot go on, reply with ONLY one JSON object, no Markdown and no other text: the report. "outcome" is one of "pushed" (the tree holds the change the task asks for), "replied" (you answer in words), "nothing-to-do" (what the task asks is already so at this commit, and you changed nothing), "needs-decision" (a choice only a maintainer can make stops the task) or "failed" (the task cannot be done); each task names the outcomes it allows. "summary" says in plain sentences what you did or found. The task names the other keys it wants ("reply", "findings", "followUps", "question", "recommendation", "accepted", "notThePrs", "cannot"); leave out those you have nothing for.`,
   output: "None of its own: the system prompt of the item session. Each turn replies with the report its task's prompt describes.",

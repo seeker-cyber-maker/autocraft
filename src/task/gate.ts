@@ -1,8 +1,7 @@
 // The gate (design 3.2): one for every push. Head lease, mechanical checks, dependency rule, lint on a fresh build pod,
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
-import { slugOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE } from "../item/contract.ts";
+import { AUTO_RULE, startedByPerson } from "../item/contract.ts";
 import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type TaskKind } from "./contract.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
@@ -21,6 +20,7 @@ import { InfraError } from "../effects/infra.ts";
 import { guardRepo, guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
+import { isFork } from "../github/pushable.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError } from "../github/push-error.ts";
 import { Client } from "../mirror.ts";
@@ -40,8 +40,11 @@ export type GateDeps = {
    * The push with the head lease, recorded in own_pushes. A refusal that says the branch moved or cannot take the push is
    * `ok: false`; GitHub or the network failing for a moment throws InfraError("github").
    */
-  /** `denied`: GitHub refuses the push for good (no access to the branch, a workflow file); only a person can change that. */
-  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string; denied?: true }>;
+  /**
+   * `denied`: GitHub refuses the push for good (no access to the branch, a workflow file); only a person can change that.
+   * `workflows`: the refusal is of a workflow change on the author's fork, which GitHub lets no app push.
+   */
+  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string; denied?: true; workflows?: true }>;
   /**
    * The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none.
    * `failed`: Cargo could not resolve the change's dependencies.
@@ -98,8 +101,7 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
   if ("refused" in g) return { ok: false, detail: g.refused };
   const row = await loadItemRow(db, { repo, number });
-  const person = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
-  const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: person(row?.started?.login) || person(row?.approved?.login) }] });
+  const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: !!row && startedByPerson(row) }] });
   if ("refused" in rg) return { ok: false, detail: rg.refused };
   const w: Writer = { db, login: "core" };
   const branch = resolutionBranch(number);
@@ -130,7 +132,7 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
  * for good (no access to the fork, a workflow file, a protected branch), pushes nothing and says why; a failure that passes is
  * infra on the github layer.
  */
-export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string; denied?: true }> {
+export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string; denied?: true; workflows?: true }> {
   const { repo, number } = input.task.item;
   const action = TASK_PUSH_ACTION[input.task.kind];
   if (!action) return { ok: false, detail: `a ${input.task.kind} task pushes no pull request branch` };
@@ -148,9 +150,9 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   const f = pushFailure(r.stderr, PUSH_DENIED);
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
   if (f.kind === "denied" || f.kind === "workflows") {
-    const fork = row.head_repo.toLowerCase() !== slugOf(repo).toLowerCase();
+    const fork = isFork(row);
     // No permission of the app's lets it push workflow changes to a fork.
-    if (f.kind === "workflows") return { ok: false, denied: true, detail: oneLine(fork ? FORK_WORKFLOWS_REASON : f.reason) };
+    if (f.kind === "workflows") return fork ? { ok: false, denied: true, workflows: true, detail: FORK_WORKFLOWS_REASON } : { ok: false, denied: true, detail: oneLine(f.reason) };
     const noEdits = fork && !row.maintainer_can_modify;
     return { ok: false, denied: true, detail: oneLine(`${f.reason}${noEdits ? ": the branch is on the author's fork, which does not allow edits by maintainers" : ""}`) };
   }
@@ -190,7 +192,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (late.length) return { pass: false, step, problems: late };
     step = "push";
     const pushed = await deps.push(input, db);
-    if (!pushed.ok) return { pass: false, step, problems: [problem(step, pushed.denied ? "push-denied" : "push-refused", pushed.detail)] };
+    if (!pushed.ok) return { pass: false, step, problems: [pushProblem(pushed)] };
     return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
     const layer = infraLayerOf(e);
@@ -212,7 +214,7 @@ export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "
     if (refused.length) return { pass: false, step, problems: refused };
     step = "push";
     const pushed = await deps.push(input, db);
-    if (!pushed.ok) return { pass: false, step, problems: [problem(step, pushed.denied ? "push-denied" : "push-refused", pushed.detail)] };
+    if (!pushed.ok) return { pass: false, step, problems: [pushProblem(pushed)] };
     return { pass: true, head: pushed.head, steps: [{ step: "lease", ok: true }, { step: "push", ok: true }] };
   } catch (e) {
     const layer = infraLayerOf(e);
@@ -220,6 +222,10 @@ export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "
     return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300) } };
   }
 }
+
+/** A push the seam refused, as the gate's problem: denied for good (a workflow change on a fork apart), or refused. */
+const pushProblem = (p: { detail: string; denied?: true; workflows?: true }): GateProblem =>
+  problem("push", p.workflows ? "push-workflows" : p.denied ? "push-denied" : "push-refused", p.detail);
 
 const problem = (step: GateStep, code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}): GateProblem =>
   ({ step, code, ...(at.path !== undefined && { path: at.path }), ...(at.line !== undefined && { line: at.line }), detail });

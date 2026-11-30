@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId, type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
 import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
 import { ciFixKind, mergedSeed } from "../src/task/kinds/ci-fix.ts";
 import { openBatch } from "../src/data/merge/index.ts";
@@ -27,7 +28,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
   const row: ItemRow = {
     item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: null, weight: 5,
     parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
-    wait: null, parked: null, prNumber: null, redMain: null, version: 0, updatedAt: T0,
+    wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 0, updatedAt: T0,
   };
   const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[] };
   let ids = 0;
@@ -56,6 +57,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
     insertTask: async (_db, sp, createdAt) => structuredClone(add(sp, createdAt)),
     loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
     loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
+    taskStops: async (_db, taskId, ex) => stopsOfRuns([...s.runs.values()].filter((r) => r.taskId === taskId), ex),
     moveTask: async (_db, id, from, patch) => {
       const t = s.tasks.get(id);
       if (!t || !from.includes(t.state)) return false;
@@ -71,6 +73,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: [] },
         tries: { [kind]: { head: HEAD, since: null, work: counted.length, infra: 0 } }, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } as unknown as Facts;

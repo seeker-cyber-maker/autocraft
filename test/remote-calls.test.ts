@@ -31,6 +31,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
 import { dropQueueCache } from "../src/data/runners/calls-shared.ts";
 import { markHelperIdle } from "../src/data/runners/index.ts";
+import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-calls-"));
@@ -632,6 +633,53 @@ describe("user-local remote calls", async () => {
     const other = await q("lint.reference.haiku");
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease, null, "the interactive slot never takes a pipeline call");
     assert.ok(other);
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+  });
+
+  test("an item session's turn cut at its login's room or at its turn limit ends with a stop naming the cut and the model's last text; another call cut at its login's room goes back to the queue", async () => {
+    const helper = { helperVersion: "1.6.0" };
+    const turn = async (itemSession: boolean): Promise<number> => {
+      const now = new Date().toISOString();
+      const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
+      return await queueWorkspaceCall(db, {
+        workspaceId: ws, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top", effort: "medium", stdin: "x", timeoutSeconds: 3600, limits: { capSeconds: 10_800, idleSeconds: 900 },
+        maxTurns: 50, items: [{ repo: "photocraft", number: 1287 }], ...(itemSession && { itemSession: true as const }),
+      });
+    };
+    const leased = async (id: number) => {
+      await idle("bob");
+      const l = (await leaseFor("bob", helper))!;
+      assert.equal(l.id, id);
+      return l;
+    };
+    const row = async (id: number) => (await db.get(db.k.selectFrom("remote_calls").select(["state", "stop"]).where("id", "=", id)))!;
+    /** The lease was cut to 60 s of its login's room and has run 50 s of it. */
+    const cut = async (id: number) => {
+      const now = Date.now();
+      await db.run(db.k.updateTable("remote_calls").set({ lease_timeout_ms: 60_000, started_at: now - 50_000, heartbeat_at: now }).where("id", "=", id));
+    };
+    const capped = { ok: false as const, error: "timed out after 60 s", limit: "cap" as const, lastText: "The build is half way.", usage: { inputTokens: 10, outputTokens: 5 }, durationMs: 50_000 };
+
+    // An item session's turn cut at its login's room.
+    const login = await turn(true);
+    const l1 = await leased(login);
+    assert.equal((await bundleOf(db, l1.secret) as { itemSession?: unknown } | null)?.itemSession, undefined, "the helper never gets the flag");
+    await cut(login);
+    await submitCall(db, l1.secret, capped);
+    assert.deepEqual(await row(login), { state: "failed", stop: JSON.stringify({ limit: "login", lastText: "The build is half way." }) });
+
+    // An item session's turn that used every turn.
+    const turns = await turn(true);
+    const l2 = await leased(turns);
+    await submitCall(db, l2.secret, { ok: false, error: "the run stopped", subtype: "error_max_turns", lastText: "Next: run the tests.", usage: { inputTokens: 10, outputTokens: 5 }, durationMs: 5 });
+    assert.deepEqual(await row(turns), { state: "failed", stop: JSON.stringify({ limit: "turns", lastText: "Next: run the tests." }) });
+
+    // Any other call cut at its login's room runs again after the login's refresh.
+    const other = await turn(false);
+    const l3 = await leased(other);
+    await cut(other);
+    await submitCall(db, l3.secret, capped);
+    assert.deepEqual(await row(other), { state: "queued", stop: null });
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
   });
 });

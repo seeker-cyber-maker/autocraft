@@ -18,6 +18,7 @@ export type { KubeSettings };
 import { BuildError } from "./envs.ts";
 import { slugOf } from "../owners.ts";
 import { CACHE_VERSION, MAX_WARM_COMMAND } from "../worker/gate.ts";
+import { checkoutsOf, isMount, MAX_CHECKOUTS, type CheckoutRef } from "../worker/ext-checkouts.ts";
 import { toolchainIdParts, WARM_COPY_CONTAINER, WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES, WARM_MOUNT, WARM_VERIFY_CONFIGMAP, warmCopyParts, warmNodeVolume, warmTmpfsBytes, warmVerifyVolume, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 
@@ -236,7 +237,9 @@ export function toolchainImage(s: KubeSettings, toolchains: string[] | undefined
 
 /** What the source pod found, from its termination message. */
 export type Prepared = {
-  env: Record<string, string>; mounts: { sub: string; target: string }[]; packages: string[]; craftFontsRef: string | null; craftI18nRev: string | null;
+  env: Record<string, string>; mounts: { sub: string; target: string }[]; packages: string[];
+  /** One per configured checkout, in the configured order, with the commit the gate gave (null: none). */
+  checkouts: CheckoutRef[];
   /** The CI gate's cache-version; null (or absent, in a run prepared before it was reported) when the repo has no gate. */
   cacheVersion?: string | null;
   /** The CI gate's warm-command, reported for warm tasks only; null: the default warm build. */
@@ -246,11 +249,10 @@ export type Prepared = {
 };
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const MOUNT_SUB = /^ext\/(craft-fonts|craft-i18n)\/[0-9a-f]{40}$/;
+const MOUNT_SUB = /^ext\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[0-9a-f]{40}$/;
 const PKG_RE = /^[a-z0-9][a-z0-9+.-]{0,99}$/;
-const REF = /^[0-9a-f]{40}$/;
 
-/** Reads the source pod's termination message; anything malformed is a failure with that reason. */
+/** Reads the source pod's termination message (or a stored copy of it); anything malformed is a failure with that reason. */
 export function parsePrepared(message: string | undefined): { ok: true; prepared: Prepared } | { ok: false; summary: string } {
   let o: Record<string, unknown>;
   try {
@@ -263,17 +265,16 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
   const env = o.env as Record<string, unknown> | undefined;
   const mounts = o.mounts as { sub?: unknown; target?: unknown }[] | undefined;
   const packages = o.packages as unknown[] | undefined;
-  const ref = (v: unknown) => (v === null || v === undefined ? null : typeof v === "string" && REF.test(v) ? v : undefined);
-  const fonts = ref(o.craftFontsRef), i18n = ref(o.craftI18nRev);
+  const checkouts = checkoutsOf(o);
   const cacheVersion = o.cacheVersion === undefined || o.cacheVersion === null ? null : typeof o.cacheVersion === "string" && CACHE_VERSION.test(o.cacheVersion) ? o.cacheVersion : undefined;
   const cargoLock = o.cargoLock === undefined || o.cargoLock === null ? null : typeof o.cargoLock === "string" && /^[0-9a-f]{64}$/.test(o.cargoLock) ? o.cargoLock : undefined;
   const warmCommand = o.warmCommand === undefined || o.warmCommand === null ? null : typeof o.warmCommand === "string" && o.warmCommand.length <= MAX_WARM_COMMAND && !o.warmCommand.includes("\0") ? o.warmCommand : undefined;
   const bad =
     !env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).length > 40 || Object.entries(env).some(([k, v]) => !ENV_NAME.test(k) || typeof v !== "string" || v.length > 1000 || v.includes("\0")) ||
-    !Array.isArray(mounts) || mounts.length > 2 || mounts.some((m) => typeof m.sub !== "string" || !MOUNT_SUB.test(m.sub) || (m.target !== "/craft-fonts" && m.target !== "/craft-i18n")) ||
-    !Array.isArray(packages) || packages.length > 100 || packages.some((p) => typeof p !== "string" || !PKG_RE.test(p)) || fonts === undefined || i18n === undefined || cacheVersion === undefined || warmCommand === undefined || cargoLock === undefined;
+    !Array.isArray(mounts) || mounts.length > MAX_CHECKOUTS || mounts.some((m) => typeof m.sub !== "string" || !MOUNT_SUB.test(m.sub) || typeof m.target !== "string" || !isMount(m.target)) ||
+    !Array.isArray(packages) || packages.length > 100 || packages.some((p) => typeof p !== "string" || !PKG_RE.test(p)) || checkouts === undefined || cacheVersion === undefined || warmCommand === undefined || cargoLock === undefined;
   if (bad) return { ok: false, summary: "source: the source pod's report is not valid" };
-  return { ok: true, prepared: { env: env as Record<string, string>, mounts: mounts as Prepared["mounts"], packages: packages as string[], craftFontsRef: fonts, craftI18nRev: i18n, cacheVersion, warmCommand, cargoLock } };
+  return { ok: true, prepared: { env: env as Record<string, string>, mounts: mounts as Prepared["mounts"], packages: packages as string[], checkouts: checkouts!, cacheVersion, warmCommand, cargoLock } };
 }
 
 // ---- specs -------------------------------------------------------------------
@@ -576,12 +577,13 @@ export const renderEnv = (arch: KubeSettings["arch"]): Record<string, string> =>
 /** The env every step at the CI paths shares: the gate's (ciEnv), HOME, CARGO_HOME and CI. */
 export const gateEnvOf = (prepared: Pick<Prepared, "env">): Record<string, string> => ({ ...ciEnv(prepared.env), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CI: "1" });
 /**
- * What a warm tree was built with besides the image and the paths: the shared step env, the cache version, and the
- * craft-fonts and craft-i18n commits. Those checkouts are mounted at fixed paths, and a build script that reads them without
- * a rerun-if-changed for them would otherwise count as fresh against another commit's files.
+ * What a warm tree was built with besides the image and the paths: the shared step env, the cache version, and the commit
+ * of each configured checkout, in the configured order (null where the gate gave none). Those checkouts are mounted at fixed
+ * paths, and a build script that reads them without a rerun-if-changed for them would otherwise count as fresh against
+ * another commit's files.
  */
-export const warmEnvHash = (prepared: Pick<Prepared, "env" | "cacheVersion" | "craftFontsRef" | "craftI18nRev">): string =>
-  createHash("sha256").update(JSON.stringify([Object.entries(gateEnvOf(prepared)).sort(), prepared.cacheVersion ?? null, prepared.craftFontsRef ?? null, prepared.craftI18nRev ?? null])).digest("hex");
+export const warmEnvHash = (prepared: Pick<Prepared, "env" | "cacheVersion" | "checkouts">): string =>
+  createHash("sha256").update(JSON.stringify([Object.entries(gateEnvOf(prepared)).sort(), prepared.cacheVersion ?? null, ...prepared.checkouts.map((c) => c.ref)])).digest("hex");
 /** The writer Secret's credentials as env references: the values never pass through the runner or the pod spec. */
 const writerEnv = (secret: string, user: string, password: string) => [
   { name: user, valueFrom: { secretKeyRef: { name: secret, key: "username" } } },
@@ -605,7 +607,7 @@ export const MAX_RECHECK = 200;
 
 /**
  * One group of steps, after a disk check (and, in the first group, a package check). Offline steps get the CI gate's env and
- * the craft-fonts / craft-i18n checkouts; a `fetch` or `mirror` step gets neither, as in the container runtime. A `mirror`
+ * its extra checkouts; a `fetch` or `mirror` step gets neither, as in the container runtime. A `mirror`
  * pod resolves crates.io and GitHub to the crate mirror and trusts its CA. With `sccacheUrl` set and a CI gate, offline
  * steps that mount the build dirs read the CI runners' compile cache (`ciEnv`, `sccacheEnv`), and their pod carries the
  * `craft.build/cache=read` label that lets it reach the cache's read-only port.

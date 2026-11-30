@@ -1,13 +1,13 @@
 // The item chat's composer: one box for commands, answers, questions and notes, the same text as on every other surface. A status
 // row says when no Task Runner can read free text or when runners are busy; under the box a live line says what a plain command
-// runs (read by the parser the server runs), that a note to @login runs nothing, or that free text needs a Task Runner. Plain
-// commands and notes go out without one.
+// runs (read by the parser the server runs), that a note to @login runs nothing, or that free text only runs when it reads clearly
+// without a Task Runner. Every message goes out: free text is read on the server, which replies with what ran.
 import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { PaperPlaneRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
-import { noteRecipients } from "../../../../../src/commands/note.ts";
-import { describe, parse, withoutMention } from "../../../../../src/commands/parse.ts";
+import { classifyText } from "../../../../../src/commands/classify.ts";
+import { describe } from "../../../../../src/commands/parse.ts";
 import { useQuery } from "../../../api/client";
 import type { ItemResponse, QuestionShape } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
@@ -17,14 +17,18 @@ import { cn } from "../../../ui/cn";
 /** Whether a model can read what this reader writes here now (`ItemResponse.talk`). */
 export type ComposerTalk = NonNullable<ItemResponse["talk"]>;
 
-/** What a plain command runs, as the server's parser reads it (src/commands/request.ts); null for text a model has to read. */
-export function plainReading(text: string, question: QuestionShape | null, o: { slug?: string; repo: string }): string | null {
-  const body = (o.slug ? withoutMention(text, o.slug) : text).trim();
-  if (!body) return null;
-  const p = parse(body, { repo: o.repo });
-  if (p.kind === "yes") return question ? question.yesLine : t("yes");
-  if (p.kind === "commands") return describe(p.parts, p.items);
-  return null;
+/** What sending the text does, as the server reads it (the shared classifyText): a note, a plain command, or text a model reads. */
+export type Reading = { kind: "note"; to: string[] } | { kind: "plain"; line: string } | { kind: "free" };
+
+export function readingOf(text: string, question: QuestionShape | null, o: { slug?: string; repo: string }): Reading {
+  if (!text.trim()) return { kind: "free" };
+  const c = classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), repo: o.repo, chat: true, notes: true });
+  if (c.kind === "note") return { kind: "note", to: c.to };
+  if (c.kind === "parsed") {
+    if (c.parsed.kind === "yes") return { kind: "plain", line: question ? question.yesLine : t("yes") };
+    if (c.parsed.kind === "commands") return { kind: "plain", line: describe(c.parsed.parts, c.parsed.items) };
+  }
+  return { kind: "free" };
 }
 
 export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
@@ -41,21 +45,22 @@ export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
   const [busy, setBusy] = useState(false);
   const { data: mention } = useQuery("mention", (a) => a.mention());
   const slug = mention?.mention ?? undefined;
-  const to = noteRecipients(draft, slug);
-  const plain = to.length ? null : plainReading(draft, question, { slug, repo });
-  const free = !!draft.trim() && plain === null && !to.length;
-  const blocked = free && talk.state === "none";
+  const reading = readingOf(draft, question, { slug, repo });
+  const to = reading.kind === "note" ? reading.to : [];
+  const plain = reading.kind === "plain" ? reading.line : null;
+  const free = !!draft.trim() && reading.kind === "free";
+  const unaided = free && talk.state === "none";
   const status = !draft.trim() ? ""
     : to.length ? t("A note to {people}. It runs nothing.", { people: to.map((x) => `@${x}`).join(", ") })
     : plain !== null ? t("Runs: {cmd}", { cmd: plain })
-    : blocked ? t("Needs a Task Runner to read. Commands such as merge or hold run without one.")
+    : unaided ? t("With no Task Runner free, only a message that reads clearly without one runs. Commands such as merge or hold always run.")
     : talk.state === "busy" ? (talk.ahead ? t("Read when a Task Runner frees up ({n} calls ahead).", { n: talk.ahead }) : t("Read when a Task Runner frees up."))
     : "";
   const label = question ? t("Answer: yes, or say what to do instead") : t("Message AutoCraft");
 
   const send = async () => {
     const body = draft.trim();
-    if (!body || busy || blocked) return;
+    if (!body || busy) return;
     setBusy(true);
     onDraft("");
     const ok = await onSend(body);
@@ -84,9 +89,9 @@ export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
         <Textarea ref={box} id={id} rows={2} value={draft} onChange={(e) => onDraft(e.target.value)} placeholder={label}
           onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void send(); } }}
           className="min-w-0 flex-1 resize-none" />
-        <Button type="submit" variant="primary" icon={PaperPlaneRightIcon} loading={busy} disabled={!draft.trim() || blocked} className="max-md:h-11">{t("Send")}</Button>
+        <Button type="submit" variant="primary" icon={PaperPlaneRightIcon} loading={busy} disabled={!draft.trim()} className="max-md:h-11">{t("Send")}</Button>
       </div>
-      <p role="status" aria-live="polite" className={cn("mt-1 min-h-4 text-xs", blocked ? "text-warn" : "text-ink/65")}>{status}</p>
+      <p role="status" aria-live="polite" className={cn("mt-1 min-h-4 text-xs", unaided ? "text-warn" : "text-ink/65")}>{status}</p>
     </form>
   );
 }

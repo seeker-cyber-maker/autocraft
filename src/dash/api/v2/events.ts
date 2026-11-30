@@ -4,13 +4,14 @@
 import { loadCards } from "../../../data/views/core-items.ts";
 import { loadItemLog, type ItemLog, type LogEvent, type LogWrite } from "../../../data/views/item-log.ts";
 import { GITHUB_ACTIONS } from "../../../github/actions.ts";
+import { t } from "../../../i18n/index.ts";
 import { ownLoginTest } from "../../../github/identity.ts";
 import type { EventKind, ItemKey } from "../../../item/contract.ts";
 import { KIND_WORDS } from "../../../item/next.ts";
 import type { Outcome, Task } from "../../../task/contract.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
-import { blankIfHidden, needVisible } from "../visible.ts";
+import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { historyFor, reader, refOf, veiled } from "./common.ts";
 import { endText, questionOf } from "./item.ts";
@@ -38,21 +39,20 @@ function groupOf(e: LogEvent): EventGroup {
 /** Writes that keep GitHub in step with the item (status comment, labels, assignment) rather than act on it. */
 const BOOKKEEPING_WRITES = new Set(["pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "labels-apply", "act-unlabel", "label-create", "assign", "unassign", "fixissue-claim", "fixissue-unclaim"]);
 
-const CORE_WRITE_WORDS: Record<string, string> = {
-  "core-comment": "Commented", "core-comment-edit": "Edited comment", "core-reply": "Replied", "core-close-comment": "Commented before closing",
-  "core-followup": "Opened issue", "core-ask-author": "Asked the author",
-};
+/** The words of a GitHub write, from its action's label; an action without one reads as its name. */
 const writeWords = (action: string): string => {
-  const w = GITHUB_ACTIONS[action] ?? CORE_WRITE_WORDS[action] ?? action.replace(/-/g, " ");
+  const label = GITHUB_ACTIONS[action];
+  if (label) return t(label);
+  const w = action.replace(/-/g, " ");
   return w.charAt(0).toUpperCase() + w.slice(1);
 };
 
 const OUTCOME_WORDS: Record<Outcome, string> = { pushed: "pushed", replied: "replied", "nothing-to-do": "nothing to do", "needs-decision": "needs a decision", failed: "failed" };
 
-function taskLine(t: Task): string {
-  const what = `${KIND_WORDS[t.kind]}${t.scope ? ` (${t.scope})` : ""}`;
-  if (t.state === "done") return `${what}: ${t.outcome ? OUTCOME_WORDS[t.outcome] : "done"}`;
-  return `${what}: ${t.state}`;
+function taskLine(task: Task): string {
+  const what = task.scope ? t("{kind} ({scope})", { kind: t(KIND_WORDS[task.kind]), scope: task.scope }) : t(KIND_WORDS[task.kind]);
+  const how = task.state === "done" ? t(task.outcome ? OUTCOME_WORDS[task.outcome] : "done") : t(task.state);
+  return t("{what}: {how}", { what, how });
 }
 
 const short = (sha: string | null): string => (sha ?? "").slice(0, 7);
@@ -96,11 +96,11 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
   const log = await loadItemLog(db, item, { atMost: o.before?.at ?? null, limit: o.limit + 1 });
   const own = await ownLoginTest(db, item.repo);
   const all = entriesOf(log, r.staff, own).filter((e) => !o.before || earlier(e, o.before));
-  const shown = req.user.role === "operator" ? all : all.filter((e) => blankIfHidden(e.line, r.hidden) !== "" && (e.kind !== "said" || blankIfHidden(e.text, r.hidden) !== ""));
+  const shown = all.filter((e) => r.sees(e.line) && (e.kind !== "said" || r.sees(e.text)));
   shown.sort((a, b) => (earlier(a, b) ? 1 : earlier(b, a) ? -1 : 0));
   const page = shown.slice(0, o.limit);
   const more = shown.length > o.limit || [log.events, log.tasks, log.writes, log.comments, log.activity].some((rows) => rows.length > o.limit);
-  return { item, entries: page.reverse(), older: more && page.length ? cursorOf(page[0]!) : null, cost: log.cost };
+  return { item, entries: page.reverse(), older: more && page.length ? cursorOf(page[0]!) : null, cost: log.cost, ...(log.costUnreported > 0 && { costUnreported: log.costUnreported }) };
 }
 
 /** Every entry the log's rows make for a reader (`staff`: operators and maintainers), unordered. */
@@ -122,36 +122,36 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
     if (e.kind === "command" || e.kind === "answer") {
       const gh = /^request:github:comment:(\d+)$/.exec(e.key ?? "");
       if (gh) asked.add(gh[1]!);
-      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, waiting: false, to: null });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null });
     } else if (e.kind === "message") {
       const reply = e.key ? replies.get(e.key) : undefined;
-      out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, waiting: reply === undefined, to: null });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, key: e.key ?? null, waiting: reply === undefined, to: null });
     } else if (e.kind === "note") {
-      out.push({ ...base, kind: "said", via: e.via, text, reply: "", answers: null, waiting: false, to: Array.isArray(d.to) ? d.to.filter((x): x is string => typeof x === "string") : [] });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: "", answers: null, key: e.key ?? null, waiting: false, to: Array.isArray(d.to) ? d.to.filter((x): x is string => typeof x === "string") : [] });
     } else if (e.kind === "reply" && typeof d.to === "string" && messages.has(d.to)) continue;
     else out.push({ ...base, kind: "event", event: e.kind, via: e.via });
   }
-  for (const t of log.tasks) {
-    const runs = (log.runs.get(t.id) ?? []).map((run): EventRunShape => {
+  for (const task of log.tasks) {
+    const runs = (log.runs.get(task.id) ?? []).map((run): EventRunShape => {
       const call = run.callId === null ? undefined : log.calls.get(run.callId);
       return {
         id: run.id, try: run.try, runner: run.runner?.login ?? null, claimedAt: run.claimedAt, endedAt: run.endedAt, end: run.end?.end ?? null,
-        outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost,
+        outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost, ...(run.costUnreported && { costUnreported: run.costUnreported }),
         model: call?.model ?? null, durationMs: run.endedAt ? Math.max(0, Date.parse(run.endedAt) - Date.parse(run.claimedAt)) : null,
-        error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null,
+        error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null, progress: staff && !run.endedAt ? call?.progress ?? null : null,
       };
     });
-    const cost = runs.reduce((s, x) => s + x.cost, 0);
+    const cost = runs.reduce((s, x) => s + x.cost, 0), unreported = runs.reduce((s, x) => s + (x.costUnreported ?? 0), 0);
     out.push({
-      id: `t${t.id}`, at: t.createdAt, group: "autocraft", actor: t.requestedBy?.login ?? null, line: taskLine(t), cost: cost > 0 ? cost : null, kind: "task", runs,
+      id: `t${task.id}`, at: task.createdAt, group: "autocraft", actor: task.requestedBy?.login ?? null, line: taskLine(task), cost: cost > 0 ? cost : null, ...(unreported > 0 && { costUnreported: unreported }), kind: "task", runs,
       task: {
-        id: t.id, kind: t.kind, scope: t.scope, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, requestedVia: t.requestedBy?.via ?? null,
-        endedAt: t.endedAt, summary: staff ? t.result?.summary ?? null : null, reply: staff ? t.result?.reply ?? null : null,
+        id: task.id, kind: task.kind, scope: task.scope, state: task.state, outcome: task.outcome, requestedBy: task.requestedBy?.login ?? null, requestedVia: task.requestedBy?.via ?? null,
+        endedAt: task.endedAt, summary: staff ? task.result?.summary ?? null : null, reply: staff ? task.result?.reply ?? null : null,
       },
     });
   }
   for (const q of log.questions) {
-    out.push({ id: `q${q.id}`, at: q.askedAt, group: "autocraft", actor: null, line: `Asked: ${q.text}`, cost: null, kind: "question", question: questionOf(q) });
+    out.push({ id: `q${q.id}`, at: q.askedAt, group: "autocraft", actor: null, line: t("Asked: {text}", { text: q.text }), cost: null, kind: "question", question: questionOf(q) });
   }
   // A retried write is one entry: its newest row (the rows come newest first).
   const writes = new Map<string, LogWrite>();
@@ -165,24 +165,27 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
     const person = w.identity.startsWith("user:") ? w.identity.slice("user:".length) : null;
     const identity = person !== null ? "person" : w.identity === "legacy" ? "box" : "app";
     const state = w.state === "done" || w.state === "failed" ? w.state : "started";
-    const who = person !== null ? `as ${person}` : identity === "box" ? "as the instance's account" : "as the app";
+    const what = writeWords(w.action);
+    const done = person !== null ? t("{what} as {login}", { what, login: person }) : identity === "box" ? t("{what} as the instance's account", { what }) : t("{what} as the app", { what });
+    const line = w.commit ? t("{done} ({commit})", { done, commit: short(w.commit) }) : done;
     out.push({
       id: `w${w.rowid}`, at: w.at, group: BOOKKEEPING_WRITES.has(w.action) ? "bookkeeping" : "autocraft", actor: null, cost: null,
-      line: `${writeWords(w.action)} ${who}${w.commit ? ` (${short(w.commit)})` : ""}${state === "failed" ? ": failed" : ""}`,
+      line: state === "failed" ? t("{line}: failed", { line }) : line,
       kind: "write", action: w.action, identity, as: person, state, url: w.url, error: staff ? w.error : null,
     });
   }
   // A comment AutoCraft wrote, or one that is a person's command (its `said` entry), is not listed again as GitHub activity.
   for (const c of log.comments) {
     if (own(c.author) || (c.url && written.has(c.url)) || asked.has(commentNumber(c.url) ?? "")) continue;
-    const who = c.author ?? "Someone";
+    const who = c.author ?? t("Someone");
     const review = c.kind === "review" ? (c.reviewState ?? "commented").toLowerCase().replace(/_/g, " ") : null;
-    out.push({ id: `c${c.id}`, at: c.at, group: "github", actor: c.author, line: review ? `${who} reviewed (${review})` : `${who} commented`, cost: null, kind: "github", what: c.kind, review, url: c.url });
+    const line = review ? t("{who} reviewed ({review})", { who, review: t(review) }) : t("{who} commented", { who });
+    out.push({ id: `c${c.id}`, at: c.at, group: "github", actor: c.author, line, cost: null, kind: "github", what: c.kind, review, url: c.url });
   }
   for (const a of log.activity) {
-    const who = a.actor ?? "Someone";
-    const line = a.kind === "labeled" ? `${who} added the label ${a.label ?? ""}` : a.kind === "unlabeled" ? `${who} removed the label ${a.label ?? ""}`
-      : a.kind === "force-push" ? `${who} force-pushed ${short(a.afterOid)}` : `${who}: ${a.kind}`;
+    const who = a.actor ?? t("Someone");
+    const line = a.kind === "labeled" ? t("{who} added the label {label}", { who, label: a.label ?? "" }) : a.kind === "unlabeled" ? t("{who} removed the label {label}", { who, label: a.label ?? "" })
+      : a.kind === "force-push" ? t("{who} force-pushed {commit}", { who, commit: short(a.afterOid) }) : t("{who}: {what}", { who, what: a.kind });
     out.push({ id: `a${a.id}`, at: a.at, group: own(a.actor) ? "bookkeeping" : "github", actor: a.actor, line: line.trim(), cost: null, kind: "github", what: a.kind, review: null, url: null });
   }
   return out;

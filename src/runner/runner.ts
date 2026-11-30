@@ -18,7 +18,7 @@ import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { wakeWaiters } from "../data/build/index.ts";
 import { loadStaleTasks } from "../data/build/index.ts";
-import { freshConfig } from "../data/control/index.ts";
+import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
@@ -31,7 +31,7 @@ import { queueRoomPass } from "../agents/call.ts";
 import { TRY_STEP } from "../build/workspace-session.ts";
 import { pruneWorkspaceImages } from "../build/workspace-relay.ts";
 import { noTakerFor } from "../remote/takers.ts";
-import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin } from "./deadlines.ts";
+import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin, type DeadlineLimits } from "./deadlines.ts";
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
@@ -85,9 +85,9 @@ export type RunnerOptions = {
   /** The planner's detection pass (default: a worker thread on its own connection to `dbTarget`). Tests pass a fake. */
   detect?: (nowMs: number) => Promise<Detected>;
   /** Longest run of a job of a step in minutes, given the job's `limit` param (default: stepDeadlineMin). Tests pass a short one. */
-  maxMin?: (step: string, items?: number) => number;
+  maxMin?: (step: string, items?: number, limits?: DeadlineLimits) => number;
   /** Minutes a job may show no progress, by step (default: stepNoProgressMin). */
-  noProgressMin?: (step: string) => number;
+  noProgressMin?: (step: string, limits?: DeadlineLimits) => number;
   /** How long past its deadline a job may finish its current item before the runner stops its process (default 10 minutes). */
   graceMs?: number;
 };
@@ -177,9 +177,9 @@ export class Runner {
   private readonly planThread: OffThread;
   private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin">> & { lockFile: string | null };
   private readonly detect: (nowMs: number) => Promise<Detected>;
-  private readonly maxMin: (step: string, items?: number) => number;
+  private readonly maxMin: (step: string, items?: number, limits?: DeadlineLimits) => number;
   private readonly graceMs: number;
-  private readonly noProgressMin: (step: string) => number;
+  private readonly noProgressMin: (step: string, limits?: DeadlineLimits) => number;
 
   constructor(opts: RunnerOptions) {
     this.db = opts.db;
@@ -346,9 +346,9 @@ export class Runner {
   private async loadStart(at: number) {
     const db = this.db;
     const [jobs, live, cfg, room] = await db.together(() => Promise.all([
-      loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY]), this.jobsWaited ? roomState(db, at) : undefined,
+      loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.sessionCapMinutes.name]), this.jobsWaited ? roomState(db, at) : undefined,
     ]));
-    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room };
+    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits };
   }
 
   /**
@@ -593,7 +593,7 @@ export class Runner {
    */
   private async startJobs(read: TickReads): Promise<void> {
     const steps = await loadSteps();
-    const { jobs: tick, live, on, draining, cap, room: state } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
+    const { jobs: tick, live, on, draining, cap, room: state, limits } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
     // Keep a queued job's cursor even after its final copy succeeds: this pass may have read its database cursor before
     // that copy. A successful live snapshot also drops owners of terminal jobs (including cancelled queued resumes).
     const liveIds = new Set(live.map((j) => j.id));
@@ -643,7 +643,7 @@ export class Runner {
         }
         // Nothing of the step runs: it starts anyway, and takes a slot of the room.
         if (claude && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
-        const spawned = await this.start(q, step, steps, cap, tick.logCursors.get(q.id));
+        const spawned = await this.start(q, step, steps, cap, tick.logCursors.get(q.id), limits);
         if (spawned) {
           // Written at once, beside the next starts: a runner that takes over stops what the process left running by its pid (recover).
           if (spawned.pid !== null) pids.push(setPids(this.db, [{ id: q.id, pid: spawned.pid }]).catch((e: unknown) => this.fault(`job ${q.id}: pid not stored`, e)));
@@ -683,14 +683,15 @@ export class Runner {
   }
 
   /** The job's claim, then its process; null when another job holds the step or the claim failed. */
-  private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined): Promise<{ pid: number | null } | null> {
+  /** `limits`: the settings the job's deadlines follow, as the tick read them. */
+  private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined, limits: DeadlineLimits): Promise<{ pid: number | null } | null> {
     const id = q.id, stepName = step.name;
     // endJob can queue a resume before the previous child's final copy and cleanup have finished.
     if (this.running.has(id)) return null;
     const logPath = join(this.o.logs, `job-${id}.log`);
     const owner = this.logOwners.get(id) ?? { copy: JobLogCopy.open(id, logPath, cursor), pending: null };
     const logCopy = owner.copy;
-    const deadlineMin = this.maxMin(stepName, q.limit ?? undefined);
+    const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, limits);
     const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
     const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
@@ -728,7 +729,7 @@ export class Runner {
           });
       });
     });
-    this.running.set(id, { child, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
+    this.running.set(id, { child, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
     this.o.log(`job ${id}: started (pid ${child.pid})`);
     return { pid: child.pid ?? null };
   }

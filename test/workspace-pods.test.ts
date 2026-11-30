@@ -2,7 +2,7 @@
 // clone over exec stdin, parks after it sits idle (checkpoint stored, pod deleted, volume kept), and its parked volume
 // goes after the keep time while the checkpoint stays. The build-task launcher leaves workspace pods alone. A background
 // command keeps a workspace from parking; a parked one comes back for its bound call, on its volume or rebuilt from the
-// base and the checkpoint.
+// base and the checkpoint. The cargo config seeding writes names only the workspace's own crates.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -15,6 +15,7 @@ import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
+import { memberOptConfig } from "../src/build/workspace-pods.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -349,4 +350,14 @@ test("a kept volume is dropped only when its node is gone, and never while it ho
   w = (await getWorkspace(db, id))!;
   assert.equal(w.state, "ready");
   assert.equal(w.restored?.split(" ")[0], "checkpoint", "rebuilt from the checkpoint");
+});
+
+test("the opt-level config names only the workspace's members, and only names a cargo config can hold", () => {
+  const pkg = (name: string) => ({ id: `path+file:///work/src/${name}#0.1.0`, name });
+  const config = memberOptConfig(JSON.stringify({ packages: [pkg("app"), pkg("lib-two"), pkg("dep"), pkg('x"]\n[evil')], workspace_members: [pkg("app").id, pkg("lib-two").id, pkg('x"]\n[evil').id] }))!;
+  const tables = [...config.matchAll(/^\[profile\.dev\.package\."([^"]+)"\]$/gm)].map((m) => m[1]);
+  assert.deepEqual(tables, ["app", "lib-two"]);
+  assert.ok(!/\[profile\.dev\]|"\*"/.test(config), "the dev profile and the other packages keep their settings");
+  assert.equal(memberOptConfig("not json"), null);
+  assert.equal(memberOptConfig(JSON.stringify({ packages: [], workspace_members: [] })), null);
 });

@@ -482,6 +482,28 @@ export const STEPS: StepDef[] = [
     },
   },
   {
+    name: "read",
+    title: "Read a message",
+    description: "Reads one message a person sent where the reply comes later (the dashboard, Discord) and that the parser could not read: Jev first, then Haiku on a Task Runner for what Jev is unsure of. A clear reading runs as if the person had sent the command; the reply goes to the item and back to where the message was sent. A job that resumes after a restart applies the message once.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    // Haiku's calls go to the sender's or another user's Interactive slots (src/commands/read.ts).
+    models: [],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the first item the message was sent for" },
+      { name: "message", label: "Message", kind: "run-id", required: true, help: "the id in the message's event key" },
+      { name: LANE_PARAM_NAME, label: "Lane", kind: "enum", options: [APPROVED_LANE], default: APPROVED_LANE, help: "approved: one job per item, beside the repo's other items" },
+    ],
+    run: async (ctx) => {
+      const { readMessage, MESSAGE_PREFIX } = await import("../commands/request.ts");
+      const note = await readMessage(ctx.db, { item: { repo: String(ctx.params.repo), number: Number(ctx.params.number) }, key: `${MESSAGE_PREFIX}${ctx.params.message}` });
+      ctx.acted(1);
+      return note;
+    },
+  },
+  {
     name: "effects",
     title: "Send item writes and run merge passes",
     description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items.",

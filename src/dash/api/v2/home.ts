@@ -5,7 +5,7 @@ import { unreadNotes } from "../../../data/item/index.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
-import { factsOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, stateFor } from "./common.ts";
+import { questionShape, reader, refOf, veilEntry, veiled } from "./common.ts";
 import type { HomeResponse } from "./shapes.ts";
 
 const LIST = 20;
@@ -22,21 +22,17 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
   const notesShown = noteRows.filter((n) => !veiled(r, n.item)).slice(0, LIST);
   const keys = [...inboxKeys, ...waitingKeys, ...notesShown.map((n) => n.item)];
   const [vs, cards, runs] = await Promise.all([views(db, keys), loadCards(db, keys), loadLatestRuns(db, live.filter((t) => t.state === "running").map((t) => t.id))]);
-  const facts = (k: { repo: string; number: number }) => (veiled(r, k) ? veilFacts(factsOf(cards.get(refOf(k)))) : factsOf(cards.get(refOf(k))));
-  const state = (k: { repo: string; number: number }) => {
-    const s = stateFields(vs.get(refOf(k))!);
-    return stateFor(s, r, veiled(r, k));
-  };
+  const entry = (k: { repo: string; number: number }) => veilEntry(r, vs.get(refOf(k))!, cards.get(refOf(k)));
   const inbox: HomeResponse["inbox"] = [];
   for (const k of inboxKeys) {
     const v = vs.get(refOf(k));
-    if (v?.question && !veiled(r, k)) inbox.push({ item: k, ...facts(k), ...state(k), question: questionShape(v.question) });
+    if (v?.question && !veiled(r, k)) inbox.push({ item: k, ...entry(k), question: questionShape(v.question) });
   }
   const notes: HomeResponse["notes"] = [];
-  for (const n of notesShown) if (vs.get(refOf(n.item))) notes.push({ item: n.item, ...facts(n.item), ...state(n.item), note: { from: n.from, text: n.text, at: n.at } });
+  for (const n of notesShown) if (vs.get(refOf(n.item))) notes.push({ item: n.item, ...entry(n.item), note: { from: n.from, text: n.text, at: n.at } });
   const delayed: HomeResponse["delayed"] = [];
   for (const k of waitingKeys) {
-    if (vs.get(refOf(k))?.delayed && delayed.length < LIST) delayed.push({ item: k, ...facts(k), ...state(k) });
+    if (vs.get(refOf(k))?.delayed && delayed.length < LIST) delayed.push({ item: k, ...entry(k) });
   }
   const byRepo = new Map<string, HomeResponse["repos"][number]>(repos.map((repo) => [repo, { repo, queued: 0, working: 0, asking: 0, waiting: 0 }]));
   for (const c of perRepo) {

@@ -4,27 +4,21 @@ import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
 import type { AgentTask, ItemKey } from "../../../api/v2";
 import type { ViewProps } from "../../../registry/types";
+import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { Pending } from "../../../ui/atoms/Pending";
 import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
-import { itemPath } from "../../../lib/links";
+import { costText } from "../../../lib/format";
+import { ItemRef } from "../../../ui/molecules/ItemRef";
+import { RowList } from "../../../ui/molecules/RowList";
+import { Section } from "../../../ui/molecules/Section";
+import { Page } from "../../../ui/organisms/Page";
 import { labelText, StateLine } from "./StateLine";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
-const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <Link className="font-medium underline" to={itemPath(k.repo, k.number)}>{ref(k)}{title ? ` ${title}` : ""}</Link>;
-const Page = ({ title, children }: { title: string; children: React.ReactNode }) => (
-  <div className="h-full overflow-y-auto">
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 pb-12 pt-5">
-      <h1 className="text-xl font-semibold">{title}</h1>
-      {children}
-    </div>
-  </div>
-);
-const Section = ({ title, children }: { title: string; children: React.ReactNode }) => (
-  <section className="flex flex-col gap-1"><h2 className="text-sm font-semibold">{title}</h2>{children}</section>
-);
-const Rows = ({ children }: { children: React.ReactNode }) => <ul className="divide-y divide-line rounded border border-line bg-panel">{children}</ul>;
-const Empty = ({ text }: { text: string }) => <p className="text-sm text-ink/60">{text}</p>;
+const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <ItemRef repo={k.repo} number={k.number} title={title} github={false} className="w-auto flex-none" />;
+const Rows = RowList;
+const Empty = ({ text }: { text: string }) => <EmptyState className="px-0 py-0 text-ink/60">{text}</EmptyState>;
 
 export function HomeV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:home", (a) => a.v2.home());
@@ -34,7 +28,7 @@ export function HomeV2View(_: ViewProps) {
     ? t("0 Task Runners connected")
     : d.runners.length === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: d.runners.length, n: calls });
   return (
-    <Page title={t("Home")}>
+    <Page narrow title={t("Home")}>
       <Link to="/runner" className="flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
         <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", d.runners.length ? "bg-ok" : "bg-bad")} />
         <span className="min-w-0 flex-1">{runnerLine}{d.runners.length === 0 && <span className="font-semibold text-accent-ink"> · {t("Set up a Task Runner")}</span>}</span>
@@ -49,6 +43,16 @@ export function HomeV2View(_: ViewProps) {
           ))}</Rows>
         )}
       </Section>
+      {d.notes.length > 0 && (
+        <Section title={t("Notes to you")} count={d.notes.length}>
+          <Rows>{d.notes.map((r) => (
+            <li key={ref(r.item)} className="flex flex-col gap-1 px-3 py-2.5">
+              <ItemLink k={r.item} title={r.title} />
+              <p className="min-w-0 break-words text-sm text-ink/80"><span className="font-medium">@{r.note.from}</span>: {r.note.text} <TimeAgo iso={r.note.at} className="text-ink/50" /></p>
+            </li>
+          ))}</Rows>
+        </Section>
+      )}
       {d.delayed.length > 0 && (
         <Section title={t("Waiting longer than expected")}>
           <Rows>{d.delayed.map((r) => <li key={ref(r.item)} className="flex flex-col gap-1 px-3 py-2.5"><ItemLink k={r.item} title={r.title} /><StateLine s={r} /></li>)}</Rows>
@@ -84,7 +88,7 @@ export function QueueV2View(_: ViewProps) {
   if (!d) return <Pending error={error} />;
   const live = [...(agents?.running ?? []), ...(agents?.queued ?? [])];
   return (
-    <Page title={t("Work queue")}>
+    <Page narrow title={t("Work queue")}>
       {live.length > 0 && <Section title={t("Tasks")}><TaskRows tasks={live} /></Section>}
       {d.repos.map((r) => (
         <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`}>
@@ -122,13 +126,13 @@ export function AgentsV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:agents", (a) => a.v2.agents());
   if (!d) return <Pending error={error} />;
   return (
-    <Page title={t("Agents")}>
+    <Page narrow title={t("Agents")}>
       <Section title={t("Running")}>{d.running.length ? <TaskRows tasks={d.running} /> : <Empty text={t("Nothing is running.")} />}</Section>
       <Section title={t("Waiting")}>{d.queued.length ? <TaskRows tasks={d.queued} /> : <Empty text={t("Nothing is waiting.")} />}</Section>
       <Section title={t("Recently finished")}>{d.recent.length ? <TaskRows tasks={d.recent} /> : <Empty text={t("Nothing yet.")} />}</Section>
       {d.byRunner.length > 0 && (
         <Section title={t("Task Runners")}>
-          <Rows>{d.byRunner.map((r) => <li key={r.login} className="px-3 py-2 text-sm">{r.login}: {t("{n} running", { n: r.running })} · ${r.cost24h.toFixed(2)} / 24h</li>)}</Rows>
+          <Rows>{d.byRunner.map((r) => <li key={r.login} className="px-3 py-2 text-sm">{r.login}: {t("{n} running", { n: r.running })} · {costText(r.cost24h, r.costUnreported24h)} / 24h</li>)}</Rows>
         </Section>
       )}
     </Page>

@@ -26,3 +26,10 @@ registerTriggerSource("trace",
   { table: "agent_runs", ops: ["INSERT"] },
   { table: "agent_runs", ops: ["UPDATE"], when: "old.state IS NOT new.state OR old.ended_at IS NOT new.ended_at OR old.cost_usd IS NOT new.cost_usd OR old.summary IS NOT new.summary" },
 );
+
+// A running call's live events, the stored transcript that replaces them and the run's end: read by the run's transcript page, not planner input.
+registerTriggerSource("live-transcripts",
+  { table: "live_transcript_chunks", ops: ["INSERT", "DELETE"] },
+  { table: "agent_run_transcripts", ops: ["INSERT"] },
+  { table: "agent_runs", ops: ["UPDATE"], when: "old.state IS NOT new.state" },
+);

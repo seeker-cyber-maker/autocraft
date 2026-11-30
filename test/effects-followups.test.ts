@@ -6,7 +6,7 @@ import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
 import type { ItemRow } from "../src/item/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { addTrackedRepo, writeSetting } from "../src/data/control/index.ts";
+import { addTrackedRepo, setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { effectsOf } from "../src/data/item/index.ts";
@@ -155,12 +155,14 @@ test("the same follow-ups from several tries are filed once, and filing again fi
   await tdb.close();
 });
 
-test("code that belongs upstream is a non-blocking finding filed in the upstream, or in the PR's repo when that would leave a private repo", async () => {
+test("code that belongs upstream is a non-blocking finding filed in the upstream, or in the PR's repo when that would leave a private repo or the upstream's switch is off", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
   const app = { repo: "widget", number: 9 };
   await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
   for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
+  await writeSetting(db, "pipeline_enabled", "1");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
   const reported = [
     { title: "Move the colour parser to corelib", detail: "A general parser added here.", class: null, placement: { upstream: "CoreLib", issue_in: "upstream" }, file: "src/colour.rs", line: 3 },
     { title: "The colour parser drops the alpha channel", detail: "Broken here.", class: "regression", placement: { upstream: "corelib", issue_in: "upstream" } },
@@ -175,6 +177,10 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
   const [up] = await followUpEffects(db, app, AT);
   assert.ok(up?.kind === "open-issue" && up.repo === "corelib" && up.body.includes(`${TEST_OWNER}/widget#9`), "filed upstream, naming the PR across repos");
+  await setRepoSwitches(db, [{ repo: "corelib", on: false }], "op");
+  const [off] = await followUpEffects(db, app, AT);
+  assert.ok(off?.kind === "open-issue" && off.repo === undefined, "an upstream whose switch is off gets no issue of AutoCraft's: it is filed in the PR's repo");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
   await putRepos(db, { name: "widget", visibility: "private" });
   const [here] = await followUpEffects(db, app, AT);
   assert.ok(here?.kind === "open-issue" && here.repo === undefined && here.body.startsWith("Follow-up to #9."), "a private repo's code is not described in a public upstream");

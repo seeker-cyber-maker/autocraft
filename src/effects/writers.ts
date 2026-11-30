@@ -26,9 +26,10 @@ import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { slugOf } from "../owners.ts";
 import { envVar } from "../env.ts";
-import { readKeyFile, readTokenFile } from "../discord/keys.ts";
+import { readKeyFile, readTokenFile, type DiscordKeys } from "../discord/keys.ts";
+import type { ThreadRest } from "../discord/threads.ts";
 import { noticeSenderOf } from "../discord/alerts.ts";
-import { RestClient, type DiscordRest } from "../discord/rest.ts";
+import { RestClient } from "../discord/rest.ts";
 import { discordReplyWriter } from "../discord/reply-v2.ts";
 import { claimForWork, issueInfo, pullRequestInfo, releaseItem } from "../github/claim.ts";
 import { pipelineMe } from "../github/pipeline-account.ts";
@@ -39,7 +40,9 @@ import { forPerson, worked } from "./assignment.ts";
 export const ACTOR = "core";
 
 export type WriterDeps = {
-  exec: Exec; querier: () => Querier; discord: () => Pick<DiscordRest, "createMessage"> | null;
+  exec: Exec; querier: () => Querier; discord: () => ThreadRest | null;
+  /** The Discord keys a reply's thread follow is sealed with; null when this process has no key file. */
+  discordKeys: () => DiscordKeys | null;
   /** The channel of `notify` effects; null when this instance has no Discord bot. */
   notice: () => NoticeSender | null;
 };
@@ -189,8 +192,8 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
   if (mayHaveSent(row)) {
-    // An earlier send may have filed it in the other repo the grant could name.
-    for (const r of new Set([repo, e.repo ?? repo, e.item.repo])) {
+    // An earlier send may have filed it, here or in the item's repo.
+    for (const r of new Set([repo, e.item.repo])) {
       const line = (await marked(d, { repo: r, number: e.item.number }, "issues?state=all", ".pull_request == null and ", row))[0];
       const [n, url] = line?.split(" ") ?? [];
       if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url, repo: r };
@@ -212,7 +215,7 @@ async function reply(db: Db, d: WriterDeps, e: Of<"reply">, row: EffectRow): Pro
   if (e.via === "dashboard" || e.via === "agent") return { shown: "in the item's conversation" };
   const rest = d.discord();
   if (!rest) throw new Error("a reply on Discord is not sent: no Discord bot is configured in this process");
-  return await discordReplyWriter(rest)(db, e);
+  return await discordReplyWriter(rest, d.discordKeys())(db, e);
 }
 
 async function askAuthor(db: Db, d: WriterDeps, e: Of<"ask-author">, row: EffectRow): Promise<unknown> {
@@ -262,6 +265,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
   let rest: RestClient | undefined;
   let notice: NoticeSender | undefined;
+  let keys: DiscordKeys | null | undefined;
   // The bot from the configured files, read in the process that sends (the effects step runs in a runner job's child).
   const bot = (): RestClient | null => {
     const file = envVar("DISCORD_TOKEN_FILE");
@@ -271,11 +275,18 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     exec: deps?.exec ?? realExec,
     querier: deps?.querier ?? (() => (client ??= new Client(1000))),
     discord: deps?.discord ?? bot,
+    discordKeys: deps?.discordKeys ?? (() => {
+      if (keys === undefined) {
+        const keyFile = envVar("DISCORD_KEY_FILE");
+        keys = keyFile ? readKeyFile(keyFile) : null;
+      }
+      return keys;
+    }),
     notice: deps?.notice ?? (() => {
       if (notice) return notice;
-      const keyFile = envVar("DISCORD_KEY_FILE");
-      const b = keyFile ? bot() : null;
-      return b && keyFile ? (notice = noticeSenderOf(readKeyFile(keyFile), b)) : null;
+      const k = d.discordKeys();
+      const b = k ? bot() : null;
+      return b && k ? (notice = noticeSenderOf(k, b)) : null;
     }),
   };
   return {

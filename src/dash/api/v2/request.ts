@@ -54,7 +54,10 @@ async function requestOf(db: Db, req: Req): Promise<Request> {
 
 export async function send(db: Db, req: Req): Promise<RequestReply> {
   const r = await requestOf(db, req);
-  const result = await request(db, r, { canWrite: (repo) => req.user.canWrite(repo), slug: await mentionNames(db) });
+  // The dashboard shows a late reply on the item, takes notes, and its sender waits for the outcome; one open item is its chat.
+  const result = await request(db, r, {
+    canWrite: (repo) => req.user.canWrite(repo), slug: await mentionNames(db), replyLater: true, notes: true, chatItem: r.on !== null, refuseWithoutRunner: true,
+  });
   const named = result.kind === "applied" ? result.items.map((i) => i.item) : r.items;
   const one = named.length === 1 ? named[0]! : null;
   const item = one ? await itemResponse(db, req, one).catch((e) => (e instanceof HttpError ? null : Promise.reject(e))) : null;

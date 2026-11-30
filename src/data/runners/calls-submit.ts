@@ -1,6 +1,7 @@
 // Lease completion writers (package runners-a).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import * as kx from "../../db/kx.ts";
 import { finishRuns, saveTools, setReportedModel } from "../inference/index.ts";
 import { noteFailure, noteSuccess } from "./cooloffs.ts";
 import { ITEM_WITHDRAWN_PREFIX, REFUSED_PREFIX, dropQueueCache, sha256hex } from "./calls-shared.ts";
@@ -59,6 +60,27 @@ export async function failLease(db: Db, lease: LiveLease, f: { error: string; sk
     if (state === "failed") await q.run(q.k.updateTable("main.remote_calls").set({ usage: f.usage ? JSON.stringify(f.usage) : null, duration_ms: f.duration }).where("id", "=", lease.id).where("state", "=", "failed"));
     return true;
   });
+}
+
+/**
+ * A run its helper stopped at a progress limit (Submit.limit): the call fails at once, with no retry of its own and no cool-off
+ * strike, since neither the runner nor the call's text failed; `stop` (JSON {limit, lastText}) tells its caller to go on from the
+ * workspace (src/task/session.ts). The attempt's run keeps the tokens and the failure text. False when the lease was not the one named.
+ */
+export async function stopLease(db: Db, lease: LiveLease, a: { error: string; stop: string; usage: Tokens | null; duration: number; output?: Uint8Array }, now: number): Promise<boolean> {
+  const q = queryDb(db);
+  const ok = await db.write(async () => {
+    const up = await q.run(q.k.updateTable("main.remote_calls").set({
+      state: "failed", error: a.error, stop: a.stop, ended_at: now, lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, progress: null,
+      usage: a.usage ? JSON.stringify(a.usage) : null, duration_ms: a.duration,
+    }).where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash));
+    if (Number(up.changes) !== 1) return false;
+    await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
+    if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: "stopped at its limit", ...(a.output && { output: a.output }) }]);
+    return true;
+  });
+  if (ok) dropQueueCache(db);
+  return ok;
 }
 
 /**
@@ -123,7 +145,7 @@ export async function discardGoneLease(db: Db, lease: LiveLease, a: { usage: Tok
   return await db.write(async () => {
     const up = await q.run(q.k.updateTable("main.remote_calls").set({ state: "failed", error: reason, ended_at: now, progress: null, usage: a.usage ? JSON.stringify(a.usage) : null, duration_ms: a.duration })
       .where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash)
-      .where((eb) => itemsGoneExpr(eb, "remote_calls.id", { promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })));
+      .where((eb) => itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })));
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
     if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", error: reason, summary: "result discarded", ...(a.usage && { tokens: a.usage }) }]);
@@ -135,4 +157,11 @@ export async function discardGoneLease(db: Db, lease: LiveLease, a: { usage: Tok
 /** Unleases with `released_by` and the skip `wait` (src/remote/calls.ts releaseWait), tombstone and run finish. False when the lease was not the one named. */
 export async function releaseLease(db: Db, lease: LiveLease, reason: string, now: number, wait: { ms: number | null; setupRetry: boolean } = { ms: null, setupRetry: false }): Promise<boolean> {
   return await unlease(db, { id: lease.id, runId: lease.runId, hash: lease.secretHash }, reason, now, { login: lease.login, waitMs: wait.ms, setupRetry: wait.setupRetry });
+}
+
+/** Whether call `id` is a turn of an item session (its stored bundle's `itemSession`). Reads the bundle, so only the rare submit paths that need it ask. 1 statement. */
+export async function loadItemSession(db: Db, id: number): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select((eb) => kx.jsonBool(db, eb.ref("bundle"), "$.itemSession").as("flag")).where("id", "=", id));
+  return Number(r?.flag) === 1;
 }

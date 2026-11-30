@@ -2,7 +2,7 @@
 // Each layer with a health check has a probe here; the item step runs them and stores what they find
 // (src/runner/core-health.ts), and an infra wait reads the stored result, so every job sees the same health.
 import type { Db } from "../db/index.ts";
-import type { InfraLayer } from "../task/contract.ts";
+import type { HealthLayer, InfraLayer } from "../task/contract.ts";
 
 /** An error raised by one of AutoCraft's layers, carrying that layer. Layers throw it; nothing parses messages. */
 export class InfraError extends Error {
@@ -101,7 +101,7 @@ export async function probeLayers(db: Db, layers: readonly InfraLayer[]): Promis
  * layer by what its health check found when the item step last ran it. A layer never checked passes: its wait ends by the
  * hourly re-check (and, for the workspace, a ready workspace), which tries the work again.
  */
-export async function layerHealthy(layer: InfraLayer, db: Db): Promise<boolean> {
+export async function layerHealthy(layer: HealthLayer, db: Db): Promise<boolean> {
   const { harnessHealthy, storedLayerHealthy } = await import("../runner/core-health.ts");
   return layer === "harness" ? await harnessHealthy(db) : await storedLayerHealthy(db, layer);
 }

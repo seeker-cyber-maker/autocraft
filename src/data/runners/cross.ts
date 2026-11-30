@@ -7,7 +7,7 @@ import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../..
 import { setRunProgress } from "../inference/index.ts";
 import { NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import { INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
+import { onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
 import { unlease } from "./calls-unlease.ts";
@@ -44,17 +44,17 @@ export function boundTakeAllows(db: Db, eb: Eb, login: string): Expression<SqlBo
 
 /**
  * The call's items all left the pipeline: it names at least one, and every one is merged or closed in the mirror. Calls a person waits for
- * or that are bound to one (Discord and interactive prompts, every core task's call, which includes the post-merge review of a merged PR)
+ * or that are bound to one (the interactive lane, every core task's call, which includes the post-merge review of a merged PR)
  * never count. The lease never takes such a call; sync withdraws it (withdrawClosedItemCalls).
  */
-export function itemsGoneExpr(eb: Eb, callIdRef: string, cols: { promptId: string; forLogin: string }): Expression<SqlBool> {
+export function itemsGoneExpr(eb: Eb, callIdRef: string, cols: { lane: string; promptId: string; forLogin: string }): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
   const one = w.lit(1).as("one");
   const items = () => schemaEb(w).selectFrom("main.remote_call_items as gi").where("gi.call_id", "=", ref<number>(callIdRef));
   const closed = (x: any) => x.exists(schemaEb(x).selectFrom("main.items as gm").select(one).where("gm.repo", "=", ref<string>("gi.repo")).where("gm.number", "=", ref<number>("gi.number")).where("gm.state", "in", ["MERGED", "CLOSED"]));
   return w.and([
     w(cols.forLogin, "is", null),
-    ...INTERACTIVE_PROMPTS.map((p) => w.not(w(cols.promptId, "like", `${p}%`))),
+    w.not(onInteractiveLane(w, cols.lane, cols.promptId)),
     w.exists(items().select(one)),
     w.not(w.exists(items().select(one).where((x: any) => x.not(closed(x))))),
   ]);

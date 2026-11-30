@@ -4,6 +4,7 @@ import type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier } from
 export type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier };
 import type { RefKey } from "../mirror/types.ts";
 import type { ToolRow } from "../inference/types.ts";
+import type { CallLane } from "./calls-shared.ts";
 
 export type Ref = RefKey;
 export type LowerLogin = string;
@@ -21,6 +22,8 @@ export type NewCall = {
   /** Only this user's own Task Runners take the call. */
   forLogin?: string;
   boundSlot?: boolean;
+  /** The interactive lane for a call whose prompt does not put it there (CallLane); a follow-up keeps its parent's lane. */
+  lane?: CallLane;
 };
 export type CallSummary = {
   id: number; state: CallState; error: string | null; promptId: string; items: ItemRef[]; userLogin: string | null; ownLane: boolean;
@@ -30,7 +33,7 @@ export type CallSummary = {
 export type QueuedCall = {
   id: number; promptId: string; promptVersion: string; tier: Tier; step: string; parentId: number | null; stickyLogin: string | null; seenAt: number;
   timeoutMs: number; refs: ItemRef[]; repos: string[]; authors: ReadonlySet<string>; releasedBy: string | null; releasedAt: number | null; releaseWaitMs: number | null;
-  forLogin: string | null; boundSlot: boolean; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
+  forLogin: string | null; boundSlot: boolean; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
   askedModel: string; queuedMs: number; queuedSince: number | null; error: string | null; level: number; jobId: number | null; since: number;
   /** Queue class and the call's repo: the inputs of the pure queue order. */
   cls: number; repo: string | null;
@@ -40,6 +43,8 @@ export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: {
 export type PollRow = {
   id: number; state: CallState; reply: string | null; error: string | null; progress: string | null; runId: number | null; leasedAt: number | null; attempt: number;
   consumedAt: number | null; usage: string | null; turns: number | null; sessionId: string | null;
+  /** A failed call its helper stopped at a progress limit: JSON {limit, lastText} (remote_calls.stop). */
+  stop: string | null;
 };
 /** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats. */
 /** The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall. */
@@ -70,7 +75,7 @@ export type StartedWork = {
 };
 /**
  * A login's leased calls: in its slots (`leased`, of them `bound` to it), and on its Interactive slots (`interactive`, of them
- * `asks`: other people's questions, interactive.ask).
+ * `asks`: other people's questions to an item's session).
  */
 export type LoginLeases = { leased: number; interactive: number; bound: number; asks: number };
 

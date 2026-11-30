@@ -19,7 +19,7 @@ export function createMaintainMock(me: User): Pick<Api, "maintain"> {
         return new Promise((res) => setTimeout(() => res(structuredClone(mine)), 60));
       },
       async asked() {
-        return { count: 0 };
+        return { count: 1, questions: 0, notes: 1 };
       },
     },
   };

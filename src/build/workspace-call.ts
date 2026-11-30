@@ -1,6 +1,7 @@
 // A remote call whose session works in a workspace: Claude Code with its own tools off and the `work` MCP server
 // (src/build/workspace-relay.ts) beside any other per-lease servers, bound to the workspace so the dashboard routes the
 // session's tool calls to it and the job that waits for the call (awaitCall) serves them.
+import type { CallLane } from "../data/runners/index.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
@@ -29,6 +30,10 @@ export type WorkspaceCallRequest = {
   /** Replaces Claude Code's system prompt when given. */
   system?: string | null;
   timeoutSeconds: number;
+  /** The progress limits (TaskBundle.capSeconds, idleSeconds): helpers from 1.6.0 run to `cap` while the session progresses; older ones keep `timeoutSeconds`. */
+  limits?: { capSeconds: number; idleSeconds: number };
+  /** The call is a turn of an item session (TaskBundle.itemSession): a turn limit or a login cut ends it with a `stop`. */
+  itemSession?: true;
   maxTurns: number;
   items: ItemRef[];
   level?: number;
@@ -43,6 +48,8 @@ export type WorkspaceCallRequest = {
   forLogin?: string;
   /** With forLogin: the call runs in one of that user's Task Runner slots, not their own lane (NewCall.boundSlot). */
   boundSlot?: boolean;
+  /** The interactive lane (NewCall.lane). */
+  lane?: CallLane;
   /**
    * The workspace tools the session may call, with every tool of the other servers; absent: all of them. An empty list allows no
    * tool at all (a turn that only corrects its reply); the tool list stays, so a resumed session's prompt cache still matches.
@@ -76,9 +83,9 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
     const id = await enqueueCall(db, {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
       ...(r.parentId !== undefined && { parentId: r.parentId }), ...(r.referenceRepo && extra.includes(REFERENCE_SERVER) && { referenceRepo: r.referenceRepo }),
-      ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }),
+      ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }), ...(r.lane && { lane: r.lane }),
       bundle: {
-        promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, maxTurns: r.maxTurns,
+        promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
         stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true,
         ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
         hints: { claude: { args: workspaceClaudeArgs(r, servers) } },

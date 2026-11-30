@@ -1,45 +1,39 @@
-// The item core's layer health, kept in one setting row (core_health) so every job reads the same: AutoCraft's own faults in
-// tasks (a HarnessFault), which are the health of infra layer `harness`, and what each probed layer's health check
-// (src/effects/infra.ts) found last. The task step records faults, the item step releases them and stores check results, and
-// the facts and the health checks (src/health-checks.ts) read them. The sweep's record is the lane_state mark
-// (src/data/jobs/lanes.ts).
+// The item core's layer health, kept in one setting row (core_health) so every job reads the same: when new code last released
+// AutoCraft's own faults, and what each probed layer's health check (src/effects/infra.ts) found last. The faults themselves are
+// the task runs that ended on one (task_runs.fault, FaultEnd): they are the health of `harness`. The item step releases them
+// and stores check results, and the facts and the health checks (src/health-checks.ts) read them. The sweep's record is the
+// lane_state mark (src/data/jobs/lanes.ts).
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Db } from "../db/index.ts";
 import { freshConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
-import { itemId, type ItemKey } from "../item/contract.ts";
+import { ownFaultAfter } from "../data/task/index.ts";
 import type { InfraLayer } from "../task/contract.ts";
 
-/** One fault of AutoCraft's own in a task: no try and no layer's failure. */
-export type CoreFault = { at: string; taskId: number; kind: string; item: string; error: string };
 /** What a layer's health check found when it last ran. */
 export type LayerSeen = { healthy: boolean; at: string };
 /**
- * `releasedAt`: when faults were last released; only faults after it hold the `harness` layer. `releasedFor`: the code
+ * `releasedAt`: when faults were last released; only faults that ended after it hold `harness`. `releasedFor`: the code
  * versions (codeVersion) that released them, newest last, so a version released once never releases again, also when two
  * versions run side by side during a rollout or a rollback returns to an older one.
  */
-export type CoreHealth = { faults: CoreFault[]; releasedAt?: string; releasedFor: string[]; layers: Partial<Record<InfraLayer, LayerSeen>> };
+export type CoreHealth = { releasedAt?: string; releasedFor: string[]; layers: Partial<Record<InfraLayer, LayerSeen>> };
 
 /** Released versions kept. */
 const VERSIONS_KEPT = 50;
-
-/** Faults kept, newest last. */
-const FAULTS_KEPT = 20;
 
 export async function loadCoreHealth(db: Db): Promise<CoreHealth> {
   const raw = (await freshConfig(db, [SETTINGS.coreHealth.name])).coreHealth;
   try {
     const v = raw ? (JSON.parse(raw) as Omit<Partial<CoreHealth>, "releasedFor"> & { releasedFor?: unknown }) : {};
     return {
-      faults: Array.isArray(v.faults) ? v.faults : [],
       ...(typeof v.releasedAt === "string" && { releasedAt: v.releasedAt }),
       releasedFor: Array.isArray(v.releasedFor) ? v.releasedFor.filter((x): x is string => typeof x === "string") : typeof v.releasedFor === "string" ? [v.releasedFor] : [],
       layers: v.layers && typeof v.layers === "object" ? v.layers : {},
     };
   } catch {
-    return { faults: [], releasedFor: [], layers: {} };
+    return { releasedFor: [], layers: {} };
   }
 }
 
@@ -52,19 +46,9 @@ async function change<T>(db: Db, f: (h: CoreHealth) => { next: CoreHealth | null
   });
 }
 
-/** Records a fault of AutoCraft's own in a task. */
-export async function recordFault(db: Db, o: { at: string; taskId: number; kind: string; item: ItemKey; error: string }): Promise<void> {
-  const fault: CoreFault = { at: o.at, taskId: o.taskId, kind: o.kind, item: itemId(o.item), error: o.error.slice(0, 300) };
-  await change(db, (h) => ({ next: { ...h, faults: [...h.faults.filter((x) => x.taskId !== o.taskId), fault].slice(-FAULTS_KEPT) }, out: undefined }));
-}
-
-/** Whether layer `harness` is healthy: no fault recorded after the last release. */
-export function harnessHealthyOf(h: CoreHealth): boolean {
-  return !h.faults.some((x) => h.releasedAt === undefined || x.at > h.releasedAt);
-}
-
+/** Whether `harness` is healthy: no run ended on AutoCraft's own fault after the last release. */
 export async function harnessHealthy(db: Db): Promise<boolean> {
-  return harnessHealthyOf(await loadCoreHealth(db));
+  return !(await ownFaultAfter(db, (await loadCoreHealth(db)).releasedAt ?? null));
 }
 
 /**

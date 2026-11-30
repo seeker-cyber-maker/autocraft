@@ -1,17 +1,21 @@
 // Task kind `update` (design 3.3): no model. The harness merges the default branch into the PR in AutoCraft's clone and pushes
 // the merge commit through the gate; a clean merge adds nothing of ours, so it needs no push check. A conflict ends the try as
 // a work failure that names the files, and next() starts `conflict` (2.7 check 13). The merge machinery here is shared with
-// the conflict kind, which pushes a clean merge the same way when the default branch moved on and now merges cleanly.
+// the conflict kind, which pushes a clean merge the same way when the default branch moved on and now merges cleanly. Where
+// the merge's push goes is chosen before the gate (`pushTarget`): a branch that cannot take it from AutoCraft records why
+// (src/data/landing), and the PR goes on through a merge batch.
 import type { Db } from "../../db/index.ts";
 import { addGateRecord } from "../../data/task/index.ts";
+import { recordRefusal, type RefusalWhy } from "../../data/landing/index.ts";
 import { loadItems, loadRepos, refKey } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { commitIdentity, githubIdentity } from "../../github/identity.ts";
 import { pipelineAccount } from "../../github/pipeline-account.ts";
-import { sameRepo } from "../../github/pushable.ts";
+import { isFork } from "../../github/pushable.ts";
+import { FORK_WORKFLOWS_REASON } from "../../github/push-error.ts";
 import { ownerOf } from "../../owners.ts";
-import type { GateInput, GateRecord, KindModule, RunEnd, SessionReport, Task, TaskResult, TaskRun } from "../contract.ts";
+import { deniedPush, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
 import { superseded } from "../session.ts";
@@ -34,36 +38,31 @@ export type MergeDeps = {
   source?: MergeSource;
   /** The author and committer of a merge commit AutoCraft pushes. */
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
-  /** Whether the PR's head branch lives outside its repository (`forkHead`). */
-  fork?: ForkRead;
+  /** What the mirror and the identity say of the PR's branch (`branchOf`). */
+  branch?: BranchRead;
   now?: () => string;
 };
 
-/** Whether a task's push goes to a branch on the author's fork as the GitHub App, which may push no workflow change there. */
-export type ForkRead = (db: Db, task: Task) => Promise<boolean>;
-
 /**
- * Under the app identity, the mirror's head repository of the PR is not the repo itself; an unknown one counts as a fork. The
- * box account's token, which has the workflow scope, may push workflow changes to a fork that allows maintainer edits.
+ * What the mirror and the identity say of a PR's branch: on a fork (`isFork`), whether that fork allows no edits by maintainers
+ * (`editsOff`), and whether AutoCraft writes as the GitHub App, which may push no workflow change to a fork (`app`; the box
+ * account's token, which has the workflow scope, may push them to a fork that allows maintainer edits).
  */
-export const forkHead: ForkRead = async (db, task) => {
-  if ((await githubIdentity(db)) !== "app") return false;
+export type BranchOf = { fork: boolean; editsOff: boolean; app: boolean };
+export type BranchRead = (db: Db, task: Task) => Promise<BranchOf>;
+
+export const branchOf: BranchRead = async (db, task) => {
   const { repo, number } = task.item;
   const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
-  return !sameRepo(row?.kind === "pr" ? row.head_repo : null, repo);
+  const fork = row?.kind === "pr" && isFork({ repo, head_repo: row.head_repo });
+  return { fork, editsOff: fork && row?.kind === "pr" && !row.maintainer_can_modify, app: (await githubIdentity(db)) === "app" };
 };
 
-/**
- * Whether the PR's head branch is on a fork, whatever the identity: only a fork's refusal of AutoCraft's push (edits by maintainers
- * off) sends the merge to a batch. A refusal on a branch in the repo itself (a missing permission of the app, a protected branch)
- * asks a person, who can change it. An unknown head repository is no fork.
- */
-export async function headOnFork(db: Db, task: Task): Promise<boolean> {
-  const { repo, number } = task.item;
-  const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
-  const head = row?.kind === "pr" ? row.head_repo : null;
-  return !!head && !sameRepo(head, repo);
-}
+/** Where a merge of the default branch is pushed: the PR's branch, or AutoCraft's own side (`found`: why the branch cannot take it, found by this task). */
+export type PushTarget = { to: "branch" } | { to: "own-side"; found: { why: RefusalWhy; detail: string } | null };
+
+/** Why the edits of a fork that allows none are refused. */
+const EDITS_OFF = "the branch is on the author's fork, which does not allow edits by maintainers";
 
 /** Where GitHub keeps a repository's CI workflows; only an identity with the workflows permission may push changes there. */
 const WORKFLOWS_DIR = ".github/workflows";
@@ -74,17 +73,40 @@ export async function workflowsBetween(git: Git, from: string, to: string): Prom
 }
 
 /**
- * The end of an update or conflict task whose merge cannot reach the branch: the head is on a fork and the merge of the default
- * branch (`tree`, clean or with markers) changes workflow files there, which GitHub lets no app push to a fork. Nothing is pushed
- * and no model runs; next() sends the PR to a merge batch, which tests it on the default branch, and, when it conflicts,
- * first has the conflict resolved for that batch (a conflict task with `batchResolve`). Null when the push is possible.
+ * The push target of an update or conflict task, chosen before the gate (design 3.2 step 6): AutoCraft's own side when next()
+ * started the task for an own-side landing (`batchResolve`), or when the PR's branch cannot take this merge from AutoCraft: the
+ * fork allows no edits by maintainers, or the merge (`tree`, clean or with markers) brings CI workflow changes to a fork while
+ * AutoCraft writes as the GitHub App, which GitHub lets no app push there. Otherwise the PR's branch.
  */
-export async function forkWorkflowsEnd(db: Db, task: Task, side: MergeSide, tree: string, fork: ForkRead = forkHead): Promise<RunEnd | null> {
+export async function pushTarget(db: Db, task: Task, side: MergeSide, tree: string, read: BranchRead = branchOf): Promise<PushTarget> {
+  if (task.trigger.batchResolve) return { to: "own-side", found: null };
+  const b = await read(db, task);
+  if (!b.fork) return { to: "branch" };
+  if (b.editsOff) return { to: "own-side", found: { why: "push-denied", detail: EDITS_OFF } };
+  if (!b.app) return { to: "branch" };
   const files = await workflowsBetween(side.git, side.head, tree);
-  if (!files.length || !await fork(db, task)) return null;
+  if (!files.length) return { to: "branch" };
   const shown = files.length > 3 ? `${files.slice(0, 3).join(", ")} and ${files.length - 3} more` : files.join(", ");
-  const summary = `Nothing was pushed: the branch is on the author's fork, and merging ${side.defaultBranch} (${short(side.defaultHead)}) into it brings in CI workflow changes (${shown}), which GitHub lets no app push to a fork.`;
-  return { end: "outcome", outcome: "nothing-to-do", result: { summary, forkWorkflows: files } };
+  return { to: "own-side", found: { why: "fork-workflows", detail: `merging ${side.defaultBranch} (${short(side.defaultHead)}) into it brings in CI workflow changes (${shown}), which GitHub lets no app push to a fork` } };
+}
+
+/**
+ * Records that the PR's branch cannot take the default branch's merge at the task's head (src/data/landing), and ends the try with
+ * nothing pushed: next() reads the PR's landing as AutoCraft's side and sends it to a merge batch, which resolves a conflict on
+ * AutoCraft's side first (2.7 check 13).
+ */
+export async function landsOwnSide(db: Db, task: Task, found: { why: RefusalWhy; detail: string }, now: () => string): Promise<RunEnd> {
+  const head = task.headAtStart;
+  if (head) await recordRefusal(db, { ...task.item, head }, { ...found, taskId: task.id, at: now() });
+  const summary = `Nothing was pushed: ${found.why === "fork-workflows" ? `the branch is on the author's fork, and ${found.detail}` : found.detail}. The merge batch merges the default branch instead.`;
+  return { end: "outcome", outcome: "nothing-to-do", result: { summary, landing: found } };
+}
+
+/** A gate refusal at the push that GitHub gives for good on a fork's branch, as the branch's landing refusal; null for any other. */
+function forkRefusal(g: Parameters<typeof deniedPush>[0], b: BranchOf): { why: RefusalWhy; detail: string } | null {
+  const d = deniedPush(g);
+  if (!d || !b.fork) return null;
+  return d.workflows ? { why: "fork-workflows", detail: FORK_WORKFLOWS_REASON } : { why: "push-denied", detail: d.detail };
 }
 
 const short = (sha: string): string => sha.slice(0, 8);
@@ -125,7 +147,7 @@ export const mergeTitle = (side: MergeSide): string => `Merge ${side.defaultBran
 /**
  * Pushes the clean merge `tree` as a commit with parents head and default head. Through the gate: lease, mechanical and
  * dependencies on an empty diff (the merge adds nothing of ours), judged against both parents, lint, and the push; the push
- * check needs no model. A push a fork's branch refuses for good ends with `pushDenied`: next() sends the PR to a batch.
+ * check needs no model. A push a fork's branch refuses for good is recorded as its landing refusal (`landsOwnSide`).
  */
 export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: MergeSide, tree: string, deps: MergeDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -137,10 +159,10 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
   if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.` }, pushedHead: g.head };
   if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
-  // A fork's branch refuses the push for good (it allows no edits by maintainers): the PR merges through a batch instead, which
-  // merges the default branch on AutoCraft's side.
-  const denied = g.step === "push" ? g.problems.filter((p) => p.code === "push-denied").map((p) => p.detail).join("; ") : "";
-  if (denied && await headOnFork(db, task)) return { end: "outcome", outcome: "nothing-to-do", result: { summary: `Nothing was pushed: GitHub refused the merge on the pull request's branch (${denied}); the merge batch merges the default branch instead.`, pushDenied: denied } };
+  // A fork's branch refuses the push for good: the PR merges through a batch instead, which merges the default branch on
+  // AutoCraft's side.
+  const refused = forkRefusal(g, await (deps.branch ?? branchOf)(db, task));
+  if (refused) return await landsOwnSide(db, task, { ...refused, detail: `GitHub refused the merge on the pull request's branch (${refused.detail})` }, now);
   // A moved head or GitHub's refusal of the push ends the try as a session's push does.
   if (g.step === "lease" || g.step === "push") return superseded(g);
   const why = `the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`;
@@ -186,16 +208,16 @@ export const updateKind: KindModule = {
 
 /**
  * The harness merge of the default branch: a clean merge is pushed through the gate; a branch that already holds the default
- * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`; a fork's branch that
- * the merge would give workflow changes takes nothing (`forkWorkflowsEnd`). No model runs.
+ * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`; a branch that cannot
+ * take the merge from AutoCraft (`pushTarget`) takes nothing, and the PR goes on through a merge batch. No model runs.
  */
 export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDeps = {}): Promise<RunEnd> {
   try {
     const side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
     if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
-    const blocked = await forkWorkflowsEnd(db, task, side, m.tree, deps.fork);
-    if (blocked) return blocked;
+    const target = await pushTarget(db, task, side, m.tree, deps.branch);
+    if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, deps.now ?? (() => new Date().toISOString()));
     if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {

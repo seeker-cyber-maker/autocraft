@@ -86,9 +86,9 @@ both("loadCallAccounting reads the bookkeeping in a call's result and the limits
   ]);
   const none = { ms: null, bytes: null, bg: null, lim: null, ref: null, ended: null, images: null, timeout: null };
   assert.deepEqual(await loadCallAccounting(db, w!, ["seed"]), [
-    { id: ids[0], n: 1, tool: "shell", state: "done", started_at: AT, ms: 12.5, bytes: 2147483648, bg: 1, lim: 600, ref: 7, ended: 1, images: 2, background: 1, timeout: 90 },
-    { id: ids[1], n: 1, tool: "shell", state: "failed", started_at: AT, ...none, background: 0 },
-    { id: ids[2], n: 1, tool: "shell", state: "running", started_at: AT, ...none, background: 0 },
+    { id: ids[0], n: 1, run_id: null, tool: "shell", state: "done", started_at: AT, ms: 12.5, bytes: 2147483648, bg: 1, lim: 600, ref: 7, ended: 1, images: 2, background: 1, timeout: 90 },
+    { id: ids[1], n: 1, run_id: null, tool: "shell", state: "failed", started_at: AT, ...none, background: 0 },
+    { id: ids[2], n: 1, run_id: null, tool: "shell", state: "running", started_at: AT, ...none, background: 0 },
   ]);
   assert.equal((await loadCallAccounting(db, w!, [])).length, 4);
 });
@@ -230,7 +230,7 @@ both("workspace calls: a claim takes only the live lease's queued calls, refusal
     { workspace_id: w!, tool: "shell", args: "{}", state: "queued", created_at: LATER, run_id: 8, n: null, result: null, started_at: null, deadline_at: null, finished_at: null },
   ]);
   assert.deepEqual(await claimQueuedCalls(db, w!, ended), [], "a call with no live lease claims nothing");
-  assert.deepEqual(await claimQueuedCalls(db, w!, leased), [{ id: mine, tool: "shell", args: '{"cmd":"ls"}' }]);
+  assert.deepEqual(await claimQueuedCalls(db, w!, leased), [{ id: mine, tool: "shell", args: '{"cmd":"ls"}', runId: 7 }]);
   assert.deepEqual((await loadRunningCalls(db, w!, leased)).map((r) => r.id), [mine]);
   assert.deepEqual(await refuseQueuedCalls(db, w!, ended, '{"text":"over"}'), [other]);
   assert.equal((await loadCallResult(db, other!, w!))!.state, "failed");

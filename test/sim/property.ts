@@ -14,6 +14,8 @@ import type { CoreSteps, SimWorld } from "./contract.ts";
 import { sim, simWorld } from "./world.ts";
 import { classFindings } from "./check.ts";
 import { fileURLToPath } from "node:url";
+import { isStopLayer, STOP_LAYERS } from "../../src/data/task/index.ts";
+import { STOPS_CONTINUED_MAX } from "../../src/task/contract.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const MIN = 60_000;
@@ -116,7 +118,7 @@ export function exitMoves(kind: WaitKind, ref: string): MoveKind[] {
 
 function moveLabel(m: Move): string {
   switch (m.kind) {
-    case "outcome": return `outcome #${m.item} ${m.task} ${typeof m.end === "string" ? `infra:${m.end}` : m.end.outcome}`;
+    case "outcome": return `outcome #${m.item} ${m.task} ${typeof m.end === "string" ? `infra:${m.end}` : "minutes" in m.end ? `work:${m.end.minutes}m${m.end.stalls ? `+${m.end.stalls} stalls` : ""}` : m.end.outcome}`;
     case "command": return `command #${m.item} ${m.by}: ${m.text}`;
     case "ci": return `ci #${m.item} ${m.state}${m.transient ? " transient" : ""}`;
     case "wait": return `wait ${m.ms / MIN} min`;
@@ -367,8 +369,29 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
       const asked = (rdb.prepare("SELECT count(*) AS n FROM comments WHERE repo = ? AND number = ? AND body LIKE '%comes from a fork%'").get(repo, number) as { n: number }).n;
       const failed = (rdb.prepare("SELECT coalesce(max(t), 0) AS n FROM (SELECT sum(tries) AS t FROM tasks WHERE repo = ? AND number = ? AND kind = 'conflict' GROUP BY head_at_start)").get(repo, number) as { n: number }).n;
       if (asked && failed < 2) add({ check: "fork-conflict", item: itemId(it.key), detail: `its author was asked to resolve a conflict after ${failed} failed resolutions at a head` });
-      const resolved = (rdb.prepare("SELECT count(*) AS n FROM tasks WHERE repo = ? AND number = ? AND kind = 'conflict' AND result LIKE '%\"resolution\"%'").get(repo, number) as { n: number }).n;
+      const resolved = (rdb.prepare("SELECT count(*) AS n FROM resolutions WHERE repo = ? AND number = ?").get(repo, number) as { n: number }).n;
       if (resolved) seen.add(it.state === "merged" ? "fork-conflict-merged" : "fork-conflict-resolved");
+    }
+    // A run after a progress stop goes on in the stopped run's workspace while that workspace lives (design 3.5), and goes on
+    // so at most once per task: the next stop at the head counts as a failed try, which starts at the kind's seed.
+    {
+      const runs = rdb.prepare("SELECT r.id, r.task_id, r.workspace_id, r.end_kind, r.layer, r.outcome, t.repo, t.number FROM task_runs r JOIN tasks t ON t.id = r.task_id ORDER BY r.task_id, r.id").all() as { id: number; task_id: number; workspace_id: string | null; end_kind: string | null; layer: string | null; outcome: string | null; repo: string; number: number }[];
+      const went = new Map<number, number>();
+      for (let i = 0; i < runs.length; i++) {
+        const prev = runs[i]!, run = runs[i + 1];
+        if (prev.end_kind !== "infra" || !isStopLayer(prev.layer)) continue;
+        seen.add("progress-stop");
+        const id = `${prev.repo}#${prev.number}`;
+        const before = went.get(prev.task_id) ?? 0;
+        if (prev.layer === STOP_LAYERS.wentOn) went.set(prev.task_id, before + 1);
+        if ((went.get(prev.task_id) ?? 0) > STOPS_CONTINUED_MAX) add({ check: "stop-continue", item: id, detail: `task ${prev.task_id} went on from a progress stop ${went.get(prev.task_id)} times` });
+        if (!run || run.task_id !== prev.task_id || prev.workspace_id === null || run.workspace_id === null) continue;
+        if (run.workspace_id === prev.workspace_id) {
+          if (run.end_kind === "outcome") seen.add("stop-continued-ended");
+        } else if (!s.pods.released(prev.workspace_id) && before < STOPS_CONTINUED_MAX) {
+          add({ check: "stop-continue", item: id, detail: `run ${run.id} after the progress stop of run ${prev.id} started in a new workspace while ${prev.workspace_id} still held the tree` });
+        }
+      }
     }
     // The failure classes staging found (G1, G4, G9-G12).
     for (const c of await classFindings(s.state)) add({ check: c.check, item: itemId(c.item), detail: c.detail });

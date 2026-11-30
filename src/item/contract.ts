@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import type { FindingClass, HealthLayer, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -111,7 +111,7 @@ export type WaitRefs = {
   access: `login:${string}`;
   paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
-  infra: InfraLayer;
+  infra: HealthLayer;
 };
 /** The re-check key of one wait kind: emitters and waiters share this one checked form. */
 export type RecheckKey = { [K in WaitKind]: { kind: K; ref: WaitRefs[K] } }[WaitKind];
@@ -170,7 +170,7 @@ export type PausedWait =
 export type BackoffWait =
   | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { ref: `task:${number}`; until: string })
   | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string });
-export type InfraWait = WaitBase<"infra", { layer: InfraLayer; taskId?: number; error?: string }>;
+export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
 
 /**
@@ -243,20 +243,33 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * review automatically, so a person reviews it) come from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other
  * three from the merge facts.
  */
-/** `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a workflow file). */
-/** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
- * `upstream-closed`: a PR waits on another PR (LinkFacts.waitsOn) that was closed without a merge. `needed-by`: items with a goal
- * wait on this PR, which nobody started. `dependency-cycle`: the PR waits on an item that, along a chain of waits, waits on it.
+ * `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a protected
+ * branch, the app's missing workflows permission). `fork-workflows`: the push changes CI workflow files on the author's fork, which
+ * GitHub lets no app push, whatever its permissions.
  */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "ci-silent" | "upstream-closed" | "needed-by" | "dependency-cycle";
+/** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent";
+
+/**
+ * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
+ * without a merge; `detail` names it. `dependency-cycle`: it and the PRs it waits on wait on each other (LinkFacts.cycle);
+ * `detail` names the chain.
+ */
+export type LinkRule = "upstream-closed" | "dependency-cycle";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
-  /** `taskId` null: carried over at the cut-over, or `pr` names the closed implementation PR (2.8 check 6). */
-  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number }
-  /** `taskId` null: carried over at the cut-over, or a later head of a rule-approved PR has sensitive content (2.7). */
-  | { kind: "decision"; head: string | null; taskId: number | null }
+  /**
+   * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
+   * items with goal merge that wait on this PR, which nobody started (2.7 check 6).
+   */
+  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[] }
+  /**
+   * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
+   * names a decision about the PR's dependency links.
+   */
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
   /** `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. */
@@ -283,8 +296,11 @@ export type Question = {
   withdrawn?: { at: string; why: string };
 };
 
-/** What `next()` asks for; `ask()` (src/item/questions.ts) stores it. */
-export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause };
+/**
+ * What `next()` asks for; `ask()` (src/item/questions.ts) stores it. `inbox`: people beside the item's own starter, approver
+ * and conversation whose inbox shows it (a needed-by question: the dependants' starters and approvers).
+ */
+export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[] };
 
 // ---- the item row (2.1, 8.1) ----------------------------------------------------------------------------------------------
 
@@ -296,6 +312,12 @@ export type Recommendation = { text: string; commands: Command[] };
 
 /** A pending `ask author` (design 7.1): posted to the author; it holds wait `author` until their push or comment after `at`. */
 export type AuthorAsk = { by: By; at: string; text?: string };
+
+/**
+ * A person's `ignore <pull request>`: the PR goes on without its link to `item`, the text link for good and a pin while the
+ * head the pin was read at is `head` (the PR's head when the person said it).
+ */
+export type Ignored = { item: ItemKey; head: string | null };
 
 /** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
 export type MergeQueued = { head: string; mode: "direct" | "batch"; at: string };
@@ -314,7 +336,7 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
 /**
  * `main`: a refusal for the PR's CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `required`: the
  * checks GitHub requires that failed only where the default branch fails, so GitHub blocked the merge. `conflict`: a batch found
- * the PR's conflict resolution `commit` (`Tries.resolution`; null for a head that merged cleanly then) no longer merging with the
+ * the PR's conflict resolution `commit` (`Landing.resolution`; null for a head that merged cleanly then) no longer merging with the
  * default branch at `main`.
  */
 export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict };
@@ -359,6 +381,8 @@ export type ItemRow = {
   prNumber: number | null;
   /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */
   redMain: FailingTest[] | null;
+  /** A person's `ignore`s (design 7.1): the links to these items that the PR goes on without. */
+  ignored: Ignored[];
   version: number;
   updatedAt: string;
 };
@@ -377,16 +401,13 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
 
 /**
  * The retry counts of one task kind at one head since `ItemRow.triesSince` (design 3.5); a `do` task counts on its own
- * (`triesKey`). `lastTaskId`: the newest counted task of the key. `forkWorkflows`: a counted task of the key found the head on a
- * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`). `own`: how many of
- * the `work` tries failed for AutoCraft's own fault (`FailedEnd.own`) under the code running now; such tries from before the
- * last release by new code are not in `work`. `resolution`: the newest conflict task at the head that left the merge of the default
- * branch to a batch (`TaskResult.resolution`), and when it ended, counted or not: a reset of the tries keeps it. `pushDenied`: GitHub refused a counted
- * task's push of the merge to the PR's branch for good (`TaskResult.pushDenied`).
+ * (`triesKey`). `lastTaskId`: the newest counted task of the key. `own`: how many of the `work` tries failed for AutoCraft's own
+ * fault (`FailedEnd.own`) under the code running now; such tries from before the last release by new code are not in `work`.
+ * `lastLayer`: the layer of the newest run's infra end; `lastFault`: the newest run ended on AutoCraft's own fault (FaultEnd).
  */
 export type Tries = {
-  head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean;
-  lastTaskId?: number; forkWorkflows?: boolean; pushDenied?: boolean; resolution?: { commit: string | null; at: string };
+  head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
+  lastTaskId?: number;
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
@@ -589,6 +610,14 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
   return login === AUTO_RULE ? null : login;
 }
 
+/** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
+export function personOf(row: Pick<ItemRow, "approved" | "started">): string | null {
+  return [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
+}
+
+/** Whether a person (not the automatic merge rule) started or approved the item. */
+export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boolean => personOf(row) !== null;
+
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
 
@@ -613,12 +642,12 @@ type FactsBase = {
   /** Pauses that cover this item's steps, by task kind and `merge`. */
   paused: Partial<Record<TaskKind | "merge", Pause>>;
   /** Unhealthy layers, with when they went unhealthy. */
-  infra: Partial<Record<InfraLayer, string>>;
+  infra: Partial<Record<HealthLayer, string>>;
   /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
   released?: string;
   /**
-   * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
-   * written); none for a target that names no tracked repository.
+   * The upstream pull requests of the item's live and requested autorepins, keyed by the upstream's id (`TaskTrigger.upstream`);
+   * none for an autorepin whose target names no tracked repository.
    */
   repins: Record<string, RepinFacts>;
   /** The item's relations to other items (src/deps/links.ts); absent reads as none. */
@@ -626,20 +655,24 @@ type FactsBase = {
 };
 
 /**
- * What an item waits on and what waits on it. `waitsOn`: the relations found without a command (a PR head that pins a commit
- * or branch of another tracked repo's PR, or a text that says it depends on one), each with the other item's state as the
- * mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task (`repins`).
- * `atHead`: a manifest link was read at the item's current head (a text link always is). `repinRan`: an automatic autorepin
- * of that PR ended on this item. `neededBy`: the items with a goal that wait on an item and have a link to this one.
- * `depsUnread`: the PR head's manifests are not read yet (src/deps/policy.ts readsDeps), so a pin on an open PR may still be
- * unknown; `depsGaveUp`: their reads failed past the bound (depsReadState), and the PR goes on without them. `cycle`: the chain
- * of waits from this item that comes back to it (findWaitCycle). `hidden`: the other repos named here whose items this item's
+ * What an item waits on and what waits on it. `waitsOn`: the relations the mirror found (a PR head that pins a commit or branch
+ * of another tracked repo's PR, or a text that says it depends on one), without those a person ignored, each with the other
+ * item's state as the mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task
+ * (`repins`). `atHead`: a manifest link was read at the item's current head (a text link always is). `repinRan`: an automatic
+ * autorepin of that PR ended on this item. `neededBy`: the open items with goal merge, not parked, that have a link to this
+ * item they did not ignore; `neededByPeople`: their starters and approvers. `depsUnread`: the PR head's manifests are not read
+ * yet (src/deps/policy.ts readsDeps), so a pin on an open PR may still be unknown; `depsGaveUp`: their reads failed through
+ * the infra retry series (depsReadState), and the PR goes on without them. `cycle`: a chain of PRs with goal merge that wait
+ * on each other through this one (the chain from this item to the one that waits on it); `asks`: this item is the one the
+ * cycle asks on (the first of the chain by repo and number). `hidden`: the other repos named here whose items this item's
  * viewers may not see (not public, and not its own repo).
  */
 export type LinkFacts = {
-  waitsOn: WaitLink[]; neededBy: ItemKey[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number }; cycle?: ItemKey[]; hidden?: string[];
+  waitsOn: WaitLink[]; neededBy: ItemKey[]; neededByPeople: string[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number };
+  cycle?: { chain: ItemKey[]; asks: boolean }; hidden?: string[];
 };
-export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; atHead: boolean; repinRan: boolean };
+/** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
+export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
 
 /**
  * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:
@@ -671,9 +704,27 @@ export type PrFacts = FactsBase & {
    * yet (read outside the reducer's transaction, `prefetchSensitive`). Absent for any other PR.
    */
   sensitive?: string[] | "unread";
+  /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
+  landing: Landing;
   ci: CiFacts;
   review: ReviewFacts;
   merge: MergeFacts;
+};
+
+/**
+ * Where AutoCraft's merge of the default branch into a PR lands. `branch`: on the PR's branch, through `update` or `conflict`.
+ * `own-side`: the branch cannot take it from AutoCraft, so a merge batch merges the PR's head with the default branch, and a
+ * conflict is resolved on AutoCraft's side for that batch. `why`: the merge brings CI workflow changes to a branch on the author's
+ * fork, which GitHub lets no app push (`fork-workflows`, while AutoCraft writes as the GitHub App); GitHub refused AutoCraft's push
+ * to a fork that allows no edits by maintainers (`edits-off`, until the mirror says it allows them or the tries are reset after the
+ * refusal); null when only a resolution keeps it there. Read from the mirror (head repository, maintainer edits), the GitHub
+ * identity and the refusal recorded at the head (src/data/landing, why `push-denied` there). `resolution`: the newest conflict
+ * resolution made for a batch at the head, kept whatever the tries count since.
+ */
+export type Landing = {
+  to: "branch" | "own-side";
+  why: "fork-workflows" | "edits-off" | null;
+  resolution: { commit: string | null; base: string; remote?: string; branch?: string; at: string } | null;
 };
 
 export type IssueFacts = FactsBase & {
@@ -711,10 +762,23 @@ export type Next =
 /** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
 export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
 export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null };
-/** A message a model reads after the request returned (src/commands/request.ts): it waits for its `reply`, which its key names. */
-export type MessageEvent = { kind: "message"; by: By; text: string };
-/** AutoCraft's reply to a `message`: what the reading ran or why nothing ran. `to` is the message's event key. */
-export type ReplyEvent = { kind: "reply"; to: string; text: string };
+/**
+ * A message a model reads after the request returned (src/commands/request.ts): its `read` job, keyed by the message's event
+ * key, reads it and answers with a `reply`. The first item's event holds what the reading needs: every item the message was
+ * sent for (`items`, when more than one), where a surface takes the reply (`replyTo`, and `replyAuthor`, the surface's keyed hash
+ * of the sender), the question and the head the sender saw.
+ */
+export type MessageEvent = { kind: "message"; by: By; text: string; items?: ItemKey[]; replyTo?: string; replyAuthor?: string; questionId?: number; head?: string };
+/** One item's line in the reply to a message, and whether the message's commands ran there. */
+export type ReplyLine = { item: ItemKey; line: string; ran: boolean };
+/** What a surface's follow of the items that ran records (src/discord/threads.ts): the sender, the commands read, the sender's keyed hash there. */
+export type ReplyFollow = { login: string; command: string; author?: string };
+/**
+ * AutoCraft's reply to a `message`: what the reading ran or why nothing ran. `to` is the message's event key. `replyTo`: the
+ * surface's reply target (a Discord message), which gets one reply for the whole message: only the first item's reply carries
+ * it, with every item's line (`items`) and what a follow of the items that ran records (`follow`).
+ */
+export type ReplyEvent = { kind: "reply"; to: string; text: string; replyTo?: { via: Via; ref: string; items?: ReplyLine[]; follow?: ReplyFollow } };
 /** A message from one person to others (`@login …`): shown and sent to them, never run. */
 export type NoteEvent = { kind: "note"; by: By; text: string; to: string[] };
 
@@ -743,8 +807,11 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | ReplyEvent
   | NoteEvent
   | { kind: "auto-eligible" }
-  /** An item started or stopped waiting on this one (`from`): a question for its dependants may be due or gone. */
-  | { kind: "dependents-changed"; from: ItemKey }
+  /**
+   * The dependency links of `from` (this item, or one linked to it) changed, or `from` started, stopped or parked work that
+   * waits on its links: what the item waits on, what waits on it and a cycle through it are read again.
+   */
+  | { kind: "links-changed"; from: ItemKey }
   /** The app's permissions on the owner's repositories changed, and the item's failed-twice question came from a push GitHub refused for them: the tries reset. */
   | { kind: "permissions-granted"; owner: string }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
@@ -790,7 +857,7 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "switch-changed"; repo: string | null }
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
-  | { kind: "health-changed"; layer: InfraLayer; healthy: boolean }
+  | { kind: "health-changed"; layer: HealthLayer; healthy: boolean }
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }
   | { kind: "github-budget"; ref: Exclude<WaitRefs["github"], `item:${string}`> }
@@ -817,6 +884,8 @@ export type View = {
   label: ViewLabel;
   /** The one state sentence, translated: the task and who runs it, the wait and what ends it, the question's recommendation. */
   line: string;
+  /** The state sentence's first clause as a sentence, without the runner, counts in parentheses or what ends the wait (line.ts Said). */
+  headline: string;
   /** The wait is past its bound (WAIT_TABLE). */
   delayed: boolean;
   goal: Goal | null;

@@ -6,7 +6,7 @@
 //   /home/runner/_work/<repo>/<repo>/target   the target dir: volume subPath `cargo-target`;
 //                                             /work/target links to it
 //   /cache/cargo                              CARGO_HOME (volume subPath `cache`)
-//   /craft-fonts, /craft-i18n                 the CI gate's checkouts, read-only (volume subPaths under `ext/`)
+//   /<mount> of each extra checkout           the CI gate's checkouts, read-only (volume subPaths `ext/<repo>`)
 //
 // The pod gets the CI gate's step env at the base commit (gateEnvOf), so the warm version's CI env hash matches. Repositories
 // with a warm target (build_sizes.warm_target) get layout 2; the others keep layout 1 (/work/src, /work/cargo, /work/target).
@@ -19,6 +19,7 @@
 import { createHash } from "node:crypto";
 import { OLD_MTIME_SEC } from "../worker/warm-copy.ts";
 import { gateEnvOf, warmEnvHash } from "./pods.ts";
+import { checkoutsOf, type CheckoutRef } from "../worker/ext-checkouts.ts";
 import { decideWarm, type WarmTarget, type WarmUse } from "./warm-mount.ts";
 import type { ToolchainId } from "../warm/toolchain.ts";
 import type { WarmNode } from "./warm-status.ts";
@@ -27,9 +28,11 @@ export const LAYOUT_CI = 2;
 
 /** The CI gate's inputs at the workspace's base commit, as the build pods' source pod finds them (src/worker/pod.ts). */
 export type WorkspacePrepared = {
-  /** The gate's step env, with the craft-fonts and craft-i18n dirs (gateStepEnv). */
+  /** The gate's step env, with its checkouts' dirs (gateStepEnv). */
   env: Record<string, string>;
-  craftFontsRef: string | null; craftI18nRev: string | null; cacheVersion: string | null;
+  /** One per configured checkout, in the configured order, with the commit the gate gave (null: none). */
+  checkouts: CheckoutRef[];
+  cacheVersion: string | null;
   /** sha256 of the base commit's Cargo.lock; null when it has none. */
   cargoLock: string | null;
 };
@@ -66,7 +69,21 @@ export const workspaceStorageBytes = (base: number, target: WarmTarget, warmByte
   target === "pvc" && warmBytes ? Math.max(base, Math.ceil(warmBytes * WS_WARM_GROWTH) + WS_STORAGE_HEADROOM_BYTES) : base;
 
 /** The env hash a warm version must have been built with for this workspace (pods.ts warmEnvHash). */
-export const workspaceEnvHash = (p: WorkspacePrepared): string => warmEnvHash({ env: p.env, cacheVersion: p.cacheVersion, craftFontsRef: p.craftFontsRef, craftI18nRev: p.craftI18nRev });
+export const workspaceEnvHash = (p: WorkspacePrepared): string => warmEnvHash({ env: p.env, cacheVersion: p.cacheVersion, checkouts: p.checkouts });
+
+/** A row's stored gate inputs; one stored by an earlier release names its checkouts in fields of their own. Null when there is none or it does not parse. */
+export function workspacePreparedOf(raw: string | null): WorkspacePrepared | null {
+  let o: Record<string, unknown>;
+  try {
+    o = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+  } catch {
+    return null;
+  }
+  const checkouts = o && typeof o === "object" && o.env && typeof o.env === "object" ? checkoutsOf(o) : undefined;
+  if (!checkouts) return null;
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  return { env: o.env as Record<string, string>, checkouts, cacheVersion: str(o.cacheVersion), cargoLock: str(o.cargoLock) };
+}
 
 /** The workspace container's CI part of the env: the gate's step env at the CI paths, without its HOME (the session's home stays on the volume). */
 export function ciStepEnv(p: WorkspacePrepared): Record<string, string> {
@@ -122,11 +139,14 @@ export const sha256 = (b: Buffer | string): string => createHash("sha256").updat
 
 /**
  * Prepares the layout-2 volume before anything else mounts its subPaths, as the pod's user (so no dir is the runtime's
- * root-owned one) and links /work/src and /work/target to the CI paths. `$1` is the checkout path.
+ * root-owned one) and links /work/src and /work/target to the CI paths. `$1` is the checkout path, the rest the names of
+ * the extra checkouts the pod mounts (`ext/<name>`).
  */
 export const LAYOUT_SH = `set -e
 c=$1
-mkdir -p /work/checkout/target /work/cargo-target /work/cache/cargo /work/ext/craft-fonts /work/ext/craft-i18n /work/home
+shift
+mkdir -p /work/checkout/target /work/cargo-target /work/cache/cargo /work/home
+for n in "$@"; do mkdir -p "/work/ext/$n"; done
 link() { [ "$(readlink "$1" 2>/dev/null)" = "$2" ] || { rm -f "$1"; ln -s "$2" "$1"; }; }
 link /work/src "$c"
 link /work/target "$c/target"`;

@@ -6,14 +6,14 @@ import { t } from "../i18n/index.ts";
 import { AUTO_RULE, type Ask, type By, type Facts, type ItemKey, type Question } from "./contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { loadConversationsOfItem, loadMessages } from "../data/chat/index.ts";
-import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, withdrawQuestion } from "../data/item/index.ts";
+import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
 import { causeHolds } from "./next.ts";
 
 /** Opens the item's one question (inside the reducer's transaction). */
 export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Question> {
   return await insertQuestion(db, {
     item, kind: a.kind, text: a.text, recommendation: a.recommendation, options: a.options ?? [], cause: a.cause,
-    taskId: a.cause.taskId ?? null, askedAt: at, inbox: await inboxOf(db, item),
+    taskId: a.cause.taskId ?? null, askedAt: at, inbox: await inboxOf(db, item, a.inbox),
   });
 }
 
@@ -53,8 +53,11 @@ export async function inbox(db: Db, login: string): Promise<Question[]> {
   return await openQuestionsFor(db, login);
 }
 
-/** Who a new question goes to: the starter, the approver, the item's chat participants, and notes' writers and recipients who maintain the repo. */
-export async function inboxOf(db: Db, item: ItemKey): Promise<string[]> {
+/**
+ * Who a new question goes to: the starter, the approver, the item's chat participants, notes' writers and recipients who
+ * maintain the repo, and the people the question names itself (`also`: a needed-by question's dependants' starters and approvers).
+ */
+export async function inboxOf(db: Db, item: ItemKey, also: readonly string[] = []): Promise<string[]> {
   const out = new Map<string, string>();
   const add = (login: string | null | undefined): void => {
     if (!login || login === AUTO_RULE || login === "autocraft") return;
@@ -69,5 +72,8 @@ export async function inboxOf(db: Db, item: ItemKey): Promise<string[]> {
   for (const list of messages.values()) for (const m of list) if (m.kind === "said") add(m.author);
   // A note makes its writer and the people it names participants when they have write access: a note can name anyone.
   for (const login of await noteParticipants(db, item)) add(login);
+  // People the question names beside the item's own (a needed-by question's dependants' starters and approvers) see it only
+  // when they may answer it: write access to this repo.
+  for (const login of await withWriteAccess(db, item.repo, also)) add(login);
   return [...out.values()];
 }

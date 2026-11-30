@@ -897,8 +897,25 @@ export type TranscriptEntry = {
   truncated?: number;
   isError?: boolean;
   sub?: boolean;             // from a subagent (the explorer)
+  parent?: string;           // sub: the id of the tool call that started the subagent
+  id?: string;               // tool and result: the tool call's id, which pairs a call with its result
 };
 export type TranscriptView = { runId: number; transcript: AgentRunTranscript; entries: TranscriptEntry[]; omitted: number };
+/**
+ * A run's transcript page: the newest stored transcript (its entries read with `agents.transcript`), or, until one is stored,
+ * the live events the Task Runner sent while the call ran. Read from batch `from` (0: the start, the latest entries with
+ * `earlier` counting those before them; else only what came after it); `cursor` is the next read's `after`, and `more` says
+ * that read has more at once.
+ */
+export type RunTranscriptView = {
+  runId: number;
+  running: boolean;
+  progress: string | null;   // running: the Task Runner's latest progress line
+  sendsLive: boolean | null; // whether the run's Task Runner sends live events; null when unknown
+  storeOn: boolean;          // the instance stores transcripts: an ended run's stored transcript may still come; without a store the live events are the transcript
+  transcript: AgentRunTranscript | null;
+  live: { from: number; cursor: number; more: boolean; entries: TranscriptEntry[]; events: number; earlier: number } | null;
+};
 /** Where transcripts are stored; `active` null: transcripts are off. `source`: the admin setting or the environment. */
 export type TranscriptStoreStatus = {
   active: { kind: "local" | "s3"; source: "settings" | "environment"; dir: string | null; endpoint: string | null; bucket: string | null; prefix: string; accessKeyId: string | null } | null;
@@ -1136,7 +1153,8 @@ export type BuildTask = {
 /** `fork` is the `<owner>/<repo>` the batch branch was pushed to; null before the push. `shown` lists kind, state and title of each of `prs`, in order. `commitSha` is the integration commit, `baseSha` the default branch head it was built on. */
 export type TaskBatch = { id: number; branch: string; fork: string | null; commitSha: string; baseSha: string; prs: number[]; shown: ItemShown[] };
 /** Image and CI-gate inputs a task ran with. Worker-sent: shown as plain text only. */
-export type SandboxEnv = { image: string; baseImage: string; packages: string[]; craftFontsRef: string | null; craftI18nRev: string | null };
+/** `checkouts`: the CI gate's extra checkouts, in the instance's configured order, with the commit each step got (null: none). */
+export type SandboxEnv = { image: string; baseImage: string; packages: string[]; checkouts: { repo: string; ref: string | null }[] };
 /** Worker-sent text: shown as plain text only, never as markup. */
 export type BuildTaskDetail = BuildTask & { /** null (with the patch) for viewers: staff only. */ logTail: string | null; logBytes: number; logTruncated: boolean; patch: string | null; /** The caller may cancel the task: an operator, or a maintainer with write access to its repo. The server sets it per request. */ canCancel: boolean };
 export type TaskFilter = { state?: TaskState | "active"; env?: string; repo?: string; cursor?: string; limit?: number };

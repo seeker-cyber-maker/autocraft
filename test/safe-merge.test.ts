@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { safeMerge, parseSafeMergeArgs, refuseAuthors, refuseView, requiredAccepted, type Check, type PrView } from "../src/merge/safe-merge.ts";
+import { safeMerge, parseSafeMergeArgs, refuseAuthors, refuseView, type Check, type PrView } from "../src/merge/safe-merge.ts";
 
 const ok: Check = { name: "build", status: "COMPLETED", conclusion: "SUCCESS" };
 const view = (o: Partial<PrView> = {}): PrView => ({ state: "OPEN", isDraft: false, mergeable: "MERGEABLE", headRefOid: "abc", statusCheckRollup: [ok], ...o });
@@ -20,7 +20,7 @@ test("refuseView", () => {
     ["only skipped and neutral", view({ statusCheckRollup: [{ name: "a", conclusion: "SKIPPED" }, { name: "b", conclusion: "NEUTRAL" }] }), [], "no check succeeded (only skipped or neutral)"],
     ["skipped beside success", view({ statusCheckRollup: [ok, { name: "a", conclusion: "SKIPPED" }] }), [], null],
   ];
-  for (const [name, v, allow, want] of cases) assert.equal(refuseView(v, allow), want, name);
+  for (const [name, v, allow, want] of cases) assert.equal(refuseView(v, allow)?.why ?? null, want, name);
 });
 
 
@@ -40,12 +40,12 @@ test("--allow-failed accepts a listed failed check only while the merge state is
   const failed: Check = { name: sonar, status: "COMPLETED", conclusion: "FAILURE" };
   const v = (o: Partial<PrView>) => view({ statusCheckRollup: [ok, failed], ...o });
   assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE" }), [], [sonar]), null);
-  assert.deepEqual(requiredAccepted(refuseView(v({ mergeStateStatus: "BLOCKED" }), [], [sonar])!), [sonar], "names the accepted check GitHub requires");
-  assert.equal(refuseView(v({}), [], [sonar]), `checks not green:\n${sonar}: FAILURE`);
-  assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE" }), [], []), `checks not green:\n${sonar}: FAILURE`);
+  assert.deepEqual(refuseView(v({ mergeStateStatus: "BLOCKED" }), [], [sonar])?.required, [sonar], "names the accepted check GitHub requires");
+  assert.equal(refuseView(v({}), [], [sonar])?.why, `checks not green:\n${sonar}: FAILURE`);
+  assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE" }), [], [])?.why, `checks not green:\n${sonar}: FAILURE`);
   const other: Check = { name: "lint", status: "COMPLETED", conclusion: "FAILURE" };
-  assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE", statusCheckRollup: [ok, failed, other] }), [], [sonar]), "checks not green:\nlint: FAILURE");
-  assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE", statusCheckRollup: [failed] }), [], [sonar]), "no check succeeded (only skipped or neutral)");
+  assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE", statusCheckRollup: [ok, failed, other] }), [], [sonar])?.why, "checks not green:\nlint: FAILURE");
+  assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE", statusCheckRollup: [failed] }), [], [sonar])?.why, "no check succeeded (only skipped or neutral)");
   for (const state of ["CLEAN", "UNSTABLE", "HAS_HOOKS"]) assert.equal(refuseView(v({ mergeStateStatus: state }), [], [sonar]), null, state);
   for (const state of ["UNKNOWN", "BEHIND", "DIRTY", "DRAFT"]) assert.notEqual(refuseView(v({ mergeStateStatus: state }), [], [sonar]), null, state);
   assert.deepEqual(parseSafeMergeArgs(["o/r", "5", "--merge", "--allow-failed", sonar]), { repo: "o/r", pr: "5", method: "--merge", allow: [], allowFailed: [sonar] });

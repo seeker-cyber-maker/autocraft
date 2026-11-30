@@ -13,7 +13,6 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, lutimesSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { slugOf } from "../owners.ts";
 import { CHANGED_FILE, COPY_MARK_FILE } from "../build/warm-mount.ts";
 import { readToolchain, toolchainRefusal } from "../warm/toolchain.ts";
 import { clearDir, decodeManifest, isCargoLock, loadEd25519, parseLatest, verifyLatest } from "../warm/manifest.ts";
@@ -88,12 +87,12 @@ function git(args: string[], cwd: string, maxBuffer = 8 * 1024 * 1024): Promise<
  * missing from the checkout the nearest Cargo.toml above it counts as changed and its nearest existing dir is listed in
  * `dirs`. null files: more than MAX_CHANGED.
  */
-export async function changedSince(repo: string, commit: string, src: string, scratch: string): Promise<Changed> {
+export async function changedSince(slug: string, commit: string, src: string, scratch: string): Promise<Changed> {
   if (!COMMIT.test(commit)) throw new Error("the warm commit is not a commit id");
   const dir = join(scratch, "warm-git");
   mkdirSync(dir, { recursive: true });
   await git(["init", "-q"], dir);
-  await git(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", `https://github.com/${slugOf(repo)}.git`, commit], dir);
+  await git(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", `https://github.com/${slug}.git`, commit], dir);
   const tree = parseLsTree(await git(["ls-tree", "-r", "-z", "--full-tree", commit], dir, 256 * 1024 * 1024));
   const present = new Map(walk(src).map((p) => [p, blobId(join(src, p))]));
   return { commit, ...changedFrom(tree, present, (d) => isDir(join(src, d))) };
@@ -137,10 +136,10 @@ export function changedFrom(tree: Map<string, string>, present: Map<string, stri
 const safeRel = (p: string) => p !== "" && !p.startsWith("/") && !p.split("/").some((x) => x === ".." || x === "." || x === "");
 const isDir = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
 
-/** In the source pod: writes the changed list for `commit`, or logs why there is none (warm-copy then touches every file). */
-export async function writeChanged(work: string, repo: string, commit: string, log: Log): Promise<void> {
+/** In the source pod: writes the changed list for `commit`, or logs why there is none (warm-copy then touches every file). `slugOf` as in slugIn. */
+export async function writeChanged(work: string, repo: string, commit: string, log: Log, slugOf: (repo: string) => string): Promise<void> {
   try {
-    const c = await changedSince(repo, commit, join(work, "src"), join(work, "scratch"));
+    const c = await changedSince(slugOf(repo), commit, join(work, "src"), join(work, "scratch"));
     writeFileSync(join(work, CHANGED_FILE), JSON.stringify(c));
     log(`warm: ${c.files ? `${c.files.length} files differ` : `more than ${MAX_CHANGED} files differ`} from ${commit.slice(0, 12)}`);
   } catch (e) {
@@ -626,7 +625,7 @@ export async function warmCopyPhase(work: string, env: NodeJS.ProcessEnv, log: L
   const secs = (performance.now() - t0) / 1000;
   const trimmed = header.trimmed === true;
   const mtimes = env.AUTOCRAFT_WARM_MTIMES === "later" ? "the checkout's mtimes are set once it arrives" : setMtimes(work, commit, trimmed);
-  // A version that is not `trimmed` may hold units built against other checkouts (the producer's restore does not check the env hash), so only a trimmed one gets old ext mtimes; its env hash covers the craft-fonts and craft-i18n commits, so the checkouts here are the ones it was built with.
+  // A version that is not `trimmed` may hold units built against other checkouts (the producer's restore does not check the env hash), so only a trimmed one gets old ext mtimes; its env hash covers the extra checkouts' commits, so the checkouts here are the ones it was built with.
   const ext = env.AUTOCRAFT_WARM_MTIMES === "later" || !trimmed ? 0 : setExtMtimes(work);
   write({ state: "done", commit, trimmed, bytes: header.bytes, secs: Math.round(secs * 10) / 10 });
   log(`warm copy ${(header.bytes / 1e9).toFixed(1)} GB in ${secs.toFixed(1)} s: ${at} into ${volume ? "the volume" : "memory"}; ${mtimes}${ext ? `; ${ext} files of the gate's checkouts set to 2001-01-01` : ""}`);

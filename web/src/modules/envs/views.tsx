@@ -523,7 +523,9 @@ function DetailBody({ id }: { id: number }) {
           <>
             <dt className="text-ink/55">CI parity</dt>
             <dd className="text-xs">
-              {t.sandbox.packages.length} packages; craft-fonts <span className="code">{t.sandbox.craftFontsRef?.slice(0, 12) ?? "none"}</span>; craft-i18n <span className="code">{t.sandbox.craftI18nRev?.slice(0, 12) ?? "none"}</span>
+              {t.sandbox.packages.length} packages{t.sandbox.checkouts.map((c) => (
+                <span key={c.repo}>; {c.repo} <span className="code">{c.ref?.slice(0, 12) ?? "none"}</span></span>
+              ))}
             </dd>
           </>
         )}

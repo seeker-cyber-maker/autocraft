@@ -1,6 +1,7 @@
-// When a PR head's dependency manifests are read and how long a PR waits for them: one rule for the reader (src/deps/links.ts)
-// and the facts (src/item/facts.ts). Pure.
+// When a PR head's dependency manifests are read and how long a PR waits for them: one rule for the mirror's reader
+// (src/deps/links.ts) and the facts (src/item/facts.ts). A failed read is tried again on the infra retry series. Pure.
 import type { PrDeps } from "../data/deps/index.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX } from "../task/contract.ts";
 import { ensureOwner } from "../owners.ts";
 import { DEP_FILES } from "./reader.ts";
 
@@ -21,33 +22,30 @@ export async function slugsOf(names: Iterable<string>): Promise<Map<string, stri
 export const readsDeps = (repo: string, dependsOnTracked: boolean, slugs: ReadonlyMap<string, string>, changesManifests = false): boolean =>
   (dependsOnTracked || changesManifests) && slugs.has(repo);
 
-const MANIFEST_NAMES = new Set(DEP_FILES.map((p) => p.split("/").pop()!));
-/** Whether a PR's changed files include a dependency manifest (a Cargo.toml or Cargo.lock anywhere in the tree). */
-export const touchesManifests = (paths: readonly string[]): boolean => paths.some((p) => MANIFEST_NAMES.has(p.split("/").pop()!));
+/** The file names of the dependency manifests (a Cargo.toml or Cargo.lock anywhere in the tree). */
+export const MANIFEST_NAMES: readonly string[] = [...new Set(DEP_FILES.map((p) => p.split("/").pop()!))];
+/** Whether a PR's changed files include a dependency manifest. */
+export const touchesManifests = (paths: readonly string[]): boolean => paths.some((p) => MANIFEST_NAMES.includes(p.split("/").pop()!));
 
-/** How long a refresh of an unchanged head and text stays good: then the links are read again (an upstream PR may have opened). */
-export const LINKS_FRESH_MS = 15 * 60_000;
+/**
+ * The wait before the next read after `count` failed reads in a row: the infra retry series (INFRA_BACKOFF_MS), then its last
+ * period for as long as the reads keep failing.
+ */
+export const depsBackoffMs = (count: number): number => INFRA_BACKOFF_MS[Math.min(Math.max(count, 1), INFRA_BACKOFF_MS.length) - 1]!;
 
-/** Failed reads of one head after which the PR stops waiting for them: CI built the pins it holds. */
-export const DEPS_GIVE_UP_FAILS = 3;
-/** How long after the first failed read of one head the PR stops waiting for it. */
-export const DEPS_GIVE_UP_MS = 60 * 60_000;
-/** A read GitHub does not answer within this is a failed read. */
-export const DEPS_READ_TIMEOUT_MS = 20_000;
-
-/** The wait before the next read after `count` failed reads in a row: 1, 2, 4, … minutes, at most 15. */
-export const depsBackoffMs = (count: number): number => Math.min(60_000 * 2 ** Math.max(0, count - 1), 15 * 60_000);
+/** Failed reads of one head after which the PR goes on without them (the infra retry series ran out): CI built the pins it holds. */
+export const DEPS_GIVE_UP_FAILS = INFRA_FAILURES_MAX;
 
 /**
  * A head's manifest read: `read` (stored at this head), `due` (not read; a read may go now), `backoff` (its last read failed,
- * the next is not due yet) or `gave-up` (its reads failed DEPS_GIVE_UP_FAILS times or for DEPS_GIVE_UP_MS: the PR goes on
- * without them, and reads keep going at the backoff's pace).
+ * the next is not due yet) or `gave-up` (its reads failed through the retry series: the PR goes on without them, and the
+ * reads go on at the series' last period).
  */
 export function depsReadState(stored: PrDeps | undefined, head: string, nowMs: number): "read" | "due" | "backoff" | "gave-up" {
   if (stored?.head === head) return "read";
   const f = stored?.fail;
   if (!f || f.head !== head) return "due";
-  if (f.count >= DEPS_GIVE_UP_FAILS || nowMs - Date.parse(f.since) >= DEPS_GIVE_UP_MS) return "gave-up";
+  if (f.count >= DEPS_GIVE_UP_FAILS) return "gave-up";
   return nowMs - Date.parse(f.at) >= depsBackoffMs(f.count) ? "due" : "backoff";
 }
 

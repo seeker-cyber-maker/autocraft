@@ -24,11 +24,12 @@
 // A pod of a resumed workspace has a new name (workspaceName with an incarnation), and so has a volume it rebuilds on.
 // A layout-2 workspace (src/build/workspace-layout.ts) first reads its CI gate at the base commit (`prepared`, in the
 // background while requested), picks the node whose warm version its target starts from when it starts (`warm`), and
-// while seeding also copies in the gate's craft-fonts / craft-i18n checkouts and sets the checkout's mtimes.
+// while seeding also copies in the gate's extra checkouts and sets the checkout's mtimes.
+import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
 import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
-import { ownerOf } from "../owners.ts";
+import { ownerOf, slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reviewWorkspaceJob } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
@@ -41,9 +42,11 @@ import { warmKeyOf } from "./tasks.ts";
 import { COPY_MARK_FILE, type WarmTarget } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
 import type { WarmStatus } from "./warm-status.ts";
-import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
-import { fetchPodKept, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
-import { resolveGate, resolveI18nRev } from "../worker/gate.ts";
+import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspacePreparedOf, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
+import { fetchPodKept, MEMBER_OPT_MARK, MEMBER_OPT_SH, memberOptConfig, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
+import { SRC_ROOT } from "./workspace-tool-specs.ts";
+import { checkoutRefs, resolveGate } from "../worker/gate.ts";
+import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
@@ -330,7 +333,7 @@ const parse = <T>(s: string | null): T | null => {
     return null;
   }
 };
-const preparedOf = (w: Pick<WorkspaceRow, "prepared">): WorkspacePrepared | null => parse<WorkspacePrepared>(w.prepared);
+const preparedOf = (w: Pick<WorkspaceRow, "prepared">): WorkspacePrepared | null => workspacePreparedOf(w.prepared);
 
 /** The pod-spec part of a layout-2 row; null for layout 1, or before its gate was read. */
 export function ciLayoutOf(w: WorkspaceRow): WorkspaceCiLayout | null {
@@ -350,12 +353,12 @@ async function prepare(c: Ctx, id: number): Promise<void> {
   if (!w || w.state !== "requested" || w.prepared !== null) return;
   try {
     const f = c.d.fetchImpl ?? fetch;
-    const gate = await resolveGate(w.repo, w.base_sha, f);
-    const rev = gate ? await resolveI18nRev(w.repo, w.base_sha, f) : null;
+    const config = await gateConfig(db);
+    const gate = await resolveGate(w.repo, w.base_sha, slugOf, config, f);
     const g = await cloneWith(w.repo, w.base_sha);
     const lock = await g.git(["cat-file", "blob", `${w.base_sha}:Cargo.lock`]);
     const p: WorkspacePrepared = {
-      env: gate ? gateStepEnv(gate, rev) : {}, craftFontsRef: gate?.craftFontsRef ?? null, craftI18nRev: rev, cacheVersion: gate?.cacheVersion ?? null,
+      env: gate ? gateStepEnv(gate) : {}, checkouts: checkoutRefs(gate, config.checkouts), cacheVersion: gate?.cacheVersion ?? null,
       cargoLock: lock.code === 0 ? sha256(lock.stdout) : null,
     };
     await patchWorkspaces(db, [{ id, whereState: ["requested"], set: { prepared: JSON.stringify(p), error: null, updated_at: new Date(c.now()).toISOString() } }]);
@@ -599,7 +602,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   const requeued = bound === "queued" && w.last_call_at !== null && (w.checkpoint_at === null || w.last_call_at > w.checkpoint_at) && now - tried > REQUEUE_CHECKPOINT_MS;
   // A checkpoint waits for a dependency fetch, which rewrites Cargo.lock, and for a seed call (a fix session's reseed, restore
   // or dependency fetch), which replaces the tree: the next pass takes it. (a fix session's reseed, restore or dependency fetch) replaces the tree: the next pass takes it.
-  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c, w.id, now, "fetch_dependencies") && !callRunning(c, w.id, now, "seed")) {
+  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c, w.id, now, "fetch_dependencies") && !callRunning(c, w.id, now, "seed") && !callRunning(c, w.id, now, UPSTREAM_CLONE_TOOL)) {
     c.state.checkpointTried.set(w.id, now);
     background(c, w.id, async () => void await checkpoint(c, w.id));
   }
@@ -780,6 +783,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
     const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
     const applied = w.base_commit ? await applyCheckpoint(c, id) : false;
     const restored = !w.base_commit ? null : applied && w.checkpoint_at ? `checkpoint ${w.checkpoint_at}` : "empty";
+    await memberOptLevel(c, id);
     const at = new Date(c.now()).toISOString();
     if (await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now())) {
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}` : "ready"} (base ${commit.slice(0, 8)})`);
@@ -787,6 +791,24 @@ async function seed(c: Ctx, id: number): Promise<void> {
     }
   } catch (e) {
     await giveUp(c, w, `Seeding failed: ${errText(e)}`);
+  }
+}
+
+/**
+ * Has the session's own builds compile the repository's crates at opt-level 0 (memberOptConfig): reads the workspace
+ * members with `cargo metadata` in the pod and writes the config into its CARGO_HOME, which a kept volume keeps. A tree
+ * without a cargo workspace, or a CARGO_HOME config it did not write, is left as it is; nothing here fails the seed.
+ */
+async function memberOptLevel(c: Ctx, id: number): Promise<void> {
+  const { db } = c.d;
+  try {
+    const meta = await execInWorkspace(db, c.api, id, ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path", `${SRC_ROOT}/Cargo.toml`], { maxOut: 16 * 1024 ** 2, timeoutMs: 60_000 });
+    const config = meta.exitCode === 0 && !meta.truncated ? memberOptConfig(meta.stdout.toString("utf8")) : null;
+    if (!config) return;
+    const r = await execInWorkspace(db, c.api, id, ["sh", "-c", MEMBER_OPT_SH, "member-opt", MEMBER_OPT_MARK], { stdin: Buffer.from(config), maxOut: 4096, timeoutMs: 30_000 });
+    if (r.exitCode !== 0) c.d.log(`workspace launcher: workspace ${id}: its own crates keep the dev profile's opt-level (${r.exitCode === 3 ? "CARGO_HOME has a config of its own" : `the config was not written: exit ${r.exitCode}`})`);
+  } catch (e) {
+    c.d.log(`workspace launcher: workspace ${id}: its own crates keep the dev profile's opt-level: ${errText(e)}`);
   }
 }
 
@@ -825,15 +847,15 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
 async function seedCi(c: Ctx, w: WorkspaceRow, deadline: number): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
   const prepared = preparedOf(w);
   if (!prepared) throw new Error("the workspace's CI layout is missing its gate");
-  for (const [name, ref] of [["craft-fonts", prepared.craftFontsRef], ["craft-i18n", prepared.craftI18nRev]] as const) if (ref) await putExt(c, w.id, name, ref, deadline);
+  for (const x of prepared.checkouts) if (x.ref) await putExt(c, w.id, x.repo, x.ref, deadline);
   const warm = warmOf(w);
   return warm ? await warmDone(c, w, warm, true) : {};
 }
 
 const EXT_SH = 'set -e; d=/work/ext/$1; find "$d" -mindepth 1 -delete; tar -x -f "/work/.ws/$1.tar" -C "$d" --no-same-owner --no-same-permissions; rm -f "/work/.ws/$1.tar"';
 
-/** Copies a checkout the CI gate mounts (craft-fonts, craft-i18n) at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
-async function putExt(c: Ctx, id: number, name: "craft-fonts" | "craft-i18n", ref: string, deadline: number): Promise<void> {
+/** Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
+async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<void> {
   const { db } = c.d;
   const src = await sourceArchive(name, ref, EXT_ARCHIVE_MAX_BYTES);
   const left = () => Math.max(10_000, deadline - c.now());

@@ -1,55 +1,27 @@
-// Item-to-item relations found without a command: a PR whose head pins a tracked repo to a commit or branch of one of that
-// repo's PRs (its manifests, read from GitHub once per head), or whose text says it depends on a PR of another tracked repo.
-// The reducer calls refreshItemLinks before the step of an open PR with a goal, outside its transaction (src/item/reduce.ts).
-// A manifest link is made only to an open PR, and kept while the head still pins that commit or branch, whatever the other
-// PR's state since: next() repins it once that PR merged, or asks once it closed.
-import { createHash } from "node:crypto";
+// Item-to-item relations the mirror finds (design 2.6): a PR whose head pins a tracked repo to a commit or branch of one of
+// that repo's PRs (its manifests, read from GitHub once per head by the sync, syncPrDeps), or whose text says it depends on a
+// PR of another tracked repo. Links are found again when the mirror sees a PR's text change or a new head read, an upstream PR
+// gain a commit an open PR pins, or a linked PR close; each change sends `links-changed` to the items on both ends, so the
+// reducer only reads what is stored. A manifest link is made only to an open PR, and kept while the head still pins that
+// commit or branch, whatever the other PR's state since: next() repins it once that PR merged, or asks once it closed.
 import type { Db } from "../db/index.ts";
-import { addCommandLink, failPrDeps, ignoreLink, loadLinks, markLinked, loadPrDeps, loadRepoDeps, prsOnOwnBranch, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
-import { loadTrackedRepos } from "../data/control/index.ts";
+import { failPrDeps, findCycle, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openPrsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
+import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
-import { loadFiles, loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
-import type { ItemKey } from "../item/contract.ts";
-import type { Task } from "../task/contract.ts";
-import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
-import { gh } from "../task/review/diff.ts";
-import { depsReadDue, DEPS_READ_TIMEOUT_MS, LINKS_FRESH_MS, readsDeps, slugsOf, touchesManifests } from "./policy.ts";
-import { DEP_FILES, readDeps, trackedPins, type DepPin, type DepRead } from "./reader.ts";
+import { loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
+import { itemId, type ItemEvent, type ItemKey } from "../item/contract.ts";
+import { emit } from "../item/events.ts";
+import { depFiles, lockField } from "../build/mirror-sources.ts";
+import { perAlias } from "../github/aliased.ts";
+import type { Querier } from "../mirror.ts";
+import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, readsDeps, slugsOf } from "./policy.ts";
+import { readDeps, trackedPins, type DepPin } from "./reader.ts";
+import { bodyRefs, namesDependency, NEEDS } from "./text.ts";
+
+export { bodyRefs, namesDependency, ownText } from "./text.ts";
 
 const SHA = /^[0-9a-f]{40}$/;
 const keyOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
-
-/** Words that say a PR needs another one first; the references right after them are what it waits on. */
-const NEEDS_WORDS = String.raw`depends\s+on|depend\s+on|dependent\s+on|needs|requires|blocked\s+by|built\s+on`;
-const REF_TEXT = String.raw`(?:https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/\d+|(?:[A-Za-z0-9-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*#\d+)`;
-const NEEDS = new RegExp(String.raw`\b(?:${NEEDS_WORDS})\b`, "i");
-/** A keyword, then at once one reference, or several joined by commas, `and` or `&`. */
-const NEEDS_REFS = new RegExp(String.raw`\b(?:${NEEDS_WORDS})\b:?\s+(${REF_TEXT}(?:\s*(?:,|&|\band\b)\s*${REF_TEXT})*)`, "gi");
-const REF = new RegExp(REF_TEXT, "g");
-
-/** The text a person wrote as their own: HTML comments (templates), fenced and inline code, and quoted lines are left out. */
-export function ownText(body: string): string {
-  return body.replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
-    .replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[^\n]*$|(?![\s\S]))/gm, " ")
-    .replace(/`[^`\n]*`/g, " ")
-    .split("\n").filter((l) => !/^\s*>/.test(l)).join("\n");
-}
-
-/**
- * The items of other tracked repos a PR's text says it depends on (`depends on owner/name#12`, `needs name#3`, a PR link):
- * only references right after such words, outside comments, code and quotes. The caller keeps only those that are PRs.
- */
-export function bodyRefs(body: string, self: string, tracked: readonly string[]): ItemKey[] {
-  const out = new Map<string, ItemKey>();
-  for (const m of ownText(body).matchAll(NEEDS_REFS)) {
-    for (const r of m[1]!.matchAll(REF)) {
-      const ref = parsePrRef(r[0]);
-      const k = ref ? trackedDep(tracked, ref) : null;
-      if (k && k.repo !== self) out.set(keyOf(k), k);
-    }
-  }
-  return [...out.values()];
-}
 
 /** A manifest link: the PR `on` that the commit or branch `pin` names. */
 export type PinLink = { on: ItemKey; pin: string };
@@ -88,114 +60,189 @@ export async function pinnedPrs(db: Db, self: string, byUpstream: ReadonlyMap<st
   return [...out.values()];
 }
 
-/** Reads the dependency manifests of `owner/name` at a commit from GitHub; null when GitHub could not be read. */
-export type HeadFiles = (slug: string, sha: string) => Promise<Map<string, string> | null>;
-
-/** The query of one commit's dependency manifests: `f<j>` is DEP_FILES[j], at the expression `$e<j>` (`<sha>:<path>`). */
-export function headFilesQuery(): string {
-  const fields = DEP_FILES.map((_, j) => `f${j}: object(expression: $e${j}) { __typename ... on Blob { text isTruncated } }`).join(" ");
-  const decl = DEP_FILES.map((_, j) => `$e${j}: String!`).join(", ");
-  return `query($o: String!, $n: String!, ${decl}) { repository(owner: $o, name: $n) { ${fields} } }`;
-}
-
-export const ghHeadFiles: HeadFiles = async (s, sha) => {
-  const [owner, name] = s.split("/") as [string, string];
-  const args = ["api", "graphql", "-f", `query=${headFilesQuery()}`, "-f", `o=${owner}`, "-f", `n=${name}`, ...DEP_FILES.flatMap((p, j) => ["-f", `e${j}=${sha}:${p}`])];
-  const r = await gh(args, undefined, DEPS_READ_TIMEOUT_MS);
-  if (r.code !== 0) return null;
-  type Obj = { __typename?: string; text?: string | null; isTruncated?: boolean } | null;
-  const repo = (JSON.parse(r.out) as { data?: { repository?: Record<string, Obj> | null } }).data?.repository;
-  if (!repo) return null;
-  const out = new Map<string, string>();
-  for (const [j, p] of DEP_FILES.entries()) {
-    const o = repo[`f${j}`];
-    if (o?.__typename === "Blob" && typeof o.text === "string" && !o.isTruncated) out.set(p, o.text);
+/**
+ * Whether each PR's head manifests are read (readsDeps): its repo's default branch depends on a tracked repo, or, with goal
+ * merge, it changes a manifest. `goals` by `<repo>#<n>`. 3 statements at most.
+ */
+async function readsHeads(db: Db, items: readonly { item: ItemKey; goal: string | null }[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!items.length) return out;
+  const repos = [...new Set(items.map((x) => x.item.repo))];
+  const [deps, slugs] = await Promise.all([loadRepoDeps(db, { repos }), slugsOf(repos)]);
+  const depRepos = new Set(deps.map((d) => d.repo));
+  const changing = items.filter((x) => !depRepos.has(x.item.repo) && x.goal === "merge").map((x) => x.item);
+  const touching = await prsTouching(db, changing, MANIFEST_NAMES);
+  for (const x of items) {
+    const changes = !depRepos.has(x.item.repo) && x.goal === "merge" && touching.has(keyOf(x.item));
+    if (readsDeps(x.item.repo, depRepos.has(x.item.repo), slugs, changes)) out.add(keyOf(x.item));
   }
   return out;
-};
-
-export type LinkDeps = { files: HeadFiles; now: () => string };
-const LINK_DEPS: LinkDeps = { files: ghHeadFiles, now: () => new Date().toISOString() };
+}
 
 /**
- * Brings the found links of an open PR with a goal up to date before its step (an item nobody started waits on nothing). The
- * head's manifests are read once per head, only where readsDeps says so, within DEPS_READ_TIMEOUT_MS; a failed read is recorded
- * (failPrDeps) and tried again after its backoff, so a GitHub outage never holds the step. The text's references come from the
- * mirror. A refresh at the head and text of the last one, within LINKS_FRESH_MS, reads nothing. Returns the items whose
- * dependents changed.
+ * Finds an open PR's links again from what is stored: its head's pins (the stored read of the current head) and its text's
+ * references. A manifest link of an older head stays until this head is read: the pins it found may still hold. A person's
+ * `ignore` is not applied here; readers leave out what the item row ignores (linkIgnored). Returns the items whose links to
+ * it were added or removed. No GitHub read.
  */
-export async function refreshItemLinks(db: Db, item: ItemKey, o: Partial<LinkDeps> = {}): Promise<ItemKey[]> {
-  const d = { ...LINK_DEPS, ...o };
+export async function computeLinks(db: Db, item: ItemKey, at: string): Promise<ItemKey[]> {
   const it = (await loadItems(db, [item], "text")).get(keyOf(item));
   if (!it || it.kind !== "pr" || it.state !== "OPEN" || !it.head_oid) return [];
-  const row = (await loadItemRows(db, [item])).get(keyOf(item));
-  if (!row?.goal) return [];
   const head = it.head_oid;
   const body = it.body ?? "";
-  const bodyHash = createHash("sha256").update(body).digest("hex").slice(0, 32);
-  const [stored, deps, had] = await db.together(() => Promise.all([loadPrDeps(db, [item]), loadRepoDeps(db, { repos: [item.repo] }), loadLinks(db, [item])]));
-  const at = d.now();
-  let read = stored.get(keyOf(item));
-  const own = await slugsOf([item.repo]);
-  // A PR on its way to a merge that changes a manifest may add its repo's first pin on a tracked repo.
-  const changes = !deps.length && row.goal === "merge" && touchesManifests(((await loadFiles(db, [item])).get(keyOf(item)) ?? []).map((f) => f.path));
-  const reads = readsDeps(item.repo, deps.length > 0, own, changes);
-  const due = reads && depsReadDue(read, head, Date.parse(at));
-  const last = read?.linked;
-  if (!due && last?.head === head && last.body === bodyHash && Date.parse(at) - Date.parse(last.at) < LINKS_FRESH_MS) return [];
-  if (due) {
-    const files = await d.files(own.get(item.repo)!, head).catch(() => null);
-    if (files) {
-      const r: DepRead = readDeps(files);
-      await savePrDeps(db, item, { head, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
-      read = { head, ecosystems: r.ecosystems, pins: r.pins, note: null, readAt: at, fail: null, linked: last ?? null };
-    } else {
-      await failPrDeps(db, item, head, "GitHub did not return the dependency manifests", at);
-    }
-  }
+  const [stored, rows, had] = await db.together(() => Promise.all([loadPrDeps(db, [item]), loadItemRows(db, [item]), loadLinks(db, [item])]));
+  const reads = (await readsHeads(db, [{ item, goal: rows.get(keyOf(item))?.goal ?? null }])).has(keyOf(item));
+  const read = stored.get(keyOf(item));
   const current = read?.head === head ? read.pins : [];
   // Most PRs pin nothing and name nothing: the tracked repos are read only for one that does.
   const tracked = current.length || NEEDS.test(body) ? [...(await loadTrackedRepos(db)).keys()] : [];
-  const was = had.from.get(keyOf(item)) ?? [];
-  const kept = was.flatMap((l) => (l.source === "manifest" && l.pin ? [{ on: l.on, pin: l.pin }] : []));
+  const kept = (had.from.get(keyOf(item)) ?? []).flatMap((l) => (l.source === "manifest" && l.pin ? [{ on: l.on, pin: l.pin }] : []));
   const slugs = current.length ? await slugsOf(tracked) : new Map<string, string>();
   const byUpstream = trackedPins(current, tracked, (n) => slugs.get(n) ?? null);
   const mains = byUpstream.size ? await loadLatestMainHeads(db, [...byUpstream.keys()]) : new Map();
-  // A person's ignore keeps a text link out for good, and a pin while the head is the one they said it at.
-  const ignores = had.ignored.get(keyOf(item)) ?? [];
-  const ignored = new Set(ignores.map((x) => keyOf(x.on)));
-  const pinIgnored = new Set(ignores.filter((x) => x.head === head).map((x) => keyOf(x.on)));
-  const pinned = (await pinnedPrs(db, item.repo, byUpstream, kept, (r) => mains.get(r)?.head_sha ?? null)).filter((p) => !pinIgnored.has(keyOf(p.on)));
+  const pinned = await pinnedPrs(db, item.repo, byUpstream, kept, (r) => mains.get(r)?.head_sha ?? null);
   // Only PRs: an issue or an unknown item it names is not something a merge can wait on.
-  const named = bodyRefs(body, item.repo, tracked).filter((k) => !ignored.has(keyOf(k)));
+  const named = bodyRefs(body, item.repo, tracked);
   const kinds = named.length ? await loadItems(db, named, "ref") : new Map<string, { kind: string }>();
-  const links: { on: ItemKey; source: LinkSource; head: string | null; pin: string | null }[] = [
+  const links: { on: ItemKey; source: Exclude<LinkSource, "command">; head: string | null; pin: string | null }[] = [
     ...pinned.map((p) => ({ on: p.on, source: "manifest" as const, head, pin: p.pin })),
     ...named.filter((k) => kinds.get(keyOf(k))?.kind === "pr").map((on) => ({ on, source: "body" as const, head: null, pin: null })),
   ];
-  // A manifest link of an older head stays until this head is read: the pins it found may still hold.
-  const sources: LinkSource[] = read?.head === head || !reads ? ["manifest", "body"] : ["body"];
-  const changed = await replaceLinks(db, item, sources, links.filter((l) => sources.includes(l.source)), at);
-  await markLinked(db, item, head, bodyHash, at);
-  return changed;
-}
-
-/** Records the relation of a person's autorepin task when it is inserted: the PR waits on the pull request it follows. */
-export async function linkAutorepin(db: Db, task: Task, at: string): Promise<void> {
-  if (task.kind !== "do" || task.trigger.preset !== "autorepin" || !task.requestedBy) return;
-  const target = repinTarget(task.instruction);
-  if (!target || target === "off") return;
-  const on = trackedDep([...(await loadTrackedRepos(db)).keys()], target.ref);
-  if (on) await addCommandLink(db, task.item, on, task.id, at);
+  const sources: Exclude<LinkSource, "command">[] = read?.head === head || !reads ? ["manifest", "body"] : ["body"];
+  return await replaceLinks(db, item, sources, links.filter((l) => sources.includes(l.source)), at);
 }
 
 /**
- * A person's `ignore <pull request>`: the item drops its links to that PR of a tracked repo and keeps them out, the text link
- * for good and a pin while the head stays the current one.
+ * Sends `links-changed` from `from` to itself and to `others` (the items whose links to it changed), and, when its links
+ * changed, to every item of a cycle of waits through it, so the one the cycle asks on hears it. `why` makes the event's key.
  */
-export async function ignoreTextLink(db: Db, item: ItemKey, target: string, at: string): Promise<void> {
-  const ref = parsePrRef(target);
-  const on = ref ? trackedDep([...(await loadTrackedRepos(db)).keys()], ref) : null;
-  const head = (await loadItems(db, [item], "pr")).get(keyOf(item))?.head_oid ?? null;
-  if (on) await ignoreLink(db, item, on, head, at);
+export async function tellLinks(db: Db, from: ItemKey, others: readonly ItemKey[], at: string, why: string): Promise<void> {
+  const to = new Map<string, ItemKey>([[keyOf(from), from], ...others.map((k) => [keyOf(k), k] as const)]);
+  if (others.length) for (const k of findCycle(await loadWaitGraph(db), from) ?? []) to.set(keyOf(k), k);
+  await emit(db, ...[...to.values()].map((item): ItemEvent => ({ item, at, key: `links:${itemId(from)}:${why}`, kind: "links-changed", from })));
+}
+
+/** Finds the links of `items` again and tells the items they changed for (computeLinks, tellLinks). */
+export async function relink(db: Db, items: readonly ItemKey[], at: string, why: string): Promise<void> {
+  for (const k of new Map(items.map((x) => [keyOf(x), x])).values()) {
+    const changed = await computeLinks(db, k, at);
+    if (changed.length) await tellLinks(db, k, changed, at, why);
+  }
+}
+
+/**
+ * The mirror saw these commits in PRs of these repos (a new head, an activity read of a PR's commits): the open PRs whose head
+ * pins one of them find their links again, since a commit that named no open PR may name one now.
+ */
+export async function relinkPinners(db: Db, commits: readonly { repo: string; oid: string }[], at: string): Promise<void> {
+  if (!commits.length) return;
+  const pinners = await prsPinning(db, [...new Set(commits.map((c) => c.repo))], [...new Set(commits.map((c) => c.oid))]);
+  await relink(db, pinners, at, `commits:${at}`);
+}
+
+/**
+ * The mirror sees these PRs for the first time: the open PRs whose text names one of them (as `name#n`, `owner/name#n` or its
+ * link) find their links again, since a text link is made only to a PR the mirror has.
+ */
+export async function relinkNamers(db: Db, seen: readonly ItemKey[], at: string): Promise<void> {
+  if (!seen.length) return;
+  const forms = seen.flatMap((k) => [`${k.repo}#${k.number}`, `/${k.repo}/pull/${k.number}`].map((f) => f.toLowerCase()));
+  const namers = (await openPrsNaming(db)).filter((x) => namesDependency(x.body) && forms.some((f) => {
+    const body = x.body.toLowerCase();
+    for (let i = body.indexOf(f); i >= 0; i = body.indexOf(f, i + 1)) if (!/\d/.test(body[i + f.length] ?? "")) return true;
+    return false;
+  }));
+  await relink(db, namers.map((x) => x.item), at, `named:${at}`);
+}
+
+/** These PRs closed without a merge: the items with a manifest link to one find theirs again, which may move to another PR. */
+export async function relinkDependants(db: Db, closed: readonly ItemKey[], at: string): Promise<void> {
+  if (!closed.length) return;
+  const { to } = await loadLinks(db, closed);
+  const dependants = [...to.values()].flat().filter((l) => l.source === "manifest").map((l) => l.item);
+  await relink(db, dependants, at, `closed:${at}`);
+}
+
+/**
+ * The open PR heads with a goal whose manifests are read now (readsDeps): not read yet, and no failed read's backoff runs.
+ * DEPS_PER_PASS at most, by repo and number.
+ */
+export async function headsDue(db: Db, nowMs: number): Promise<{ item: ItemKey; head: string }[]> {
+  const open = await openPrsWithGoal(db);
+  const reads = await readsHeads(db, open.map((x) => ({ item: x.item, goal: x.goal })));
+  const candidates = open.filter((x) => reads.has(keyOf(x.item)));
+  const stored = await loadPrDeps(db, candidates.map((x) => x.item));
+  return candidates.filter((x) => depsReadDue(stored.get(keyOf(x.item)), x.head, nowMs)).slice(0, DEPS_PER_PASS).map((x) => ({ item: x.item, head: x.head }));
+}
+
+/** Set once the open PRs' text links were found by the mirror (findTextLinksOnce). */
+const TEXT_LINKS_FOUND = "text_links_found";
+
+/**
+ * Once per database: the links of every open PR whose text says it depends on something, found from what is stored. Until the
+ * mirror found links, only PRs with a goal had them; from here on a PR's text links follow its text as the mirror sees it.
+ */
+async function findTextLinksOnce(db: Db, at: string): Promise<void> {
+  if (await setting(db, TEXT_LINKS_FOUND)) return;
+  const open = await openPrsNaming(db);
+  await relink(db, open.filter((x) => NEEDS.test(x.body)).map((x) => x.item), at, `text:${at}`);
+  await writeSetting(db, TEXT_LINKS_FOUND, at);
+}
+
+/** Heads read per sync pass; a backlog drains over several passes. */
+export const DEPS_PER_PASS = 50;
+/** Heads per query: each answer holds a Cargo.lock, which can be several hundred KB. */
+const HEADS_PER_QUERY = 10;
+
+/**
+ * Reads the dependency manifests of the open PRs with a goal whose head is not read yet (readsDeps), and of those whose last
+ * read failed once the infra retry series says so; stores each read or failure, finds the PR's links again and sends
+ * `links-changed`: a read lets the PR's merge go on with its pins known, and a failure that ends the series lets it go on
+ * without them. Returns how many heads it read. Nothing while the core is off.
+ */
+export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()): Promise<number> {
+  if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
+  const at = now.toISOString();
+  await findTextLinksOnce(db, at);
+  const due = await headsDue(db, now.getTime());
+  const slugs = await slugsOf(due.map((x) => x.item.repo));
+  const field = (x: { item: ItemKey; head: string }) => { const [o, n] = slugs.get(x.item.repo)!.split("/") as [string, string]; return lockField(o, n, x.head); };
+  const limited = (e: unknown): boolean => /rate limit/i.test(String((e as Error)?.message ?? e));
+  let read = 0;
+  for (let i = 0; i < due.length; i += HEADS_PER_QUERY) {
+    const chunk = due.slice(i, i + HEADS_PER_QUERY);
+    let files: (Map<string, string> | null)[] = [];
+    try {
+      files = (await perAlias(client, chunk.map(field))).map(depFiles);
+    } catch (e) {
+      // The rate limit applies to every read: the next pass starts again. Any other failure is tried head by head, so one
+      // head GitHub cannot answer does not count against the others.
+      if (limited(e)) break;
+      let stop = false;
+      for (const x of chunk) {
+        try { files.push(depFiles((await perAlias(client, [field(x)]))[0]!)); } catch (one) {
+          if (limited(one)) { stop = true; break; }
+          files.push(null);
+        }
+      }
+      if (stop) break;
+    }
+    for (const [j, x] of chunk.entries()) {
+      read++;
+      const f = files[j];
+      // The read, the links it finds and the events that tell the items commit together: the events go through the inbox.
+      await db.write(async () => {
+        if (f) {
+          const r = readDeps(f);
+          await savePrDeps(db, x.item, { head: x.head, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
+          const changed = await computeLinks(db, x.item, at);
+          await tellLinks(db, x.item, changed, at, `read:${x.head}`);
+        } else {
+          const fail = await failPrDeps(db, x.item, x.head, "GitHub did not return the dependency manifests", at);
+          if (fail.count === DEPS_GIVE_UP_FAILS) await tellLinks(db, x.item, [], at, `gave-up:${x.head}`);
+        }
+      });
+    }
+  }
+  return read;
 }

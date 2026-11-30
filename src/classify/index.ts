@@ -92,15 +92,16 @@ async function sample(args: string[]): Promise<void> {
   console.log(`${prs.length} open PRs with a reference label; sampled ${a.length} PRs and ${b.length} issues into ${outDir}`);
 }
 
-async function pairsOf(db: Db, runId: string, refFile: string | undefined, prRepo: string): Promise<Pair[]> {
-  return pairUp(await loadRows(db, runId), refFile ? loadReference(refFile, prRepo) : new Map());
+/** The run's pairs, with the reference labels of `--reference` (a CSV of the PR numbers of `--pr-repo`) when it is given. */
+async function pairsOf(db: Db, runId: string, f: Record<string, string>): Promise<Pair[]> {
+  return pairUp(await loadRows(db, runId), f.reference ? loadReference(f.reference, need(f, "pr-repo")) : new Map());
 }
 
 async function referee(args: string[]): Promise<void> {
   const f = flags(args, ["run-id", "reference", "pr-repo", "count", "spot-check", "seed"]);
   const runId = need(f, "run-id"), seed = Number(f.seed ?? 1);
   const db = await openDb();
-  const pairs = await pairsOf(db, runId, f.reference, f["pr-repo"] ?? "photocraft");
+  const pairs = await pairsOf(db, runId, f);
   const picked = pickDisagreements(pairs, Number(f.count ?? 30), seed);
   await runReferee(db, runId, picked);
   await markSpotCheck(db, runId, pairs, Number(f["spot-check"] ?? 10), seed);
@@ -140,7 +141,7 @@ async function compare(args: string[]): Promise<void> {
   const f = flags(args, ["run-id", "reference", "pr-repo", "out"]);
   const runId = need(f, "run-id");
   const db = await openDb();
-  const pairs = await pairsOf(db, runId, f.reference, f["pr-repo"] ?? "photocraft");
+  const pairs = await pairsOf(db, runId, f);
   const r = await refereeSection(db, runId, pairs);
   const conf = pairs.filter((p) => p.ref && band(p.jev.top) === "≥0.9");
   const confOk = conf.filter((p) => p.jev.type_label === p.ref).length;
@@ -154,6 +155,6 @@ async function compare(args: string[]): Promise<void> {
 export const commands = {
   classify: { summary: "classify --classifier jev|haiku --run-id <id> --items <file> | classify current [<run>]", run: classify },
   "classify-sample": { summary: "classify-sample --reference <csv> --pr-repo <r> --issue-repos a,b --out-dir <dir> [--seed --prs --issues-each]", run: sample },
-  "classify-referee": { summary: "classify-referee --run-id <id> [--reference <csv> --count 30 --spot-check 10 --seed 1]", run: referee },
-  "classify-compare": { summary: "classify-compare --run-id <id> [--reference <csv> --out <file>]", run: compare },
+  "classify-referee": { summary: "classify-referee --run-id <id> [--reference <csv> --pr-repo <r> --count 30 --spot-check 10 --seed 1]", run: referee },
+  "classify-compare": { summary: "classify-compare --run-id <id> [--reference <csv> --pr-repo <r> --out <file>]", run: compare },
 };

@@ -4,13 +4,14 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import { FORK_WORKFLOWS_REASON } from "../core/rules.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
+import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands } from "../commands/apply.ts";
@@ -47,6 +48,8 @@ export type ReduceDeps = {
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
   loadRun: typeof taskData.loadRun;
+  /** For a run's end: the task's progress stops before it (whether one went on, and one its next run goes on from). */
+  taskStops: typeof taskData.taskStops;
   moveTask: typeof taskData.moveTask;
   insertRun: typeof taskData.insertRun;
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
@@ -56,6 +59,8 @@ export type ReduceDeps = {
   headAccepted: typeof headAccepted;
   /** For someone else's push: the heads of our own pushes it dropped, when the branch went back under the accepted head. */
   droppedPushes: typeof droppedPushes;
+  /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
+  resolutionBranches: typeof resolutionBranches;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -87,10 +92,8 @@ export type ReduceDeps = {
   prefetchSensitive: typeof prefetchSensitive;
   /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
   prefetchReads: typeof prefetchReads;
-  /** An open PR's found links (its head's dependency manifests, its text), before the transaction (src/deps/links.ts). */
-  prefetchLinks: (db: Db, item: ItemKey) => Promise<ItemKey[]>;
-  /** A person's `ignore`: the item drops its text link to the PR `target` names (src/deps/links.ts). */
-  ignoreLink: (db: Db, item: ItemKey, target: string, at: string) => Promise<void>;
+  /** The tracked repos' names, which a command's autorepin target is read against. */
+  trackedRepos: (db: Db) => Promise<string[]>;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -101,23 +104,15 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
-  insertEventLine: itemData.insertEventLine,
-  // A person's autorepin also records the relation it holds (src/deps/links.ts).
-  insertTask: async (db, spec, at) => {
-    const task = await taskData.insertTask(db, spec, at);
-    if (task.kind === "do" && task.trigger.preset === "autorepin" && task.requestedBy) await (await import("../deps/links.ts")).linkAutorepin(db, task, at);
-    return task;
-  },
-  loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
+  insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
+  loadTask: taskData.loadTask, loadRun: taskData.loadRun, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, droppedPushes, resolutionBranches, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
-  // Through a dynamic import: the links module reaches the GitHub reader, which this module's importers sit beside.
-  prefetchLinks: async (db, item) => await (await import("../deps/links.ts")).refreshItemLinks(db, item),
-  ignoreLink: async (db, item, target, at) => await (await import("../deps/links.ts")).ignoreTextLink(db, item, target, at),
+  trackedRepos: async (db) => [...(await loadTrackedRepos(db)).keys()],
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at) => stopTasks(db, ids, at),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
@@ -147,7 +142,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // layer, so every infra wait is re-checked (queuedHold tries again at once), and a failed-twice question whose tries were
   // own faults loses its cause, so the step is tried again under the new code.
   if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
-    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.filter((l) => l !== "harness").map((ref) => ({ kind: "infra" as const, ref })))));
+    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))));
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
   }
   const seen = new Set<string>();
@@ -184,7 +179,7 @@ const MAY_MERGE: readonly EventKind[] = ["command", "answer", "auto-eligible"];
  * Item events that most often change nothing (a reading of what next() read already, a comment from someone the item does
  * not wait on): like a re-check, their step runs first on a read snapshot and takes the write lock only when it writes.
  */
-const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed"];
+const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed", "links-changed"];
 
 type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
 
@@ -196,8 +191,13 @@ export type Intent = {
   /** `all`: every live task except a post-merge review; else these task ids. */
   cancel: "all" | number[];
   moves: TaskMove[];
-  /** Questions a task's end opens (needs-decision, failed-twice, cannot); the first is asked. */
+  /** Questions a task's end opens (needs-decision, cannot); the first is asked. */
   asks: Ask[];
+  /**
+   * A task's second failed try, as its failed-twice question (design 3.5); `own`: every try failed for AutoCraft's own fault. The
+   * retry rule only records it; the reducer asks it after next() (step 3), except where next() routes the failure itself.
+   */
+  failedTwice?: { ask: Ask; own: boolean };
   effects: Effect[];
   /** The history line, when the event has one of its own (a command's confirmation). */
   line: string | null;
@@ -210,8 +210,6 @@ export type Intent = {
    * again: its ci-fix found the failure is not the PR's, or a person answered yes on that ci-fix's failed-twice question.
    */
   release: { batch: number; head: string; by: string; why: string } | null;
-  /** A person's `ignore`: the PRs (as written) whose text links the item drops. */
-  ignores?: string[];
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -221,6 +219,8 @@ export type ApplyCtx = {
   end?: RunEnd | null;
   /** For a run's end: the task's start head was accepted (I8). Absent: only when it is the row's accepted head itself. */
   startAccepted?: boolean;
+  /** For a run's end: the task's progress stops before this run (src/data/task/stops.ts). Absent: none. */
+  stops?: taskData.TaskStops | null;
   /** For an answer: the task its question's cause names (a failed-twice question's task). */
   causeTask?: Task | null;
   /**
@@ -228,6 +228,8 @@ export type ApplyCtx = {
    * branch went back under the accepted head (a force-push of a stale branch); null or absent otherwise.
    */
   dropped?: readonly string[] | null;
+  /** For a command or an answer: the tracked repos, which an autorepin's target is read against (TaskTrigger.upstream). */
+  tracked?: readonly string[];
   fns?: PureFns;
 };
 
@@ -254,8 +256,20 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   // A stale refusal is about the default branch, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
   const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.stale) row.mergeRefused = null; };
   switch (event.kind) {
-    case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message": case "reply":
+    case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message":
       break;
+    // A reading's reply goes back to the surface the message came from when that surface takes late replies (Discord), once per
+    // message: only the first item's reply carries the target.
+    case "reply": {
+      const to = event.replyTo;
+      if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
+        it.effects.push({
+          item: event.item, as: null, key: `message-reply-to:${itemId(event.item)}:${event.to}`, kind: "reply", via: to.via, ref: to.ref, body: event.text,
+          ...(to.items ? { items: to.items } : {}), ...(to.follow ? { follow: to.follow } : {}),
+        });
+      }
+      break;
+    }
     // A note goes to each person it names as a notice; nothing runs.
     case "note":
       for (const login of event.to) {
@@ -334,7 +348,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       break;
     }
     case "command": {
-      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null });
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked });
       const answered = !!f?.question && answersQuestion(event.commands);
       return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
     }
@@ -342,7 +356,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
-      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null });
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked });
       const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
@@ -359,7 +373,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead));
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS);
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks.
@@ -373,7 +387,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-lost": {
       const task = ctx.task;
       if (!task || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false);
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS);
       break;
     }
     case "merge-event": {
@@ -417,11 +431,11 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
  * failed tries of the work already running still reach failed-twice and the failed-twice question stays open.
  */
 function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string, answered: boolean): Intent {
-  const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0 || !!applied.ignores?.length
+  const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
-  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, ...(applied.ignores ? { ignores: applied.ignores } : {}) };
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
 }
 
 /** The row's intent a command can change, without the weight and the head the person saw. */
@@ -432,10 +446,13 @@ const intentOf = ({ weight: _w, seenHead: _s, ...rest }: ItemRow): string => JSO
  * is the accepted head, not the mirror's head under it: a task they queue is seeded with our push, and a goal they start keeps
  * the accepted head rather than moving it back under our push to the head the mirror shows.
  */
-function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null }): ReturnType<typeof applyCommands> {
+function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null; tracked?: readonly string[] }): ReturnType<typeof applyCommands> {
   const under = f?.kind === "pr" && f.review.aheadOfMirror === true && row.acceptedHead !== null ? f.github.head : null;
   const head = under !== null ? row.acceptedHead : headOf(f);
-  const applied = fns.applyCommands(row, commands, by, { question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+  const applied = fns.applyCommands(row, commands, by, {
+    question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
+    linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
+  });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
 }
@@ -456,23 +473,22 @@ function triesOf(f: Facts | null, task: Task): Tries {
 
 const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
 
-/** `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean): void {
+const NO_STOPS: taskData.TaskStops = { wentOn: 0, pending: null };
+
+/** `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress stops before this run. */
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
-  if (end.end === "infra" || end.outcome === "failed") {
+  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
-      // Recommended parts alone ask nothing. Beside other parts, a fix with a try left goes on with those only, so a blocker
-      // that needs the file asks about it then; the file may have been needed only for a part now listed.
-      const left = listRecommended(row, task);
-      if (left.listed && (!left.others || tries.work + 1 < WORK_TRIES_MAX)) return;
+      if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
       return;
     }
-    retry(it, task, end, tries, at, fns);
+    retry(it, task, end, tries, at, fns, stops);
     return;
   }
   const result = end.result;
@@ -532,9 +548,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       break;
     }
   }
-  // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second; the parts
-  // planned only on the review's recommendation are listed again first.
-  if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") listRecommended(row, task);
+  // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second.
+  if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") fixStops(row, task, { kind: "stalled" });
 }
 
 /**
@@ -542,11 +557,9 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
  * task finds only a protected file (design 5.2); its detail is the path, or the gate's reason when no path was named.
  */
 function cannotText(c: CannotBlock): string {
-  if (c.rule === "cannot-push") {
-    // The fork refusal names its own way out: edits by maintainers do not let an app push workflow changes.
-    if (c.detail.startsWith(FORK_WORKFLOWS_REASON)) return `AutoCraft cannot push to this pull request's branch: ${c.detail}. AutoCraft goes on at the new head.`;
-    return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
-  }
+  // A workflow change on a fork names its own way out: edits by maintainers do not let an app push it.
+  if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. AutoCraft goes on at the new head.`;
+  if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
   if (c.rule !== "protected-file") return c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
@@ -562,13 +575,23 @@ function postReply(it: Intent, task: Task, result: TaskResult, body: string): vo
   }
 }
 
-/** The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, at: string, fns: PureFns): void {
-  const d: RetryDecision = fns.retryRule(tries, end, at);
-  const work = end.end === "outcome";
-  const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, sessionId: null, ...patch } });
-  const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: work ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
+/**
+ * The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. An
+ * infra end or an own fault while the task's next run is to go on from a progress stop (`stops.pending`) keeps the task's
+ * session, so the run after the wait still goes on from that stop's workspace.
+ */
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops): void {
+  const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn);
+  // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
+  const work = end.end === "outcome" || end.end === "stopped";
+  const keepSession = (end.end === "infra" || end.end === "fault") && stops.pending !== null;
+  const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, ...(!keepSession && { sessionId: null }), ...patch } });
+  const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
   switch (d.type) {
+    case "continue":
+      // The same try goes on in the stopped run's session and workspace (src/task/session.ts continuation), so the session stays bound.
+      it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, notBefore: null } });
+      break;
     case "retry-now":
       // A harness kind's try gives the same answer again at the same head (a conflicting update conflicts again), so its
       // failure ends the task as a counted try and next() picks what follows: check 13 starts `conflict` (design 5.2).
@@ -582,23 +605,19 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
       requeue({ infraFailures: d.infraFailures, notBefore: d.until });
       break;
     case "infra":
+      requeue({ infraFailures: d.infraFailures, notBefore: null });
+      break;
+    case "fault":
       // AutoCraft's own fault counts as no layer's failure: the task's count stays.
-      requeue({ ...(d.layer !== "harness" && { infraFailures: d.infraFailures }), notBefore: null });
+      requeue({ notBefore: null });
       break;
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
-        // AutoCraft's own fault is tried again under new code (Tries.own), so its recommended parts stay planned; a failure of
-        // the work lists them, and asks only about the other parts.
-        if (!own) {
-          const left = listRecommended(it.row, task);
-          if (left.listed && !left.others) break;
-        }
-        // A conflict AutoCraft could not resolve on its own side goes to the PR's author, who can update the branch (next() 13),
-        // unless AutoCraft's own fault failed it.
-        if (own || !(task.kind === "conflict" && task.trigger.batchResolve)) it.asks.push(failedTwiceAsk(task, task.id, d.why, own));
+        if (!fixStops(it.row, task, { kind: "failed-twice", own })) break;
+        it.failedTwice = { ask: failedTwiceAsk(task, task.id, d.why, own), own };
       }
       break;
   }
@@ -652,10 +671,23 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
 }
 
 /**
- * A fix that is not tried again at this head (it failed twice, or only a person can clear what stops it) lists again the parts
- * of its scope that are planned only because the full review recommended them: they become follow-ups, and the merge goes on.
- * `listed`: it listed some; `others`: other parts of its scope are still planned.
+ * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because the
+ * full review recommended them are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
+ * - `cannot` (only a person can clear what stops it): recommended parts alone ask nothing; beside other parts, a fix with a try
+ *   left (`triesLeft`) goes on with those only, so a blocker that needs the file asks then (the file may have been needed only
+ *   for a part now listed).
+ * - `failed-twice`: asks about the other parts only. AutoCraft's own fault (`own`) is tried again under new code (Tries.own), so
+ *   its recommended parts stay planned and it asks.
+ * - `stalled` (no progress a second time while the parts stay planned): lists them; step() asks.
  */
+function fixStops(row: ItemRow, task: Task, stop: { kind: "cannot"; triesLeft: boolean } | { kind: "failed-twice"; own: boolean } | { kind: "stalled" }): boolean {
+  if (stop.kind === "failed-twice" && stop.own) return true;
+  const { listed, others } = listRecommended(row, task);
+  if (stop.kind === "cannot") return !(listed && (!others || stop.triesLeft));
+  return !(listed && !others);
+}
+
+/** Lists again the planned recommended parts of a fix's scope. `listed`: it listed some; `others`: other parts of its scope stay planned. */
 function listRecommended(row: ItemRow, task: Task): { listed: boolean; others: boolean } {
   if (task.kind !== "fix") return { listed: false, others: false };
   const scope = new Set(task.trigger.parts ?? []);
@@ -717,7 +749,7 @@ const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
 const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions", "ignoreLink"] as const satisfies readonly (keyof ReduceDeps)[];
+  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
@@ -750,11 +782,6 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
   if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible" });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
   const headRead = await d.prefetchReads(db, item);
-  if (!db.inTransaction()) {
-    // The items it started or stopped linking to hear it: a needed-by question may be due or gone on each.
-    const others = await d.prefetchLinks(db, item).catch(() => [] as ItemKey[]);
-    if (others.length) await db.write(() => d.emit(db, ...others.map((on): ItemEvent => ({ item: on, at, key: `dependents:${itemId(item)}:${at}`, kind: "dependents-changed", from: item }))));
-  }
   const missed: FreshWant[] = [];
   const later = new Map<string, () => Promise<unknown>>();
   const factsDeps = {
@@ -793,6 +820,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     let end: RunEnd | null = null;
     if (event?.kind === "run-ended" || event?.kind === "run-lost") task = await d.loadTask(db, event.taskId);
     if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
+    const stops = task && (event?.kind === "run-ended" || event?.kind === "run-lost") ? await d.taskStops(db, task.id, event.runId) : null;
     const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
     let startAccepted: boolean | undefined;
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
@@ -800,7 +828,8 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const q0 = facts0.question;
     const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, causeTask, dropped, fns: d }) : blank(original);
+    const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, stops, causeTask, dropped, fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
@@ -822,7 +851,6 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
     for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
-    for (const target of it.ignores ?? []) { await d.ignoreLink(db, item, target, at); wrote = true; }
     if (it.release && (await d.releaseFailedBatch(db, it.release.by, { ...item, head: it.release.head }, it.release.batch, it.release.why))) {
       wrote = true;
       notes.push(`merge batch ${it.release.batch} set aside (${it.release.why}); back in the merge queue`);
@@ -852,6 +880,12 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       // The task ended without progress (nothing to do, a reply from a pushing kind, a delta review with no verdict), yet its trigger still holds: that counts as a failed try (design 3.4).
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
       if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, task.id, r.why), why: "no progress twice while its trigger holds" };
+    }
+    // A task's second failed try asks failed-twice, in the try's own words. A conflict resolved for a merge batch is the exception:
+    // next() routes it to the PR's author or the maintainers (check 13), unless AutoCraft's own fault failed it.
+    const routed = task?.kind === "conflict" && task.trigger.batchResolve === true && !it.failedTwice?.own;
+    if (it.failedTwice && !routed && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))) {
+      n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
     }
 
     // 4. The result's writes.
@@ -932,7 +966,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     // The branches that held the PR's conflict resolutions for a batch are AutoCraft's own: they go once the PR ended.
     if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
-      for (const b of await taskData.resolutionBranches(db, item)) {
+      for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
     }
@@ -980,13 +1014,17 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       if (id === null && key !== null && !refused) throw new Error(`core: event ${key} on ${itemId(item)} was applied by another step`);
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
-    // An item that starts or stops waiting on another one tells it: a question for its dependants may be due or gone.
-    // Every open item it has a link to hears it, not only the one its wait names: each may be asked who starts it (needed-by).
-    if (!sameWait(original.wait, wait)) {
-      const named = [original.wait, wait].flatMap((w) => (w?.kind === "item" && w.detail.why === "upstream-pr" && w.detail.item ? [w.detail.item] : []));
-      const linked = named.length ? (facts.links?.waitsOn ?? []).filter((l) => l.state === "open").map((l) => l.item) : [];
-      const ons = new Map([...named, ...linked].map((k) => [itemId(k), k] as const));
-      if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `dependents:${itemId(item)}:${at}`, kind: "dependents-changed", from: item })));
+    // What waits on the items it links to, and a cycle through it, follow its goal, its parking and its ignores: when one of
+    // them changes, the items it links to (before and after) and the PRs of a cycle through it hear it.
+    const ended = (x: State): boolean => x === "merged" || x === "closed";
+    if (final.goal !== original.goal || !!final.parked !== !!original.parked || JSON.stringify(final.ignored) !== JSON.stringify(original.ignored) || (ended(state) && !ended(original.state))) {
+      const ons = new Map<string, ItemKey>();
+      for (const f of [facts0, facts]) {
+        for (const l of f.links?.waitsOn ?? []) ons.set(itemId(l.item), l.item);
+        for (const k of f.links?.cycle?.chain ?? []) if (itemId(k) !== itemId(item)) ons.set(itemId(k), k);
+      }
+      for (const x of final.ignored) ons.set(itemId(x.item), x.item);
+      if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `links:${itemId(item)}:${at}`, kind: "links-changed", from: item })));
     }
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   };

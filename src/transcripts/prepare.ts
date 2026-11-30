@@ -43,6 +43,21 @@ function unrooted(v: unknown, root: string): unknown {
 }
 
 /**
+ * One line of a transcript as it is stored: `{at, event}` or `{at, omitted}`, with the claim's path root taken off, image data
+ * dropped and credentials hidden, and the tool names its event calls. Null for a line that is no JSON object. Stored
+ * transcripts and live events (src/transcripts/live.ts) both go through it.
+ */
+export function storedLine(line: string, root: string | null): { text: string; tools: string[] } | null {
+  if (!line.trim()) return null;
+  let v: { at?: unknown; event?: unknown; omitted?: unknown };
+  try { v = JSON.parse(line) as typeof v; } catch { return null; }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const at = typeof v.at === "string" ? v.at.slice(0, 40) : null;
+  const entry = typeof v.omitted === "number" ? { at, omitted: v.omitted } : { at, event: dropImages(root ? unrooted(v.event, root) : v.event) };
+  return { text: scrub(JSON.stringify(entry)), tools: toolNames((entry as { event?: unknown }).event) };
+}
+
+/**
  * The stored form of a submitted transcript: a header line, then one `{at, event}` or `{at, omitted}` line per event,
  * with the claim's path root taken off, image data dropped and credentials hidden, as gzip JSONL. Throws for a transcript
  * that is not gzip, inflates past RAW_MAX or has no events.
@@ -55,15 +70,10 @@ export function prepareTranscript(t: PrepareInput): Prepared {
   const lines: string[] = [JSON.stringify({ transcript: 1, runId: t.runId, callId: t.callId, attempt: t.attempt, outcome: t.outcome })];
   let tools = 0, lastTool: string | null = null, events = 0;
   for (const line of raw.toString("utf8").split("\n")) {
-    if (!line.trim()) continue;
-    let v: { at?: unknown; event?: unknown; omitted?: unknown };
-    try { v = JSON.parse(line) as typeof v; } catch { continue; }
-    if (!v || typeof v !== "object") continue;
-    const at = typeof v.at === "string" ? v.at.slice(0, 40) : null;
-    const entry = typeof v.omitted === "number" ? { at, omitted: v.omitted } : { at, event: dropImages(t.root ? unrooted(v.event, t.root) : v.event) };
-    const names = toolNames((entry as { event?: unknown }).event);
-    if (names.length) { tools += names.length; lastTool = names.at(-1)!.slice(0, 200); }
-    lines.push(scrub(JSON.stringify(entry)));
+    const l = storedLine(line, t.root);
+    if (!l) continue;
+    if (l.tools.length) { tools += l.tools.length; lastTool = l.tools.at(-1)!.slice(0, 200); }
+    lines.push(l.text);
     events++;
   }
   if (events === 0) throw new Error("the transcript has no events");

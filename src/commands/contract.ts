@@ -59,6 +59,8 @@ export type Request = {
   via: Surface;
   /** Where a reply goes back on the surface (a Discord interaction, a comment id). */
   replyTo?: string;
+  /** The sender's keyed hash on the reply surface (Discord): a late reply's thread follow records it, for a deletion request. */
+  replyAuthor?: string;
   /** The question the text answers, when the surface knows it. */
   questionId?: number;
   /** The pull request's head the person saw: the head the comment was written at, or the head of the dashboard's view. */
@@ -74,14 +76,19 @@ export type ItemResult =
   | { item: ItemKey; ok: true; commands: Command[]; line: string; view: View }
   | { item: ItemKey; ok: false; code: RefusedCode; line: string };
 
+/**
+ * `said`: the event key of what the person said on the item (`item_events.event_key` of the command, answer, message or note),
+ * which the item's log shows as their `said` entry.
+ */
 export type RequestResult =
-  | { kind: "applied"; reading: Extract<Reading, { kind: "commands" }>; items: ItemResult[] }
+  | { kind: "applied"; said: string; reading: Extract<Reading, { kind: "commands" }>; items: ItemResult[] }
   | { kind: "ambiguous"; reading: Extract<Reading, { kind: "ambiguous" }>; line: string }
   | { kind: "refused"; code: RefusedCode; line: string }
   /**
-   * The text needs a model reading, which runs after the request returned (the dashboard): the message is on each item at once
-   * (item event `message` under `key`), and the reading's result follows on the item's live topic as a `reply` event to `key`.
+   * The text needs a model reading, which runs after the request returned (a surface with `replyLater`): the message is on each
+   * item at once (item event `message` under `said`), and the reading's result follows on the item's live topic as a `reply`
+   * event to `said`.
    */
-  | { kind: "waiting"; key: string; talk: Talk; line: string }
+  | { kind: "waiting"; said: string; talk: Talk; line: string }
   /** A note (`@login …`): shown on the item and sent to the people it names; nothing runs. */
-  | { kind: "noted"; to: string[]; line: string };
+  | { kind: "noted"; said: string; to: string[]; line: string };

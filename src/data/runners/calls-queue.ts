@@ -7,7 +7,7 @@ import { approvedLaneJob, resumingJobs } from "../jobs/fragments.ts";
 import { loadJobs } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
 import { finishCalls } from "./calls-unlease.ts";
-import { ITEM_WITHDRAWN_PREFIX, dropQueueCache, judges, queuedMsAfter } from "./calls-shared.ts";
+import { ITEM_WITHDRAWN_PREFIX, dropQueueCache, judges, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
 import { itemsGoneExpr } from "./cross.ts";
 import { reuseKey } from "../../remote/reuse-key.ts";
 import { loadItemAuthors } from "../mirror/authors.ts";
@@ -101,7 +101,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
   const judged = new Map(calls.filter((c) => judges(c.promptId)).flatMap((c) => c.items).map((i) => [refKey(i), i]));
   const [jobs, parents, authors] = await db.together(async () => await Promise.all([
     jobIds.length ? loadJobs(db, jobIds) : Promise.resolve(new Map<number, { resumes: number; started_at: string | null }>()),
-    parentIds.length ? q.all(q.k.selectFrom("main.remote_calls").select(["id", "user_login", "for_login", "bound_slot"]).where(inList(db, "id", parentIds, "bigint"))) : Promise.resolve([]),
+    parentIds.length ? q.all(q.k.selectFrom("main.remote_calls").select(["id", "user_login", "for_login", "bound_slot", "lane"]).where(inList(db, "id", parentIds, "bigint"))) : Promise.resolve([]),
     judged.size ? loadItemAuthors(db, [...judged.values()].map((r) => ({ repo: r.repo, number: r.number }))) : Promise.resolve(new Map<string, string[]>()),
   ]));
   const parentRow = new Map(parents.map((r) => [Number(r.id), r]));
@@ -120,12 +120,13 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
         const parent = c.parentId === undefined ? undefined : parentRow.get(c.parentId);
         const forLogin = c.forLogin ?? parent?.for_login ?? null;
         const boundSlot = forLogin !== null && (c.forLogin !== undefined ? c.boundSlot === true : Number(parent?.bound_slot) === 1);
+        const lane = c.lane ?? (parent ? parent.lane : laneOfPrompt(c.promptId));
         const names = judges(c.promptId) ? [...new Set(c.items.flatMap((i) => authors.get(refKey(i)) ?? []))] : [];
         return {
           job_id: c.job.jobId, step: c.job.step, stage: c.job.stage, prompt_id: c.promptId, prompt_version: c.promptVersion, tier: c.tier, effort: c.effort, asked_model: c.askedModel,
           bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
-          since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: c.bundle.timeoutSeconds * 1000, parent_id: c.parentId ?? null,
-          sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, authors: JSON.stringify(names), for_login: forLogin, bound_slot: boundSlot ? 1 : 0,
+          since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
+          sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, authors: JSON.stringify(names), for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
         };
       });
       const inserted: number[] = [];
@@ -247,7 +248,7 @@ export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promi
 
 const withdrawGone = async (db: Db, now: number, more: (eb: Eb) => Expression<SqlBool> | null): Promise<number[]> =>
   await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
-    itemsGoneExpr(eb, "remote_calls.id", { promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]));
+    itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]));
 
 /** Sets the claim level of the queued calls of each item (the highest level named when a call has several items). */
 export async function setCallLevels(db: Db, rows: { ref: string; level: number }[]): Promise<number> {

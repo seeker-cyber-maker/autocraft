@@ -30,23 +30,14 @@ function peopleLine(p: View["people"]): string | null {
 }
 
 /**
- * The state sentence as GitHub shows it: its first clause, without the runner, counts in parentheses or what ends the wait.
- * Those details live on the item page, and leaving them out keeps the comment from being edited at every check that settles.
- */
-export function shortLine(line: string): string {
-  const first = line.split(";")[0]!.replace(/\s*\([^()]*\)/g, "").trim().replace(/[.:,]+$/, "");
-  return first ? `${first}.` : line;
-}
-
-/**
  * The comment for a view. `slug`: the name the app is mentioned by (no `@`), null when unknown; `base`: the dashboard's
  * address. No logins are mentioned: an edit notifies nobody. `line` is everything the comment says except the dashboard link,
  * so the comment is edited exactly when its text changes.
  */
 export function statusText(v: View, o: { slug: string | null; base: string | null }): StatusText {
-  // A state whose line is only its label prints the label once.
-  const short = shortLine(v.line);
-  const out: string[] = [short.replace(/\.$/, "") === v.label ? `**${v.label}.**` : `**${v.label}.** ${short}`];
+  // The state as its headline (view.ts): without the runner, counts in parentheses or what ends the wait, which live on the item
+  // page, so the comment is not edited at every check that settles. A state whose headline is only its label prints the label once.
+  const out: string[] = [v.headline === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.headline}`];
   const people = peopleLine(v.people);
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));

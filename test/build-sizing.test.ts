@@ -27,7 +27,7 @@ test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs
   assert.deepEqual(await repoMemory(db, "app", s), last.memory);
 
   const plan: TaskStep[] = [{ name: "build", cmd: ["cargo", "build"], network: "none", timeoutSec: 600 }];
-  const prepared: Prepared = { env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null };
+  const prepared: Prepared = { env: {}, mounts: [], packages: [], checkouts: [] };
   const ctx = { s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600, memory: last.memory, node: "node-a" };
   const pod = stepPod(ctx, "rust-stable:test", "autocraft:test", plan, groupsOf(plan)[0]!, prepared, false, "app") as { spec: Record<string, any> };
   assert.equal(pod.spec.priorityClassName, s.priorityClassName);
