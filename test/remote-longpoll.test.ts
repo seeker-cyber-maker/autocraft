@@ -79,10 +79,12 @@ describe("long-polling claims", async () => {
     const r = claim("bob", { wait: 2 });
     await sleep(100);
     await db.prepare("UPDATE remote_helpers SET idle_claim_at = NULL WHERE token_id = ?").run(tokens.bob!.id);
-    const { reply, held } = await r;
+    const { reply, ms, held } = await r;
     assert.equal(reply.lease, null);
     assert.equal(reply.retryAfter, 0.2);
-    assert.ok(held >= 350 && held < 4000, `held ${held} ms of a 400 ms hold (a hold without the requested wait would run 5 s)`);
+    // The deadline includes claim preparation; X-Held-Ms measures only the hold after that work.
+    assert.ok(ms >= 350 && ms < 4000, `answered in ${ms} ms for a 400 ms wait (a hold without the requested wait would run 5 s)`);
+    assert.ok(held > 0, "the reply says how long it waited");
     assert.ok((await db.prepare("SELECT idle_claim_at FROM remote_helpers WHERE token_id = ?").get(tokens.bob!.id) as { idle_claim_at: number | null }).idle_claim_at !== null);
   });
 
