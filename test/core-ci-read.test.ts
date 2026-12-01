@@ -55,6 +55,9 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
     .run(now, now, HEAD, HEAD, `head:${HEAD}`, now, JSON.stringify({ head: HEAD, running: 0, total: 0 }), now);
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
 
+  // The ask needs a workspace environment as well as a Task Runner.
+  await q.run(q.k.insertInto("main.build_envs").values({ id: "pods", label: "Pods", kind: "kubernetes", enabled: 1, slots: 1, key_hash: "test", created_at: now }));
+
   // maint, a maintainer, has a Task Runner online that takes only what maint asks for.
   await w.db.prepare("INSERT INTO access (login, role) VALUES ('maint', 'maintainer')").run();
   const tok = await q.get(q.k.insertInto("main.mcp_tokens").values({ login: "maint", token_hash: "t-maint", label: "test", created_at: now, expires_at: new Date(Date.now() + 86_400_000).toISOString(), kind: "runner", can_run: 1, can_agent: 1 }).returning("id"));
