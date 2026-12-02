@@ -169,8 +169,10 @@ export class Rig {
       PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: cfg, XDG_CACHE_HOME: cache, AUTOCRAFT_RUNNER_CLAUDE_BIN: harness, ...this.scaleEnv(),
       NODE_OPTIONS: `--import=${join(here, "preload.mjs")}`,
     };
-    // Each helper is its own user, so the user's Max calls at once is the helper's slots.
-    this.db.prepare("INSERT OR REPLACE INTO main.user_settings (login, key, value, updated_at) VALUES (?, 'max_calls', ?, ?)").run(u.login, String(parallel), new Date().toISOString());
+    // Set this credential's slots before it can claim, keeping any status it has already reported.
+    this.db.prepare(`INSERT INTO main.remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, max_calls)
+      VALUES (?, ?, 'paused', 'claude', '{}', '{"fiveHour":20,"weekly":20}', 0, ?)
+      ON CONFLICT(token_id) DO UPDATE SET max_calls = excluded.max_calls`).run(u.tokenId, u.login, parallel);
     const h = { i, login: u.login, tokenId: u.tokenId, dir: hd, failing, parallel, env, proc: null, log: join(hd, "helper.log"), stopped: false, restarts: 0 };
     this.helpers[i] = h;
     this.spawnHelper(h);
