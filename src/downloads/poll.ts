@@ -143,7 +143,13 @@ export async function pollReleases(db: Db, fetcher: Fetcher = ghFetcher(db), now
     while (next < order.length && Date.now() < deadline) {
       const repo = order[next++]!;
       try {
-        await recordRepo(db, repo, await fetcher(ownerOf(repo), repo), now, state);
+        const data = await fetcher(ownerOf(repo), repo);
+        for (const img of data.images ?? []) {
+          if (img.pulls === null && state.assets.has(imageAssetId(repo, img.registry))) {
+            log(`releases: ${repo}: could not read pulls for ${img.image}; keeping the stored count`);
+          }
+        }
+        await recordRepo(db, repo, data, now, state);
         read++;
       } catch (e) {
         log(`releases: ${repo}: ${String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 200)}`);
