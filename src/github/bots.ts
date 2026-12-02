@@ -1,10 +1,8 @@
 // Which logins are bots for the review stage. Imports nothing but the environment reader, so the database layer can use it.
 import { envVar } from "../env.ts";
+import { DEFAULT_REVIEW_BOTS } from "../itemtools/server/bot-text.ts";
 
-/** Review bots whose accounts do not carry GitHub's Bot type or a `[bot]` suffix; `AUTOCRAFT_REVIEW_BOTS` (comma-separated logins) replaces the list. */
-const DEFAULT_REVIEW_BOTS = ["coderabbitai", "dependabot", "renovate"];
-
-/** The configured review bot logins, lower case. */
+/** The configured review bot logins, lower case: the default list of accounts without a `[bot]` suffix, or `AUTOCRAFT_REVIEW_BOTS` (comma-separated logins) instead. */
 export const reviewBots = (): string[] => (envVar("REVIEW_BOTS")?.split(",") ?? DEFAULT_REVIEW_BOTS).map((x) => x.trim().toLowerCase()).filter(Boolean);
 
 export function isBotLogin(login: string): boolean {

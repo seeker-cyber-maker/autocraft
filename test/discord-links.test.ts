@@ -50,7 +50,7 @@ describe("public status", async () => {
   const queue = async (repo: string, number: number, weight: number, at: string) => {
     const row = await ensureItemRow(db, { repo, number }, "pr", at);
     const by = { login: "x", at, via: "github" as const };
-    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight, mergeQueued: { head: `sha${number}`, mode: "direct", at } }, row.version));
+    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight, mergeQueued: { head: `sha${number}`, at } }, row.version));
   };
   await putRepos(db, [{ name: "openrepo", visibility: "PUBLIC" }, { name: "secret", visibility: "PRIVATE" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "openrepo" }, { name: "secret" }]));

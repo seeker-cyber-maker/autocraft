@@ -16,6 +16,7 @@ import { ScopePicker, useStalePickCleared } from "./ScopePicker";
 import { SearchBox } from "./SearchBox";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { SetupBanner } from "./SetupBanner";
+import { StaleBuildBar } from "./StaleBuildBar";
 import { useUser } from "./UserContext";
 import { useIsPhone } from "./useMedia";
 import { useTheme } from "./theme";
@@ -299,6 +300,7 @@ export function AppShell() {
           <UserMenu theme={theme} setTheme={setTheme} onHelp={() => setHelp(true)} />
         </header>
         <SetupBanner user={user} />
+        <StaleBuildBar />
         <main tabIndex={-1} className="min-h-0 flex-1 outline-none">{content}</main>
         <PhoneTabs rail={rail} />
         <NavDrawer open={navOpen} onOpenChange={setNavOpen} rail={rail} />
@@ -365,6 +367,7 @@ export function AppShell() {
           <UserMenu theme={theme} setTheme={setTheme} onHelp={() => setHelp(true)} />
         </header>
         <SetupBanner user={user} />
+        <StaleBuildBar />
         <main tabIndex={-1} className="min-h-0 flex-1 bg-panel outline-none">{content}</main>
       </div>
       <ShortcutSheet open={help} onOpenChange={setHelp} />

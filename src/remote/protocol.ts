@@ -43,7 +43,9 @@ export const ROUTES = {
   loginStart: "/api/remote/login/start",
   /** `Authorization: Bearer <the pending credential>`. Body `{}`, reply `LoginPollReply`, or 429 with `Retry-After` when polled too often. */
   loginPoll: "/api/remote/login/poll",
-  /** The helper itself, a single file. */
+  /** The helper itself, a single file, at the path an access proxy in front of the dashboard lets through. */
+  helperMcp: "/mcp/autocraft.mjs",
+  /** The helper at its path before `helperMcp`. */
   helper: "/worker/autocraft.mjs",
   /** The helper's earlier path, which helpers up to 1.2.0 download in `update`. */
   legacyHelper: "/worker/autocraft-task.mjs",
@@ -97,7 +99,7 @@ export type Claim = {
   withOwnLane?: boolean;
   /**
    * The room left on the helper's harness login before its refresh, in seconds: no call may run longer. With enough room the
-   * server leases a longer call with its bundle's `timeoutSeconds` cut to the room (calls.ts LOGIN_CUT_MIN_MS); with less it
+   * server leases a longer call with its bundle's `timeoutSeconds` cut to the room (view.ts LOGIN_CUT_MIN_MS); with less it
    * leases only calls that fit. Absent: any timeout. A server without the field offers any call, and the helper gives back one that does not fit.
    */
   maxTimeoutSeconds?: number;
@@ -128,12 +130,20 @@ export type Encoding = (typeof ENCODINGS)[number];
 export type Envelope = { encoding: Encoding; body: string };
 
 export type ClaimReply = ({ lease: null; /** Seconds to wait before the next claim when nothing is queued. */ retryAfter: number; reserve: Reserve; /** Present while the token gets no calls: why (repeated lost leases, the user's limit of calls at once), and with a cool-off when it may claim again (ms since epoch). `retryAfter` then runs to `until`. */ reason?: string; until?: number; /** The body encodings the server accepts (ENCODINGS); absent from a server that takes plain JSON only. */ encodings?: Encoding[]; /** The server answered the claim's `ownLane`; a server without it ignores the field and leaves this out. */ ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }
-  | { lease: { id: number; secret: string; /** One line: prompt id and the item, e.g. "review.opus on designcraft#1502". */ title: string; requiredHelper: string }; reserve: Reserve; encodings?: Encoding[]; ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }) & { /** The version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
+  | { lease: { id: number; secret: string; /** One line: prompt id and the item, e.g. "review.opus on designcraft#1502". */ title: string; requiredHelper: string }; reserve: Reserve; encodings?: Encoding[]; ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }) & {
+  /** The version of the Task Runner this server serves; a runner older than it may update itself. */
+  currentHelper?: string;
+  /**
+   * The Task Runner's own Max calls at once (1 to 64; set per runner on the Connect page): its slots run up to this many calls
+   * together, read again from every reply. A server without the field leaves it out; the helper then runs one call at a time.
+   */
+  maxCalls?: number;
+};
 
 /**
  * Whether a helper takes calls now. `ready`: it claims. `quota-held`: a plan window is at or below the reserve, its usage
  * could not be read, or the provider refused a run for its limit. `paused`: its user paused it until a reset. `cooled-off`: the
- * server gives the login, across all its helpers and tokens, no calls for a while after repeated lost leases or failed
+ * server gives the helper's credential no calls for a while after its repeated lost leases or failed
  * replies (ClaimReply `reason`, `until`; src/remote/cooloff.ts). `failing`: the helper's last 5 calls failed or were given
  * back in a row; it claims again at `until` if its checks pass (`reason` names the last error). `login-refresh`: no call fits
  * before the helper has its harness refresh the login, at `until`; it claims again once the login is refreshed. A server
@@ -162,7 +172,7 @@ export type HelperStatus = {
   /** The reserve the helper enforces: the user's, raised by its local setting. */
   reserve: Reserve;
   usage?: UsageReading;
-  /** Calls the helper runs at once: its `--parallel` slots plus the fast lane. */
+  /** Calls the helper runs at once: its Max calls at once as its last claim reply gave it, plus the fast lane. */
   slots: number;
   /** Slots running a call now. */
   busy: number;
@@ -172,6 +182,8 @@ export type HelperStatus = {
   helperVersion?: string;
   /** The machine the helper runs on. */
   machine?: Machine;
+  /** Whether the helper runs an interactive lane beside its slots (claims with Claim.interactiveLane); absent from older helpers. */
+  interactiveLane?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
 export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[] };
@@ -211,6 +223,8 @@ export type RunnerInfo = HelperInfo & {
   agent: boolean;
   /** The credential may send commands on /mcp (with agent access, while the user may act). */
   answer: boolean;
+  /** Max calls at once: the most calls this runner runs together (1 to 64; 4 until set). POST /api/runners/settings sets it. */
+  maxCalls: number;
 };
 /** `answering`: whether the signed-in user may let a runner send commands. */
 export type RunnersReply = { runners: RunnerInfo[]; answering: boolean };
@@ -234,7 +248,7 @@ export type PendingRunnerLogin = {
  * GET and PUT /api/me/settings (session routes): the signed-in user's own settings. `repos`: the repos their helpers take calls
  * from, empty for every repo. A PUT sends any of the fields.
  */
-export type UserSettings = { reserve: Reserve; repos: string[]; /** Calls the user's helpers may hold on the interactive lane together (0 to 4). */ interactiveSlots: number; /** The most calls the user's helpers run at once, all helpers together; null for no limit. */ maxCalls: number | null };
+export type UserSettings = { reserve: Reserve; repos: string[]; /** Calls the user's helpers may hold on the interactive lane together (0 to 4). */ interactiveSlots: number };
 /** The settings with `repoChoices`: the tracked repos with the pipeline on where the user has write permission, sorted. */
 export type UserSettingsReply = UserSettings & { repoChoices: string[] };
 
@@ -359,7 +373,7 @@ export const toolContent = (r: { text: string; images?: readonly { data: string;
 export type Release = {
   /** Why the helper gives the lease back, shown on the call. */ reason: string;
   /** Setting up the call's files or slot failed on the helper (a fetch, git, disk): the same login may take the call again after SETUP_RETRY_MS instead of RELEASE_SKIP_MS (src/remote/calls.ts). */ setup?: boolean;
-  /** The helper process is stopping (a signal, a restart): the call goes back with no skip of its login, so any of that login's runners may take it again at once; helpers from 1.5.5. */ stopped?: boolean;
+  /** The helper process is stopping (a signal, a restart): the call goes back with no skip, so any of that login's runners, this one too, may take it again at once; helpers from 1.5.5. */ stopped?: boolean;
 };
 
 /** The machine a Task Runner runs on, as Node's `os.hostname()`, `process.platform` and `process.arch` give it. */

@@ -31,6 +31,7 @@ export const DEFAULT_SETTINGS: KubeSettings = {
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
   warmWriter: false, display: false, cacheWriteUrl: null, writerSecret: null, signingSecret: null, crateMirror: null,
+  postgresImage: null,
 };
 
 export const APP_LABEL = { "app.kubernetes.io/name": "autocraft-build" } as const;
@@ -156,6 +157,9 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
         if (v !== null && (typeof v !== "string" || !IPV4.test(v))) throw new BuildError(400, "crateMirror must be the mirror's ClusterIP (IPv4) or null");
         out.crateMirror = v as string | null;
         break;
+      case "postgresImage":
+        out.postgresImage = v === null ? null : checkImage(v, "postgresImage");
+        break;
       case "warmWriter":
         if (typeof v !== "boolean") throw new BuildError(400, "warmWriter must be true or false");
         out.warmWriter = v;
@@ -189,6 +193,7 @@ export function kubeCapabilities(s: KubeSettings): Capabilities {
   return {
     os: "linux", arch: s.arch, cpus: Math.max(1, Math.floor(quantity(s.cpuLimit))), memGb: Math.floor(quantity(s.memoryLimit) / 1024 ** 3),
     diskGb: Math.floor(quantity(s.storage) / 1024 ** 3), display: s.display, gpu: false, toolchains: Object.keys(s.toolchainImages).sort(),
+    ...(s.postgresImage ? { services: ["postgres"] } : {}),
   };
 }
 
@@ -280,10 +285,11 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
 // ---- specs -------------------------------------------------------------------
 
 /**
- * `memory`: the repository's step memory (src/build/sizing.ts); absent, the environment's. `node`: the node the run was placed
- * on; the pod may run only there (its volume binds or is bound there).
+ * `memory`: the repository's step memory (src/build/sizing.ts); absent, the environment's. `cpu`: the cores the repository's plan
+ * steps typically use (stepCpu). `node`: the node the run was placed on; the pod may run only there (its volume binds or is bound
+ * there).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; node?: string | null };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null };
 
 /**
  * Each step copies the pristine tree into its own /src (the container runtime's "writes are dropped after the step") and runs
@@ -295,13 +301,15 @@ const COPY_SOURCE = 'find /pristine -mindepth 1 -maxdepth 1 -exec cp -a -t /src/
  * The step's peak anonymous memory (cgroup v2 `memory.stat` anon of the container, sampled once a second): page cache and
  * memory-backed volumes are left out, so it measures what the step's processes need (src/build/sizing.ts). The sampler
  * keeps the peak in its own shell and writes it to the termination message as `autocraft-peak-anon <bytes>` (stepPeak)
- * only when the wrapper stops it, after the step ended. The step runs as the same user and could still write that file;
- * the launcher caps a reading at the container's memory limit. The container's own cgroup has a `memory.max`; the root
- * one does not, so a pod without its own cgroup namespace reports nothing.
+ * only when the wrapper stops it, after the step ended, with the container's CPU time so far (`cpu.stat` usage_usec) as
+ * `autocraft-cpu-usec <usec>` (stepCpuMs). The step runs as the same user and could still write that file; the launcher
+ * caps a reading at the container's limits. The container's own cgroup has a `memory.max`; the root one does not, so a pod
+ * without its own cgroup namespace reports nothing.
  */
 const PEAK_START = [
   "pk=; if [ -r /sys/fs/cgroup/memory.stat ] && [ -e /sys/fs/cgroup/memory.max ]; then",
-  "  ( m=0; trap 'echo \"autocraft-peak-anon $m\" 2>/dev/null > /dev/termination-log; exit 0' TERM",
+  "  ( m=0; fin() { u=; if [ -r /sys/fs/cgroup/cpu.stat ]; then while read -r k v; do if [ \"$k\" = usage_usec ]; then u=$v; break; fi; done < /sys/fs/cgroup/cpu.stat; fi",
+  '      { echo "autocraft-peak-anon $m"; if [ -n "$u" ]; then echo "autocraft-cpu-usec $u"; fi; } 2>/dev/null > /dev/termination-log; exit 0; }; trap fin TERM',
   '    while :; do a=0; while read -r k v; do if [ "$k" = anon ]; then a=$v; break; fi; done < /sys/fs/cgroup/memory.stat',
   '    if [ "$a" -gt "$m" ] 2>/dev/null; then m=$a; fi; sleep 1; done ) & pk=$!',
   "fi",
@@ -321,6 +329,15 @@ export const PEAK_LINE = /^autocraft-peak-anon ([0-9]{1,15})$/m;
 export function stepPeak(message: string | undefined, max: number): number {
   const n = Number(PEAK_LINE.exec(message ?? "")?.[1]);
   return Number.isSafeInteger(n) && n > 0 ? Math.min(n, max) : 0;
+}
+const CPU_LINE = /^autocraft-cpu-usec ([0-9]{1,18})$/m;
+/**
+ * A step's CPU time in ms from its termination message (CPU_LINE), at most what `limitCores` allow over `durationMs` (the
+ * container's CPU limit for its run time); 0 without one.
+ */
+export function stepCpuMs(message: string | undefined, limitCores: number, durationMs: number): number {
+  const n = Number(CPU_LINE.exec(message ?? "")?.[1]);
+  return Number.isFinite(n) && n > 0 && durationMs > 0 ? Math.round(Math.min(n / 1000, limitCores * durationMs)) : 0;
 }
 export const STEP_WRAPPER = [COPY_SOURCE, PEAK_START, RUN_STEP, PEAK_END, "exit $s"].join("\n");
 /**
@@ -368,6 +385,10 @@ export const PACKAGES_CONTAINER = "packages";
 export const DISK_CONTAINER = "disk";
 /** After `disk` in a mirror pod: waits until the crate mirror accepts connections (`worker pod mirror-wait`). */
 export const MIRROR_WAIT_CONTAINER = "mirror-wait";
+/** The Postgres server of a pod with a `postgres` step: a native sidecar (an init container that keeps running) before that step. */
+export const POSTGRES_CONTAINER = "postgres";
+/** After the sidecar: waits until the server accepts connections over TCP, so the step starts against a ready server. */
+export const POSTGRES_WAIT_CONTAINER = "postgres-wait";
 export const WARM_RESTORE_CONTAINER = "warm-restore";
 export const WARM_PUBLISH_CONTAINER = "warm-publish";
 export const WARM_GC_CONTAINER = "warm-gc";
@@ -390,11 +411,46 @@ export function mirrorParts(s: KubeSettings, appImage: string, tmpVolume: string
     mount: { name: "mirror-ca", mountPath: "/etc/craft-mirror", readOnly: true },
     env: MIRROR_ENV,
     wait: s.crateMirror
-      ? [container(MIRROR_WAIT_CONTAINER, appImage, appResources(s), { args: ["worker", "pod", "mirror-wait"], env: envList({ HOME: "/tmp", AUTOCRAFT_MIRROR_ADDR: s.crateMirror }), volumeMounts: [{ name: tmpVolume, mountPath: "/tmp" }] })]
+      ? [container(MIRROR_WAIT_CONTAINER, appImage, waitResources(s), { args: ["worker", "pod", "mirror-wait"], env: envList({ HOME: "/tmp", AUTOCRAFT_MIRROR_ADDR: s.crateMirror }), volumeMounts: [{ name: tmpVolume, mountPath: "/tmp" }] })]
       : [],
     spec: s.crateMirror ? { hostAliases: [{ ip: s.crateMirror, hostnames: MIRROR_HOSTS }] } : {},
   };
 }
+/** What a `postgres` step gets: libpq's variables and DATABASE_URL for the sidecar's superuser, which may create databases. */
+export const POSTGRES_ENV = { DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres", PGHOST: "127.0.0.1", PGPORT: "5432", PGUSER: "postgres", PGDATABASE: "postgres" };
+/** The sidecar's room, held beside every step after it in its pod (taskRequest and taskLimits add it). */
+const POSTGRES_RESOURCES: Resources = {
+  requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "1Gi" },
+  limits: { cpu: "4", memory: "4Gi", "ephemeral-storage": "8Gi" },
+};
+// The data is thrown away with the pod, so nothing is written for a crash, a replica or a vacuum (as scripts/pg-test.sh runs it).
+const POSTGRES_ARGS = [
+  "listen_addresses=127.0.0.1", "fsync=off", "synchronous_commit=off", "full_page_writes=off", "wal_level=minimal", "max_wal_senders=0",
+  "autovacuum=off", "jit=off", "checkpoint_timeout=1d", "max_wal_size=2GB", "shared_buffers=512MB", "max_connections=400",
+].flatMap((a) => ["-c", a]);
+const POSTGRES_WAIT_SEC = 120;
+// The image's init runs a server on its Unix socket only, then restarts it on TCP: an answer over TCP means the init is done.
+const POSTGRES_WAIT = `i=0; until pg_isready -q -h 127.0.0.1 -p 5432 -U postgres -t 2; do i=$((i+1)); if [ "$i" -ge ${POSTGRES_WAIT_SEC} ]; then ` +
+  `echo "the Postgres service did not accept connections within ${POSTGRES_WAIT_SEC} s" | tee /dev/termination-log >&2; exit 4; fi; sleep 1; done`;
+
+/**
+ * The Postgres sidecar of a pod with a `postgres` step and the wait after it. The server runs the image's entrypoint as the pod's
+ * uid with a read-only root: its data, socket and temp dirs are emptyDirs. It listens on 127.0.0.1 only and trusts every local
+ * connection, so nothing outside the pod reaches it and the step's superuser needs no password.
+ */
+function postgresParts(image: string, s: KubeSettings) {
+  return {
+    volumes: [{ name: "pg-data", emptyDir: { sizeLimit: POSTGRES_RESOURCES.limits["ephemeral-storage"] } }, { name: "pg-run", emptyDir: { sizeLimit: "1Mi" } }, { name: "pg-tmp", emptyDir: { sizeLimit: "64Mi" } }],
+    server: container(POSTGRES_CONTAINER, image, POSTGRES_RESOURCES, {
+      restartPolicy: "Always",
+      args: ["postgres", ...POSTGRES_ARGS],
+      env: envList({ POSTGRES_HOST_AUTH_METHOD: "trust", PGDATA: "/var/lib/postgresql/data", POSTGRES_INITDB_ARGS: "--no-sync" }),
+      volumeMounts: [{ name: "pg-data", mountPath: "/var/lib/postgresql" }, { name: "pg-run", mountPath: "/var/run/postgresql" }, { name: "pg-tmp", mountPath: "/tmp" }],
+    }),
+    wait: container(POSTGRES_WAIT_CONTAINER, image, waitResources(s), { command: ["/bin/sh", "-c", POSTGRES_WAIT] }),
+  };
+}
+
 const SIGNING_KEY = "/keys/signing/private.pem";
 /** ConfigMap in the build namespace with the public half of the signing key (`public.pem`): restore and gc verify with it, so only the publish holds the private key. */
 export { WARM_VERIFY_CONFIGMAP };
@@ -418,6 +474,14 @@ const APP_MEMORY_LIMIT = "8Gi";
 
 type Resources = { requests: Record<string, string>; limits: Record<string, string> };
 
+/** The mirror wait only polls an address; a small request lets it start on a node whose CPU its workspace already holds. */
+function waitResources(s: KubeSettings): Resources {
+  return {
+    requests: { cpu: "50m", memory: "64Mi", "ephemeral-storage": s.ephemeralRequest },
+    limits: { cpu: APP_CPU_LIMIT, memory: APP_MEMORY_LIMIT, "ephemeral-storage": s.ephemeralLimit },
+  };
+}
+
 function appResources(s: KubeSettings): Resources {
   return {
     requests: { cpu: APP_CPU_REQUEST, memory: APP_MEMORY_REQUEST, "ephemeral-storage": s.ephemeralRequest },
@@ -433,12 +497,30 @@ export function stepMemory(s: KubeSettings, m: StepMemory | null | undefined): {
   return { request: String(Math.min(Math.ceil(m.requestBytes), limit)), limit: String(limit) };
 }
 
-/** A step container's resources; `extraMemory` bytes (the in-memory warm target) are added to its memory request and limit. */
-function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0): Resources {
+/** Per plan step name, the millicores the repository's runs of it typically used (src/build/sizing.ts). */
+export type StepCpu = Record<string, number>;
+/**
+ * A plan step's CPU request in millicores: the cores its runs typically used, at least the environment's cpuRequest (also what a
+ * step without history gets) and at most its cpuLimit.
+ */
+export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: string): number {
+  const floor = Math.ceil(quantity(s.cpuRequest) * 1000), cap = Math.ceil(quantity(s.cpuLimit) * 1000);
+  const used = cpu && Object.hasOwn(cpu, step) ? cpu[step]! : 0;
+  return Math.min(cap, Math.max(floor, Number.isFinite(used) ? Math.ceil(used) : 0));
+}
+/** The largest CPU request (millicores) of the plan's steps (stepCpu); the environment's cpuRequest for an empty plan. */
+export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly { name: string }[]): number =>
+  Math.max(stepCpu(s, null, ""), ...plan.map((p) => stepCpu(s, cpu, p.name)));
+
+/**
+ * A step container's resources; `extraMemory` bytes (the in-memory warm target) are added to its memory request and limit.
+ * `cpuM`: its CPU request in millicores (stepCpu); the environment's cpuRequest without one.
+ */
+function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpuM?: number): Resources {
   const mem = stepMemory(s, m);
   const memory = (q: string) => (extraMemory ? String(Math.ceil(quantity(q) + extraMemory)) : q);
   return {
-    requests: { cpu: s.cpuRequest, memory: memory(mem.request), "ephemeral-storage": s.ephemeralRequest },
+    requests: { cpu: cpuM === undefined ? s.cpuRequest : `${cpuM}m`, memory: memory(mem.request), "ephemeral-storage": s.ephemeralRequest },
     limits: { cpu: s.cpuLimit, memory: memory(mem.limit), "ephemeral-storage": s.ephemeralLimit },
   };
 }
@@ -462,12 +544,14 @@ export function warmCopyMemory(bytes: number | null | undefined): number | null 
  * The most CPU (millicores) and memory (bytes) one stage of a task requests: what its run holds on its node while it lives.
  * Stages run one at a time and a pod's request is its largest container's (steps are init containers), so this is the larger
  * of an app pod and a step pod. `extra` is an in-memory warm target's bytes (warmMemory for a producer, warmCopyMemory for a
- * consumer), which the offline pod's step containers add.
+ * consumer), which the offline pod's step containers add. `stepCpuM`: the largest step's CPU request (planCpu); the environment's
+ * cpuRequest without one.
  */
-export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra = 0): { cpuM: number; memBytes: number } {
+export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false, stepCpuM?: number): { cpuM: number; memBytes: number } {
+  const pg = (k: "cpu" | "memory") => (postgres ? quantity(POSTGRES_RESOURCES.requests[k]!) : 0);
   return {
-    cpuM: Math.ceil(Math.max(quantity(APP_CPU_REQUEST), quantity(s.cpuRequest)) * 1000),
-    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_REQUEST), quantity(stepMemory(s, memory).request) + extra)),
+    cpuM: Math.ceil(Math.max(quantity(APP_CPU_REQUEST), (stepCpuM === undefined ? quantity(s.cpuRequest) : stepCpuM / 1000) + pg("cpu")) * 1000),
+    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_REQUEST), quantity(stepMemory(s, memory).request) + extra + pg("memory"))),
   };
 }
 
@@ -475,11 +559,12 @@ export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra =
  * The limits and ephemeral storage one stage counts against a quota, beside taskRequest's requests: the largest container's,
  * since every pod runs its containers one after another (steps are init containers).
  */
-export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
+export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
+  const pg = (side: "requests" | "limits", k: "cpu" | "memory" | "ephemeral-storage") => (postgres ? quantity(POSTGRES_RESOURCES[side][k]!) : 0);
   return {
-    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), quantity(s.cpuLimit)) * 1000),
-    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), quantity(stepMemory(s, memory).limit) + extra)),
-    ephRequest: Math.ceil(quantity(s.ephemeralRequest)), ephLimit: Math.ceil(quantity(s.ephemeralLimit)),
+    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), quantity(s.cpuLimit) + pg("limits", "cpu")) * 1000),
+    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), quantity(stepMemory(s, memory).limit) + extra + pg("limits", "memory"))),
+    ephRequest: Math.ceil(quantity(s.ephemeralRequest) + pg("requests", "ephemeral-storage")), ephLimit: Math.ceil(quantity(s.ephemeralLimit) + pg("limits", "ephemeral-storage")),
   };
 }
 
@@ -493,6 +578,38 @@ function container(name: string, image: string, resources: Resources, extra: Rec
 
 const envList = (o: Record<string, string>) => Object.entries(o).map(([name, value]) => ({ name, value }));
 
+/** The label of step pods that compile and test (offline groups), which an unplaced task pod keeps away from (AWAY_FROM_HEAVY). */
+export const HEAVY_LABEL = { "craft.build/heavy": "true" } as const;
+/**
+ * An unplaced task pod (no capacity view, so the scheduler picks its node, and its volume binds there for every later stage)
+ * prefers nodes without other runs' heavy step pods, in any namespace. A preference: a node that has them still takes it.
+ */
+export const CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane";
+/**
+ * Control-plane nodes run etcd, which heavy pods stall: pods the scheduler places prefer workers, and a control-plane
+ * node takes one only when no worker has room. Merge this into a pod's affinity with `preferWorkers`.
+ */
+export const PREFER_WORKERS = {
+  weight: 100,
+  preference: { matchExpressions: [{ key: CONTROL_PLANE_LABEL, operator: "DoesNotExist" }] },
+};
+
+/** `affinity` (any existing node, pod and anti-affinity terms kept) plus the preference for worker nodes. */
+export function preferWorkers(affinity: { nodeAffinity?: Record<string, unknown>; [k: string]: unknown } = {}) {
+  const node = affinity.nodeAffinity ?? {};
+  const prefs = (node.preferredDuringSchedulingIgnoredDuringExecution as unknown[] | undefined) ?? [];
+  return { ...affinity, nodeAffinity: { ...node, preferredDuringSchedulingIgnoredDuringExecution: [...prefs, PREFER_WORKERS] } };
+}
+
+const AWAY_FROM_HEAVY = {
+  podAntiAffinity: {
+    preferredDuringSchedulingIgnoredDuringExecution: [{
+      weight: 100,
+      podAffinityTerm: { topologyKey: "kubernetes.io/hostname", namespaceSelector: {}, labelSelector: { matchLabels: { ...APP_LABEL, ...HEAVY_LABEL } } },
+    }],
+  },
+};
+
 function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[], initContainers: object[], containers: object[], labels: Record<string, string> = {}, spec: Record<string, unknown> = {}) {
   return {
     apiVersion: "v1", kind: "Pod",
@@ -504,7 +621,9 @@ function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[],
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false, activeDeadlineSeconds: Math.max(60, Math.round(c.deadlineSec)),
       terminationGracePeriodSeconds: 5,
       nodeSelector: { "kubernetes.io/arch": ARCH_LABEL[c.s.arch] },
-      ...(c.node ? { affinity: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [c.node] }] }] } } } } : {}),
+      affinity: preferWorkers(c.node
+        ? { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [c.node] }] }] } } }
+        : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
       ...(c.s.priorityClassName ? { priorityClassName: c.s.priorityClassName } : {}),
       ...(c.s.runtimeClassName ? { runtimeClassName: c.s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
@@ -626,6 +745,9 @@ export const MAX_RECHECK = 200;
  * the CI paths, as the version was built. A `fetch` or `mirror` group with `use` (one before such an offline group) runs
  * `warm-copy` for CARGO_HOME only before its steps, so their fetch finds the version's crates in place. The copy is the
  * AutoCraft image and runs no repository code; only it mounts the node's warm dir.
+ *
+ * A group with a `postgres` step runs the `postgres` sidecar and `postgres-wait` right before the first such step
+ * (postgresParts); those steps get POSTGRES_ENV. Without `postgresImage` the launcher refuses the group before this.
  */
 export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskStep[], group: Group, prepared: Prepared, checkPackages: boolean, repo: string, warm?: WarmPod, use?: WarmUse) {
   const offline = group.network === "none";
@@ -690,7 +812,8 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       }
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
-    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0), {
+    if (step.postgres) Object.assign(env, POSTGRES_ENV);
+    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step.name)), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
       env: [...envList(env), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],
@@ -707,20 +830,25 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     ? [container(PACKAGES_CONTAINER, image, appResources(c.s), { command: ["/bin/sh", "-c", PACKAGES_CHECK, "check", ...prepared.packages], env: envList({ HOME: "/tmp" }), volumeMounts: [{ name: "check-tmp", mountPath: "/tmp" }] })]
     : [];
   const spec = mp?.spec ?? {};
+  // The sidecar starts right before the group's first `postgres` step, so the steps before it run without it.
+  const pgAt = group.steps.findIndex((i) => plan[i]!.postgres);
+  const pg = pgAt >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s) : null;
+  if (pg) volumes.push(...pg.volumes);
+  const run = pg ? [...steps.slice(0, pgAt), pg.server, pg.wait, ...steps.slice(pgAt)] : steps;
   if (!writing) {
-    const labels: Record<string, string> = group.steps.some((i) => cached(plan[i]!)) ? { "craft.build/cache": "read" } : {};
+    const labels: Record<string, string> = { ...(group.steps.some((i) => cached(plan[i]!)) ? { "craft.build/cache": "read" } : {}), ...(offline ? HEAVY_LABEL : {}) };
     const copy = starting || seeding
       ? [
         container(TOOLCHAIN_ID_CONTAINER, image, appResources(c.s), toolchainIdParts([{ name: "check-tmp", mountPath: "/tmp" }])),
         container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp", cargoOnly: seeding })),
       ]
       : [];
-    return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...steps.slice(0, -1)], steps.slice(-1), labels, spec);
+    return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...run.slice(0, -1)], run.slice(-1), labels, spec);
   }
   const w = warmPhases(c, appImage, warm!, slugOf(repo), target!, checkout!, image, warmEnvHash(prepared), targetVolume, extraMemory);
-  const [init, last] = warm!.gc ? [[...steps, w.publish], [w.gc]] : [steps, [w.publish]];
+  const [init, last] = warm!.gc ? [[...run, w.publish], [w.gc]] : [run, [w.publish]];
   const id = container(TOOLCHAIN_ID_CONTAINER, image, appResources(c.s), toolchainIdParts([{ name: "warm-meta", mountPath: "/meta" }, { name: "warm-tmp", mountPath: "/tmp" }], TOOLCHAIN_DIR));
-  return pod(c, group.network, volumes, [disk, ...wait, ...check, id, w.restore, ...init], last, { "craft.build/cache": "write" }, spec);
+  return pod(c, group.network, volumes, [disk, ...wait, ...check, id, w.restore, ...init], last, { "craft.build/cache": "write", ...HEAVY_LABEL }, spec);
 }
 
 /** The AutoCraft-image containers of a warm producer's pod (`slug` is the tracked `owner/name`, which the manifest header records) (`worker pod warm-restore|warm-publish|warm-gc`, src/worker/pod.ts). */

@@ -5,9 +5,9 @@
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
 import { countPendingFirstPosts, loadStatusRow, saveStatusComments, type StatusRow } from "../data/github/index.ts";
-import { countAudit, loadStageLimits } from "../data/control/index.ts";
+import { countAudit, loadRepoGuards, loadStageLimits, saveSettingsIfAbsent, setting, SETTINGS } from "../data/control/index.ts";
 import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "./limit.ts";
-import { statusCandidates } from "../data/item/index.ts";
+import { recentUnstarted, statusCandidates, type UnstartedScope } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
@@ -61,15 +61,24 @@ const STATUS_CHUNK = 200;
 export async function queueStatusEffects(db: Db, at: string, o: { changedSince?: string; items?: readonly ItemKey[]; sweep?: boolean } = {}): Promise<number> {
   const edits: Effect[] = [];
   const firsts: { effect: Effect; person: boolean }[] = [];
-  const candidates = await statusCandidates(db, o);
+  // First posts all count against the day's room: with none left, candidates without a comment are not rendered.
+  const all = await statusCandidates(db, { ...o, unstarted: await unstartedScope(db, at) });
+  const room = all.some((c) => c.line === null) ? await firstPostRoom(db, at) : 0;
+  const candidates = room > 0 ? all : all.filter((c) => c.line !== null);
   const slug = candidates.length ? await shownSlug(db) : null;
   for (let i = 0; i < candidates.length; i += STATUS_CHUNK) {
     const part = candidates.slice(i, i + STATUS_CHUNK);
     const shown = await views(db, part.map((c) => c.item), { now: at });
+    const guards = await loadRepoGuards(db, [...new Set(part.map((c) => c.item.repo))]);
     for (const { item, line } of part) {
       const v = shown.get(itemId(item));
-      // Started: a person (or the automatic rule) gave it a goal, or it has a comment already.
-      if (!v || (v.state === "idle" && v.goal === null && line === null)) continue;
+      // Started: a person (or the automatic rule) gave it a goal, or it has a comment already. An item nobody started is
+      // posted only in a repo that is On, with the pipeline on (the candidates hold no other).
+      if (!v) continue;
+      if (v.goal === null && line === null && !byPerson(v.people.startedBy) && !byPerson(v.people.approvedBy)) {
+        const g = guards.get(v.item.repo);
+        if (!g?.on || !g.pipelineOn) continue;
+      }
       const s = statusWith(v, slug);
       if (line === s.line) continue;
       const effect: Effect = { item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body };
@@ -79,9 +88,27 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
   }
   // First posts within the day's limit, those of items a person started or approved first; the rest are queued by a later
   // pass (every item change and the sweep) once the day turns, the count is reset or the limit is raised.
-  const room = firsts.length ? await firstPostRoom(db, at) : 0;
   const effects = [...edits, ...[...firsts.filter((f) => f.person), ...firsts.filter((f) => !f.person)].slice(0, room).map((f) => f.effect)];
   return effects.length ? (await enqueue(db, effects, at)).length : 0;
+}
+
+/**
+ * Which unstarted items get a first comment: those opened after the first pass (its time is stored once) and the most
+ * recently updated ones of each repo at that time (the backfill, its count a setting), stored with it.
+ */
+async function unstartedScope(db: Db, at: string): Promise<UnstartedScope> {
+  let since = SETTINGS.statusUnstartedSince.read(await setting(db, SETTINGS.statusUnstartedSince.name));
+  if (since === null) {
+    // Written only if absent: two passes at once keep the first one's cut-off and backfill, and both read them back.
+    const keep = await recentUnstarted(db, SETTINGS.statusBackfill.read(await setting(db, SETTINGS.statusBackfill.name)));
+    await saveSettingsIfAbsent(db, [{ key: SETTINGS.statusUnstartedSince.name, value: at }, { key: SETTINGS.statusBackfillItems.name, value: JSON.stringify(keep.map((i) => [i.repo, i.number])) }], ACTOR);
+    since = SETTINGS.statusUnstartedSince.read(await setting(db, SETTINGS.statusUnstartedSince.name)) ?? at;
+  }
+  const raw = SETTINGS.statusBackfillItems.read(await setting(db, SETTINGS.statusBackfillItems.name));
+  let pairs: unknown = [];
+  try { pairs = raw ? JSON.parse(raw) : []; } catch { /* no backfill */ }
+  const backfill = Array.isArray(pairs) ? pairs.flatMap((p): ItemKey[] => (Array.isArray(p) && typeof p[0] === "string" && typeof p[1] === "number" ? [{ repo: p[0], number: p[1] }] : [])) : [];
+  return { since, backfill };
 }
 
 /** How many first status comments may still be queued today: the `pr-status` limit less those posted today and those pending. */

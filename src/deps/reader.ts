@@ -8,7 +8,24 @@ import { cargoReader } from "./cargo.ts";
  * lockfile resolved it to, when it has one. `crates`: the dependency names that use the pin. `patch`: a [patch] entry
  * (it replaces a source for the whole build).
  */
-export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean };
+export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean; onDefault?: OnDefault };
+
+/**
+ * Whether a tracked repo's pinned commit (src/deps/on-default.ts pinCommit) is on one of that repo's integration branches, as read when its
+ * default branch head was `main`; `upstream` is the tracked repo's name. Only on a PR head's pins of tracked repos; absent where nothing was checked.
+ * `main` is the head GitHub compared the commit with ("" while it gave no answer). `on` null: GitHub gave no answer yet.
+ * `seen`: the mirror's head of that branch at the try, which may be behind `main`; the check is made again when the mirror's head
+ * is neither. `fails`: tries in a row without an answer, the last at `at`. `moves`: how often the check after a move of the
+ * default branch still found it off.
+ * `branch`: the integration branch other than the default branch that holds it (src/deps/on-default.ts integrationBranches);
+ * `branches`: while it is off, the upstream's integration branches other than its default branch, as last read; `checkedAt`: the
+ * last answer while it is off (OFF_DEFAULT_RECHECK_MS); `merged`: while it is off, the pull request holding it that merged into
+ * an integration branch by a squash or rebase (MergedPr).
+ */
+export type OnDefault = {
+  upstream: string; main: string; on: boolean | null; seen?: string; fails?: number; at?: string; moves?: number;
+  branch?: string; branches?: string[]; checkedAt?: string; merged?: { number: number; commit: string };
+};
 
 export type DepReader = {
   ecosystem: string;
@@ -16,6 +33,13 @@ export type DepReader = {
   files: readonly string[];
   /** The pins the files name; null when none of the reader's files exist (the repository is not of this ecosystem). */
   read(files: ReadonlyMap<string, string>): DepPin[] | null;
+  /**
+   * How a pin is moved, for the merge train's repin of a car: `manifest(path)` says whether a file is a manifest `setPin` edits
+   * (anywhere in the tree), `setPin` gives its text with every commit pin on `slug` (`owner/name`) set to `commit` (pins by
+   * branch or tag stay as they are), and `lockCommand` the command that rebuilds the lockfile for the moved dependencies after
+   * it, run in a build pod against the crate mirror. Absent: the ecosystem's pins are not moved by the train.
+   */
+  repin?: { lock: string; manifest(path: string): boolean; setPin(text: string, slug: string, commit: string): string; lockCommand(names: readonly string[]): string[] };
 };
 
 export const READERS: readonly DepReader[] = [cargoReader];

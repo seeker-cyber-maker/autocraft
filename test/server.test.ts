@@ -267,9 +267,35 @@ describe("permissions", () => {
 // Sends the path exactly as written; fetch would resolve dot segments first.
 
 describe("frontend", () => {
+  test("a missing asset is an uncached 404, never the app shell", async () => {
+    const c = await signedIn("viewer1");
+    const have = await c.get("/assets/index-abc123.js");
+    assert.equal(have.status, 200);
+    assert.match(have.headers.get("cache-control") ?? "", /immutable/);
+    // A chunk of an earlier build that no image carries any more.
+    for (const p of ["/assets/views-gone123.js", "/assets/no-extension", "/assets/nested/app.css"]) {
+      const gone = await c.get(p);
+      assert.equal(gone.status, 404, p);
+      assert.equal(gone.headers.get("cache-control"), "no-store", p);
+      assert.doesNotMatch(gone.headers.get("content-type") ?? "", /html/, p);
+      assert.ok(!(await gone.text()).includes(APP_MARKER), p);
+    }
+  });
 
-
-
+  test("a browser error report is stored under the session's login, and refused without a session", async () => {
+    const rows = async () => await db.prepare("SELECT login, message, stack, path FROM web_errors").all() as { login: string; message: string; stack: string; path: string }[];
+    const report = { message: "TypeError: Failed to fetch dynamically imported module", stack: "x".repeat(10_000), path: "/items?q=secret#top", build: "abc123", userAgent: "test" };
+    assert.equal((await new Client().post("/api/web-errors", { csrf: "x", ...report })).status, 401);
+    assert.equal((await rows()).length, 0);
+    const c = await signedIn("viewer1");
+    assert.equal((await c.post("/api/web-errors", { csrf: await c.csrf(), ...report })).status, 204);
+    const [row, ...more] = await rows();
+    assert.equal(more.length, 0);
+    assert.equal(row!.login, "viewer1");
+    assert.equal(row!.message, report.message);
+    assert.equal(row!.path, "/items");
+    assert.ok(row!.stack.length < report.stack.length);
+  });
 });
 
 describe("tokens", () => {

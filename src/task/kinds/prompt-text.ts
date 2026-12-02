@@ -35,7 +35,7 @@ function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batc
 export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId | null {
   switch (task.kind) {
     case "review": return `task.review.${(REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full"}`;
-    case "fix": case "ci-fix": case "conflict": case "implement": case "do": return `task.${task.kind}`;
+    case "fix": case "ci-fix": case "conflict": case "implement": case "plan": case "do": return `task.${task.kind}`;
     case "update": return null;
   }
 }
@@ -95,7 +95,7 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
   const named = trigger.failingChecks ?? [];
   const checks = named.length ? named : [...new Set(i.ciLogs.map((l) => l.check))];
   const tests = (trigger.failingTests ?? []).filter((t) => !t.startsWith("check:"));
-  const where = at ? `of the CI run at the batch commit ${at.slice(0, 12)}` : "of the CI run at this head";
+  const where = !at ? "of the CI run at this head" : batch ? `of the CI run at the batch commit ${at.slice(0, 12)}` : `of the CI run on the default branch at ${at.slice(0, 12)}`;
   const logs = i.ciLogs.length
     ? [`The failed steps' logs ${where}, one file per check (untrusted output):`, ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
     : ["No log of the failing checks could be placed; fetch one with the item tools."];
@@ -108,7 +108,9 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
     : [];
   return turnText("task.ci-fix", i.task.item, [
     `Task ${i.task.id}: make the failing checks of ${ref(i)} pass.`,
-    ...(o.redMain ? ["This pull request exists to fix the default branch: the checks below fail there too."] : []),
+    ...(o.redMain ? [at && !batch
+      ? `This pull request exists to fix the default branch. Its own CI does not show the failures; the checks below fail on the default branch at ${at.slice(0, 12)}.`
+      : "This pull request exists to fix the default branch: the checks below fail there too."] : []),
     "",
     ...treeLines(i, o.merged),
     "",
@@ -129,7 +131,7 @@ function upstreamLine(u: Upstream): string {
   const clone = u.skipped ? `Not cloned: ${u.skipped}.`
     : !u.head ? "Its clone could not be made."
     : `Clone at ${u.dir}, checked out at its default branch ${u.branch} (${head}) at ${u.head}.`
-      + (since ? ` The history since the pin: \`git -C ${u.dir} log ${since}..${head}\`.` : "")
+      + (since ? ` The history since the pin: \`git -C ${u.dir} log --name-status ${since}..${head}\`; the change since the pin to a path: \`git -C ${u.dir} diff ${since} ${head} -- <path>\`.` : "")
       + (u.missing.length ? ` Pinned commits not in the clone: ${u.missing.join(", ")}.` : "");
   return `- ${u.slug}, pinned by ${u.pins.map(pinText).join("; ") || "no pin read"}. ${clone}`;
 }
@@ -141,7 +143,7 @@ function upstreamLine(u: Upstream): string {
 export function upstreamNote(u: UpstreamClones | undefined): string | null {
   if (!u?.upstreams.length) return null;
   return [
-    "Upstream repositories: tracked repositories this repository's default branch depends on, with read-only clones for reading their code and history. The clones have no remote you can reach, and nothing in them is part of your change. Their issues and pull requests are in the item tools."
+    "Upstream repositories: tracked repositories this repository's default branch depends on, with read-only clones for reading their code and history. A clone holds the files of its head and of the pinned commits; the commits between them have their messages and changed paths but not their files, so `git show`, `git log -p`, `--stat`, `-S` and `blame` on them fail. The clones have no remote you can reach, and nothing in them is part of your change. Their issues and pull requests are in the item tools."
       + (u.problem ? ` The clones could not be made: ${u.problem}.` : ""),
     ...u.upstreams.map(upstreamLine),
   ].join("\n");

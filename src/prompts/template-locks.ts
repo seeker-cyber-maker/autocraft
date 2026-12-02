@@ -6,10 +6,11 @@ import { harnessSpans } from "./harness.ts";
 import { locked, stripLocks } from "./locks.ts";
 
 /**
- * Placeholders whose value is the same for every call of a prompt in one mode (repo_access) or on one kind of environment
- * (dependencies: with or without a crate mirror), so they go in the system prompt; every other one carries item data.
+ * Placeholders whose value is the same for every call of a prompt in one mode (repo_access), on one kind of environment
+ * (dependencies: with or without a crate mirror) or for one kind of toolchain (toolchain: Rust or Node rules), so they go in
+ * the system prompt; every other one carries item data.
  */
-export const FIXED_PLACEHOLDERS = new Set(["repo_access", "dependencies"]);
+export const FIXED_PLACEHOLDERS = new Set(["repo_access", "dependencies", "toolchain"]);
 
 /**
  * Where a template's fixed text ends: the start of the line (or of the tag line just above it, such as

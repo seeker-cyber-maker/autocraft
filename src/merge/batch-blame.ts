@@ -1,4 +1,4 @@
-// Which PR of a red integration batch broke it, read from the failure itself: no model. A compiler error
+// Which PR of a red integration batch (a car of the merge train) broke it, read from the failure itself: no model. A compiler error
 // (`error...` followed by `--> file:line`) or a panic (`panicked at file:line`) names a line; `git blame` at the
 // batch tip says which commit wrote it, and the member whose commits include it is the suspect. A named file that
 // only one member changed points at that member. Nothing clear: no suspect, and the batch is rerun or split.
@@ -6,8 +6,6 @@
 // The log is the PR's own CI output, so it is untrusted: only paths that look like plain repo paths are used
 // (failureLocations in src/core/failure-locations.ts), always after `--`, and nothing of the text goes anywhere but these git calls and a short reason line.
 import type { BatchGit } from "./batch-git.ts";
-import type { BatchMember } from "./batch-store.ts";
-
 import type { Location } from "../core/failure-locations.ts";
 
 /** Locations read from a failure; more than this many are not followed. */
@@ -20,7 +18,7 @@ export const MAX_SUSPECTS = 3;
  * of exactly one member counts for it; failing that, a located file changed by exactly one member does. A git
  * error for one location (a file not in the tree, a line past its end) just skips that location.
  */
-export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha: string }, members: BatchMember[], locations: Location[]): Promise<Map<number, string>> {
+export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha: string }, members: readonly { number: number; head_oid: string }[], locations: readonly Location[]): Promise<Map<number, string>> {
   const out = new Map<number, string>();
   if (members.length < 2 || !locations.length) return out;
   const commits = new Map<number, Set<string>>();

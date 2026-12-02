@@ -114,6 +114,7 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
   try {
     const bad = taskFieldProblem(task);
     if (bad) return { results, summary: `malformed task: ${bad}`, cancelled: false };
+    if (task.plan.some((s) => s.postgres)) return { results, summary: "a step needs a Postgres service, which only build pods of a kubernetes environment with a postgres image provide", cancelled: false };
     const old = discardDir(dir);
     if (old) note(old);
     const paths = { src: join(dir, "src"), target: join(dir, "target"), cache: join(dir, "cache") };

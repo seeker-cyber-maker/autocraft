@@ -163,6 +163,17 @@ export async function installationToken(owner: string, repo?: string, scope?: To
   return shared.minter.token(owner, repo, scope);
 }
 
+/** installationToken at another GitHub API base, with a minter of its own over the process's app keys. */
+export function installationTokenAt(apiBase: string): (owner: string, repo?: string, scope?: TokenScope) => Promise<string> {
+  let own: { appId: string; minter: InstallTokenMinter } | null = null;
+  return async (owner, repo, scope) => {
+    const app = readAppSecrets();
+    if (!app) { own = null; throw new AppError("no GitHub App is registered"); }
+    if (own?.appId !== app.id) own = { appId: app.id, minter: new InstallTokenMinter(() => readAppSecrets() ?? app, { apiBase }) };
+    return own.minter.token(owner, repo, scope);
+  };
+}
+
 // ---- handing a token to a child process ---------------------------------------
 
 /** Who a child acts as: the box account's own git/gh credentials, or the app's installation. */

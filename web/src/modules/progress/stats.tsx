@@ -1,9 +1,12 @@
-// The Stats page: the item numbers (open items by label, what AutoCraft carried to done, closes per hour, each repo) and the work of the
-// last 7 days from tasks. Maintainers and viewers read it; the cost is staff only.
+// The Stats page: the headline of the last 7 or 30 days, the item numbers (open items by label, what AutoCraft carried to done,
+// closes per hour, each repo), the work of the last 7 days from tasks, the inference cost, and the model calls per step folded
+// under Details. Everyone reads it; costs are staff only.
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
 import { Pending } from "../../ui/atoms/Pending";
 import { costText, num } from "../../lib/format";
+import { useUser } from "../../shell/UserContext";
+import { CostBlock, StatsDetails } from "./cost";
 import { Overview } from "./views";
 
 function TasksBlock() {
@@ -42,5 +45,12 @@ function TasksBlock() {
 }
 
 export function StatsView() {
-  return <Overview><TasksBlock /></Overview>;
+  const staff = useUser().role !== "viewer";
+  return (
+    <Overview>
+      <TasksBlock />
+      {staff && <CostBlock />}
+      <StatsDetails />
+    </Overview>
+  );
 }

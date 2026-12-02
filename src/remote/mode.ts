@@ -40,6 +40,15 @@ const floorsOf = (raw: Record<string, unknown>): Partial<Record<Tier, Effort>> =
   try { return checkEfforts(raw.minEffort ?? {}); } catch { return {}; }
 };
 
+/** The accepted models and effort floors (modelsOf) of the stored setting. */
+export async function acceptedAndFloors(db: Db): Promise<{ accepted: Record<Tier, string[]>; floors: Partial<Record<Tier, Effort>> }> {
+  const raw = await rawModels(db);
+  return { accepted: acceptedOf(raw), floors: floorsOf(raw) };
+}
+
+/** The effort a runner of each harness declares for every tier it claims (worker/autocraft.mjs: its adapter's maxEffort). */
+export const HARNESS_EFFORT: Record<HarnessId, Effort> = { claude: "max", codex: "xhigh" };
+
 export async function acceptedModels(db: Db): Promise<Record<Tier, string[]>> {
   return acceptedOf(await rawModels(db));
 }

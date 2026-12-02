@@ -7,6 +7,7 @@ import { isPublicRepo, publicRepoNames } from "../public/status.ts";
 import { loadRepos, loadItems } from "../data/mirror/index.ts";
 import { loadPublicItems } from "../data/views/public-status.ts";
 import type { Db } from "../db/index.ts";
+import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 const CLOSED_WINDOW_MS = 180 * 86_400_000;
 const MERGED_WINDOW_MS = 7 * 86_400_000;
@@ -127,7 +128,7 @@ export class Search {
       // Closed issues count when completed, pull requests when merged, issues within 180 days, pull requests within 7; a pull request closed unmerged does not.
       const doneAt = pr ? (merged ? r.merged_at : null) : r.state === "CLOSED" && r.state_reason === "COMPLETED" ? r.closed_at : null;
       if (!open && !(doneAt !== null && now - Date.parse(doneAt) <= (pr ? MERGED_WINDOW_MS : CLOSED_WINDOW_MS))) continue;
-      out.push({ repo: h.repo, number: h.number, title: r.title ?? "", body: r.body ?? "", url: r.url, closed: !open, ...(pr && { pr: true }), ...(merged && { merged: true }), score: h.score,
+      out.push({ repo: h.repo, number: h.number, title: r.title ?? "", body: withoutBotBlocks(r.body), url: r.url, closed: !open, ...(pr && { pr: true }), ...(merged && { merged: true }), score: h.score,
         activity: (r.comments_count ?? 0) + (r.reactions_count ?? 0), updatedAt: r.updated_at ?? "" });
       if (out.length >= CANDIDATES) break;
     }

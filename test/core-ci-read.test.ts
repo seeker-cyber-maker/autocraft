@@ -59,7 +59,7 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
   await w.db.prepare("INSERT INTO access (login, role) VALUES ('maint', 'maintainer')").run();
   const tok = await q.get(q.k.insertInto("main.mcp_tokens").values({ login: "maint", token_hash: "t-maint", label: "test", created_at: now, expires_at: new Date(Date.now() + 86_400_000).toISOString(), kind: "runner", can_run: 1, can_agent: 1 }).returning("id"));
   await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: Number(tok!.id), login: "maint", readiness: "ready", reason: null, harness: "claude", models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: Date.now(), slots: 4, busy: 0, idle_claim_at: Date.now() }));
-  await saveUserSettings(db, "maint", { repos: [], manualOnly: true, maxCalls: 4 }, "maint");
+  await saveUserSettings(db, "maint", { repos: [], manualOnly: true }, "maint");
   const ask = await insertTask(db, {
     item: { repo: "app", number: 1 }, kind: "do", scope: "read-only", pushes: false, instruction: "what does check.sh test?", trigger: {},
     requestedBy: { login: "maint", at: now, via: "github" }, headAtStart: HEAD,
@@ -67,7 +67,7 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
   assert.ok((await taskWork(db, now)).some((t) => t.id === ask.id), "an ask on an item waiting for CI is scheduled");
 
   // The merge pass of the repo, which a request-merge wakes, throws.
-  await enqueue(db, [{ item: { repo: "app", number: 1 }, as: null, key: "rm:1", kind: "request-merge", head: HEAD, mode: "direct" }], now);
+  await enqueue(db, [{ item: { repo: "app", number: 1 }, as: null, key: "rm:1", kind: "request-merge", head: HEAD }], now);
   const gh = greenQuerier();
   const merge = { run: async () => { throw new Error("the batch did not form"); } };
   const logs: string[] = [];
@@ -96,6 +96,16 @@ test("a PR whose checks all ran skipped is not read again while GitHub's rollup 
   const row = { repo: "app", number: 1, waitKind: "access", waitRef: null, head: HEAD, ciState: "SUCCESS", checksHead: HEAD, overall: "none", mergeable: "MERGEABLE", fetchedAt, anyChecks: true };
   assert.equal(ciReadIsDue(row, later), false, "skipped-only checks match a SUCCESS rollup");
   assert.equal(ciReadIsDue({ ...row, anyChecks: false }, later), true, "no stored checks against a SUCCESS rollup is a change");
+});
+
+test("a queued PR whose rollup is PENDING only for AutoCraft's own merge check is not read again", () => {
+  const later = Date.now();
+  const fetchedAt = new Date(later - 2 * CI_READ_MS).toISOString();
+  const row = { repo: "app", number: 1, waitKind: "ci", waitRef: "queue:app", head: HEAD, ciState: "PENDING", checksHead: HEAD, overall: "success", mergeable: "MERGEABLE", fetchedAt, anyChecks: true };
+  assert.equal(ciReadIsDue({ ...row, ownPending: true }, later), false, "our in-progress check is the pending one");
+  assert.equal(ciReadIsDue(row, later), true, "without our check, PENDING against green is a change");
+  assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "failure" }, later), true, "a stored failure would roll up as FAILURE");
+  assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "pending" }, later), true, "stored pending checks may have gone green behind our check");
 });
 
 test("one CI read packs several repos' due PRs into queries of at most the per-query limit; a repo with no known owner fails alone", async () => {

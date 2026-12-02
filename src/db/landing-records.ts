@@ -4,6 +4,7 @@
 // rows an older pod writes during a rollout are caught too; each row is keyed by its task, so a second copy changes nothing.
 import type { Db } from "./index.ts";
 import { queryDb } from "./query-db.ts";
+import { atomically, retryRows } from "./rows.ts";
 
 /** settings key: every task with an id up to it had ended when the records were last copied. */
 export const LANDING_RECORDS_MARK = "landing_records_through";
@@ -18,6 +19,9 @@ const parse = (text: string | null): Old | null => {
  * Copies the records of finished tasks past the mark, oldest first, and moves the mark up to the oldest live task (or the newest
  * task). A resolution is keyed by its task; a refusal at a head is replaced only by one of a later task. Returns how many tasks it
  * read records from.
+ * The mark needs no stream lock on task inserts although item writes insert tasks alongside each other (writer-lock domains), so a
+ * task can commit after one with a larger id: the records it copies come only from older releases, whose writes take the writer
+ * lock exclusive, so such a task commits before any task with a larger id is inserted. This release records its landings itself.
  */
 export async function copyLandingRecords(db: Db): Promise<number> {
   const q = queryDb(db);
@@ -33,7 +37,11 @@ export async function copyLandingRecords(db: Db): Promise<number> {
   const through = live?.id != null ? Number(live.id) - 1 : Number(newest?.id ?? mark);
   if (!rows.length && through <= mark) return 0;
   let read = 0;
-  await db.write(async () => {
+  // Every process runs this at its open: a row write, so opening never waits for the writer lock. Each record is keyed by its task
+  // (a refusal replaced only by a later task's) and the mark is a value computed before the write, so two copies at once write the
+  // same rows; a mark one of them moves back is moved up again by the next open.
+  await retryRows(db, () => atomically(db, rows.length ? 2 : 1, async () => {
+    read = 0;
     for (const r of rows) {
       const res = parse(r.result as string | null);
       if (!res) continue;
@@ -57,6 +65,6 @@ export async function copyLandingRecords(db: Db): Promise<number> {
       await q.run(q.k.insertInto("main.settings").values({ key: LANDING_RECORDS_MARK, value: String(through) })
         .onConflict((oc) => oc.column("key").doUpdateSet({ value: String(through) })));
     }
-  });
+  }));
   return read;
 }

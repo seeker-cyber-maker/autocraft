@@ -4,7 +4,7 @@ import type { Api } from "../client";
 import { requestProject } from "../scope";
 
 /** The Api calls whose server routes are `scoped` (src/dash/api/index.ts). */
-const SCOPED = new Set(["v2.items", "v2.home", "v2.queue", "v2.agents", "v2.stats"]);
+const SCOPED = new Set(["v2.items", "v2.home", "v2.queue", "v2.agents", "v2.stats", "v2.statsCost", "v2.statsRates"]);
 
 /** The repo a list row names: its own `repo`, or its item's (the new core's rows carry `item: { repo, number }`). */
 function repoOf(x: unknown): string | null {

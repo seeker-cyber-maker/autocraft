@@ -1,6 +1,6 @@
 // Each user's "Manual only" switch for their Task Runners (runners user settings, `manual_only`): the runners take only the
 // calls the user picked ("Run on my Task Runner", picks.ts), calls for work they started or approved, main-fix calls of the repos
-// they opted in to fix (fix-red-main.ts), and follow-ups of the user's own sessions (the claim in calls.ts). The planner's room (room.ts), the authors' give-way rule and the
+// they opted in to fix (fix-red-main.ts), and follow-ups of the user's own sessions (the claim in calls.ts). The planner's room (room.ts) and the
 // `remote-starved` health check leave such runners out. No row means off.
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";

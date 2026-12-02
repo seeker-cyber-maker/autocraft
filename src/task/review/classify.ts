@@ -11,6 +11,7 @@ import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { loadItemRow } from "../../data/item/index.ts";
 import type { Db } from "../../db/index.ts";
 import { AUTO_RULE } from "../../item/contract.ts";
+import { POOL_ROOM_WAIT_MS } from "../../stages/registry.ts";
 import { jevRequestOf } from "../../prompts/index.ts";
 import type { Finding, FindingClass, RunEnd, Task } from "../contract.ts";
 import { blockingState, jevBlocking, parseBlockingReply, type BlockingAsk, type BlockingRead } from "./blocking-ask.ts";
@@ -55,22 +56,15 @@ export const modelBlockingJudge: BlockingJudge = {
     return r.ok ? r.value : missed(r.error);
   },
   haiku: async (db, a, forLogin) => {
-    let own: "unsure" | "unread" = "unread";
-    if (forLogin) {
-      // The approver's own Task Runner first; none that takes it in time leaves the call to any runner.
-      const r = await runModelStep(db, HAIKU_STEP, a, { maxWaitMs: TAKE_WAIT_MS, forLogin }).catch((e: unknown) => {
-        if (e instanceof NoTakerError || e instanceof WaitLimitError) return null;
-        throw e;
-      });
-      if (r?.ok) return r.value;
-      if (r) own = missed(r.error);
-    }
-    const r = await runModelStep(db, HAIKU_STEP, a, { maxWaitMs: TAKE_WAIT_MS }).catch((e: unknown) => {
+    // One call: a shared Task Runner first, the approver's own when none has room (NewCall.fallbackLogin), which may take a shared
+    // runner's unused room after POOL_ROOM_WAIT_MS, so the wait outlasts it.
+    const o = forLogin ? { maxWaitMs: POOL_ROOM_WAIT_MS + TAKE_WAIT_MS, fallbackLogin: forLogin } : { maxWaitMs: TAKE_WAIT_MS };
+    const r = await runModelStep(db, HAIKU_STEP, a, o).catch((e: unknown) => {
       if (e instanceof NoTakerError || e instanceof WaitLimitError) return null;
       throw e;
     });
     if (r?.ok) return r.value;
-    return own === "unsure" || (r && missed(r.error) === "unsure") ? "unsure" : "unread";
+    return r && missed(r.error) === "unsure" ? "unsure" : "unread";
   },
 };
 

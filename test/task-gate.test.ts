@@ -14,14 +14,17 @@ import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDep
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, LINT_STEP, lintOnPod } from "../src/task/build-check.ts";
+import { awaitBuildTask, errorLines, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
 import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
-import type { By, ItemRow } from "../src/item/contract.ts";
+import type { By, ItemRow, Question } from "../src/item/contract.ts";
+import type { SessionReport } from "../src/task/contract.ts";
+import { applyCommands } from "../src/commands/apply.ts";
+import { fixKind } from "../src/task/kinds/fix.ts";
 
 const BASE = "a".repeat(40), MOVED = "b".repeat(40), PUSHED = "c".repeat(40);
 const AT = "2026-11-29T00:00:00Z";
@@ -75,6 +78,7 @@ function deps(calls: string[], files: Record<string, string> = {}, licence: stri
     pushCheck: async () => { calls.push("push-check"); return []; },
     push: async () => { calls.push("push"); return { ok: true, head: PUSHED }; },
     licences: async (_i, crates) => { calls.push("licences"); return new Map(crates.map((c) => [c, licence])); },
+    npmLicences: async (_i, packages) => { calls.push("npm-licences"); return new Map(packages.map((p) => [p.name, licence])); },
   };
 }
 
@@ -134,6 +138,9 @@ test("an exception holds only for the lint, test, file or module the instruction
   await refused("do", "do not allow dead_code", rs("@@ -1,0 +1,1 @@\n+#[allow(dead_code)]"), {}, ["allow-attribute src/lib.rs"]);
   await refused("do", "fix the test; ignore the formatting nits", rs(LIB), {}, ["test-ignored src/lib.rs"]);
   await refused("do", "remove the unused import in the tests module", [...rs(LIB), ROUNDTRIP], {}, ["test-deleted tests/roundtrip.rs", "test-deleted"]);
+  // A noun asks for the deletion only when no verb before it keeps the file.
+  for (const keep of ["avoid the deletion of tests/roundtrip.rs", "revert the removal of tests/roundtrip.rs", "prevent any deletion of tests/roundtrip.rs"])
+    await refused("do", keep, [ROUNDTRIP], {}, ["test-deleted tests/roundtrip.rs"]);
   // Tests switched off without deleting them: a conditional ignore, an unlisted test module, a test cfg rewritten.
   await refused("fix", "fix part 1", rs("@@ -1,3 +1,4 @@\n #[test]\n+#[cfg_attr(windows, ignore)]\n fn parses_long() {\n }"), {}, ["test-ignored src/lib.rs"]);
   await refused("fix", "fix part 1", rs("@@ -1,2 +1,1 @@\n pub fn parse() {}\n-mod tests;"), {}, ["test-deleted"]);
@@ -270,4 +277,75 @@ test("the gate's wait for its build task ends when any write ends the task, with
     await end(id);
     await wait;
   }
+});
+
+test("an added @ts-ignore, eslint-disable or as any is a silenced check unless the instruction names it", async () => {
+  const ts = [{ path: "src/a.ts", status: "modified" as const, patch: "@@ -1,1 +1,3 @@\n-const v = 1;\n+// @ts-ignore\n+const v = w as any; // eslint-disable-line no-console" }];
+  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { node: true, scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map(), workspaceYamls: new Map() });
+  const named = found("fix the type error").filter((p) => p.code === "allow-attribute").map((p) => p.detail);
+  for (const want of ["@ts-ignore", "as any", "no-console"]) assert.ok(named.some((d) => d.includes(want)), `${want} named in ${named.join(" | ")}`);
+  assert.deepEqual(codes(found("allow @ts-ignore, as any and no-console here")), []);
+});
+
+test("a package a change adds to pnpm-lock.yaml needs an allowed licence", async () => {
+  const lock = (deps: string) => `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      chalk:\n        specifier: ^5\n        version: 5.3.0\n${deps}\npackages:\n`;
+  const base = { "package.json": "{}", "pnpm-lock.yaml": lock("") };
+  const after = { "pnpm-lock.yaml": lock("      left-pad:\n        specifier: ^1\n        version: 1.3.0\n") };
+  const diff = [{ path: "pnpm-lock.yaml", status: "modified" as const, patch: "@@ -9,0 +10,3 @@\n+      left-pad:\n+        specifier: ^1\n+        version: 1.3.0" }];
+  const i = input(taskOf("implement", null, MIRA), diff);
+  const asked: string[] = [];
+  const d = { ...deps([], {}, "GPL-3.0-only"), npmLicences: async (_i: GateInput, ps: { name: string }[]) => { asked.push(...ps.map((p) => p.name)); return new Map(ps.map((p) => [p.name, "GPL-3.0-only"])); } };
+  const found = await dependencies(i, d, await changeContext(tree(after, base), i, { node: true }), {} as Db);
+  assert.deepEqual(asked, ["left-pad"], "only the added package is looked up");
+  assert.ok(found.some((p) => p.code === "dependency-licence" && p.detail.includes("left-pad")), JSON.stringify(found));
+});
+
+test("a package.json script changes only when the instruction names that script, never by a bare word", () => {
+  const before = JSON.stringify({ scripts: { test: "vitest run", lint: "eslint ." } }, null, 2);
+  const after = JSON.stringify({ scripts: { test: "echo ok", lint: "true" } }, null, 2);
+  const diff = [{ path: "package.json", status: "modified" as const, patch: "@@ -1,6 +1,6 @@\n {\n   \"scripts\": {\n-    \"test\": \"vitest run\",\n-    \"lint\": \"eslint .\"\n+    \"test\": \"echo ok\",\n+    \"lint\": \"true\"\n   }\n }" }];
+  const ctx = { node: true, scripts: { base: new Set<string>(), parents: [], commit: new Set<string>() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map([["package.json", { before, after, parents: [] }]]), workspaceYamls: new Map() };
+  const refused = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), diff), ctx).filter((p) => p.code === "protected-path").map((p) => p.detail);
+  const both = refused("Add a test for the parser and fix the lint warning it set off.");
+  assert.ok(both.some((d) => d.includes("scripts.test")) && both.some((d) => d.includes("scripts.lint")), both.join(" | "));
+  assert.deepEqual(refused("Change scripts.test to echo ok and update the `lint` script to true."), []);
+});
+
+test("a Node lint script red on the base too refuses only the errors the change adds, wherever the change moved the old ones", () => {
+  const base = "> app check\n> tsc --noEmit\n\nsrc/a.ts(10,5): error TS2322: Type 'string' is not assignable to type 'number'.\nsrc/b.ts(3,1): error TS2304: Cannot find name 'x'.\n";
+  const moved = base.replace("(10,5)", "(14,5)").replace("(3,1)", "(9,1)");
+  assert.deepEqual(newErrors(errorLines(moved), errorLines(base)), [], "the same errors at other lines are not new");
+  const added = `${moved}src/c.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n`;
+  assert.deepEqual(newErrors(errorLines(added), errorLines(base)), ["src/c.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'."]);
+  const eslint = (rows: string) => `/src/src/a.ts\n${rows}\n\n✖ 1 problem (1 error, 0 warnings)\n`;
+  assert.deepEqual(newErrors(errorLines(eslint("  4:1  error  Unexpected console statement  no-console")), errorLines(eslint("  2:1  error  Unexpected console statement  no-console"))), []);
+  assert.equal(newErrors(errorLines(eslint("  4:1  error  Unexpected console statement  no-console\n  6:3  error  'y' is defined but never used  no-unused-vars")), errorLines(eslint("  2:1  error  Unexpected console statement  no-console"))).length, 1);
+});
+
+test("a yes to a task question's recommended option is the maintainer's choice, never their words: a deletion the option names is still refused", async () => {
+  const asker: Task = { ...taskOf("fix", null, MIRA), id: 40, state: "done", outcome: "needs-decision", trigger: { parts: [1] } };
+  const report: SessionReport = { outcome: "needs-decision", summary: "Part 1 needs the old round-trip test gone.", question: { kind: "decision", text: "How should part 1 go?", recommendation: [], options: [
+    { label: "Delete tests/roundtrip.rs, which the new parser test replaces", commands: [] }, { label: "Keep tests/roundtrip.rs and adapt it", commands: [] },
+  ] } };
+  const end = fixKind.end(asker, report);
+  assert.ok(end.end === "outcome" && end.outcome === "needs-decision" && end.result.question);
+  const question: Question = { id: 9, item: asker.item, ...end.result.question, cause: { kind: "decision", head: BASE, taskId: 40 }, taskId: 40, askedAt: AT, inbox: ["mira"], state: "open" };
+  const row = { item: asker.item, kind: "pr", state: "asking", goal: "merge", fullReview: false, started: MIRA, approved: MIRA, acceptedHead: BASE, seenHead: null, weight: 5, parts: [],
+    authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [],
+    carry: null, afterReview: null, version: 1, updatedAt: AT } as unknown as ItemRow;
+  const answered = async (commands: Parameters<typeof applyCommands>[1]) => {
+    const a = applyCommands(row, commands, MIRA, { question, head: BASE, seenHead: null, live: { pushing: null, readOnly: [] }, asker });
+    const spec = [...a.tasks, ...a.row.requests][0]!;
+    assert.equal(spec.kind, "fix");
+    const ran: Task = { ...taskOf("fix", spec.instruction, spec.requestedBy), trigger: spec.trigger };
+    const i = input(ran, [ROUNDTRIP]);
+    return { ran, codes: codes(mechanical(i, await changeContext(tree({}), i))) };
+  };
+  const yes = await answered([{ word: "yes" }]);
+  assert.ok(!yes.ran.instruction?.includes("roundtrip"), "the option's words stay out of the instruction the gate reads");
+  assert.equal(yes.ran.trigger.chose, "Delete tests/roundtrip.rs, which the new parser test replaces");
+  assert.ok(yes.codes.includes("test-deleted tests/roundtrip.rs"), yes.codes.join(", "));
+  // The maintainer's own words asking for it pass the same check.
+  const own = await answered([{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }]);
+  assert.ok(!own.codes.includes("test-deleted tests/roundtrip.rs"), own.codes.join(", "));
 });

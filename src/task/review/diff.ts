@@ -16,7 +16,8 @@ export function diffCacheDir(): string {
   return envVar("DIFF_CACHE") ?? join(homedir(), ".cache/autocraft/diffs");
 }
 
-export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string };
+/** `at`: on a diff GitHub does not serve (`tooLarge`), the PR's head and base commits it would have compared, for git to diff instead. */
+export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: { head: string; base: string } };
 /** `head`: the commit the diff must be of; the fetch fails when the PR is no longer at it. */
 export type DiffFetcher = (repo: string, number: number, head?: string) => Promise<DiffResult>;
 
@@ -30,11 +31,12 @@ export const ghDiff: DiffFetcher = async (repo, number, head) => {
   if (head && liveHead !== head) return { ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}` };
   // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged from the pull request.
   const files = Number(changedFiles), lines = Number(additions) + Number(deletions);
-  if (files > 300 || lines > 20000) return { ok: false, tooLarge: true, error: "the diff is over GitHub's size limit" };
+  const at = { head: liveHead, base: baseSha };
+  if (files > 300 || lines > 20000) return { ok: false, tooLarge: true, error: "the diff is over GitHub's size limit", at };
   const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slug}/compare/${baseSha}...${liveHead}`]);
   // GitHub refuses diffs over 20,000 lines or 300 files with HTTP 406.
-  if (r.code !== 0) return { ok: false, tooLarge: /too_large|too large|406|maximum number of (lines|files)/i.test(r.err), error: r.err.trim().slice(0, 300) };
-  if (Number.isFinite(files) && (r.out.match(/^diff --git /gm) ?? []).length < files) return { ok: false, tooLarge: true, error: `the compared diff has ${(r.out.match(/^diff --git /gm) ?? []).length} files, the pull request ${files}` };
+  if (r.code !== 0) return { ok: false, tooLarge: /too_large|too large|406|maximum number of (lines|files)/i.test(r.err), error: r.err.trim().slice(0, 300), at };
+  if (Number.isFinite(files) && (r.out.match(/^diff --git /gm) ?? []).length < files) return { ok: false, tooLarge: true, error: `the compared diff has ${(r.out.match(/^diff --git /gm) ?? []).length} files, the pull request ${files}`, at };
   return { ok: true, text: r.out };
 };
 
@@ -77,9 +79,13 @@ export function wholeInDiff(f: FileDiff, side: "before" | "after"): string | nul
 }
 
 /** The diff of `repo#number` at `head`, from the cache when present. The fetch is of that commit, and a diff is stored only under it. */
-export async function cachedDiff(repo: string, number: number, head: string, fetch: DiffFetcher): Promise<DiffResult> {
+/**
+ * `from`: `git` caches a diff read from git (src/task/review/own-diffs.ts cachedOrGit) apart from GitHub's, so a kind that reads
+ * only GitHub's never gets it.
+ */
+export async function cachedDiff(repo: string, number: number, head: string, fetch: DiffFetcher, from: "github" | "git" = "github"): Promise<DiffResult> {
   const dir = join(diffCacheDir(), repo);
-  const file = join(dir, `${number}-${head}.diff`);
+  const file = join(dir, `${number}-${head}${from === "git" ? ".git" : ""}.diff`);
   if (existsSync(file)) return { ok: true, text: readFileSync(file, "utf8") };
   const r = await fetch(repo, number, head);
   if (r.ok) {
@@ -93,10 +99,10 @@ export async function cachedDiff(repo: string, number: number, head: string, fet
 
 /** Forgets the cached diff of a head, so the next read fetches it against the PR's current base. */
 export function dropCachedDiff(repo: string, number: number, head: string): void {
-  rmSync(join(diffCacheDir(), repo, `${number}-${head}.diff`), { force: true });
+  for (const name of [`${number}-${head}.diff`, `${number}-${head}.git.diff`]) rmSync(join(diffCacheDir(), repo, name), { force: true });
 }
 
-/** Diff characters above which a PR is held as too large to review. */
+/** Diff characters above which a diff is more than one read holds: a review then works through it by its file index (diffIndex). */
 export const MAX_DIFF_CHARS = 120_000;
 
 /**
@@ -184,6 +190,30 @@ const LOCKFILE = /(^|\/)(Cargo\.lock|pnpm-lock\.yaml|package-lock\.json|yarn\.lo
 const isTestPath = (p: string): boolean => TEST_PATH.some((r) => r.test(p));
 export const isLockfile = (p: string): boolean => LOCKFILE.test(p);
 
+/** Generated and vendored files: a review may skim them. */
+const GENERATED_PATH = [
+  /(^|\/)(vendor|vendored|third[_-]party|node_modules|dist|generated)\//, /\.min\.(js|css)$/, /[._-]generated\.\w+$/, /\.pb\.\w+$/,
+];
+/** A lockfile, generated or vendored file: a review may skim it. */
+export const isSkimPath = (p: string): boolean => isLockfile(p) || GENERATED_PATH.some((r) => r.test(p));
+
+/** Whether a diff without its lockfiles (tests included) is more than one read holds (MAX_DIFF_CHARS). */
+export function overReadLimit(text: string): boolean {
+  return codeDiff(text, true).text.length > MAX_DIFF_CHARS;
+}
+
+/** One changed file of a diff. `skim`: a lockfile, generated or vendored file. */
+export type IndexEntry = { path: string; oldPath: string; added: number; removed: number; test: boolean; skim: boolean };
+
+/** Every changed file of a diff with its lines added and removed, the most changed lines first. */
+export function diffIndex(text: string): IndexEntry[] {
+  return splitDiff(text).map((f) => ({
+    path: f.path, oldPath: f.oldPath,
+    added: f.body.filter((l) => l.startsWith("+")).length, removed: f.body.filter((l) => l.startsWith("-")).length,
+    test: isTestPath(f.path), skim: isSkimPath(f.path),
+  })).sort((a, b) => b.added + b.removed - (a.added + a.removed) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
 type CodeDiff = {
   /** Code files only, in diff order. */
   files: string[];
@@ -253,10 +283,11 @@ export type MergedFetcher = (repo: string, number: number, opts?: { batch?: bool
 /**
  * The merge commit's diff against its first parent, kept to the files the PR changed. A PR merged through an integration
  * batch, or one without a merge commit, is read as its own diff at the merged head (it includes the pipeline's pushes to
- * the PR branch). When the PR's own diff cannot be read there is no diff: the merge commit alone would carry other PRs.
+ * the PR branch), read by `ownDiff`. When the PR's own diff cannot be read there is no diff: the merge commit alone would
+ * carry other PRs.
  */
-export const ghMerged: MergedFetcher = async (repo, number, opts = {}) => {
-  const own = await ghDiff(repo, number);
+export const mergedVia = (ownDiff: DiffFetcher): MergedFetcher => async (repo, number, opts = {}) => {
+  const own = await ownDiff(repo, number);
   if (!own.ok) return own;
   if (opts.batch) return { ok: true, sha: null, text: own.text };
   const view = await gh(["pr", "view", String(number), "--repo", `${slugOf(repo)}`, "--json", "mergeCommit", "--jq", ".mergeCommit.oid // empty"]);
@@ -266,6 +297,7 @@ export const ghMerged: MergedFetcher = async (repo, number, opts = {}) => {
   const c = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slugOf(repo)}/commits/${sha}`]);
   if (c.code !== 0) return fallback;
   const keep = new Set(splitDiff(own.text).map((f) => f.path));
-  const text = splitDiff(c.out).filter((f) => keep.has(f.path)).map((f) => f.text).join("");
-  return text ? { ok: true, sha, text } : fallback;
+  const landed = splitDiff(c.out).filter((f) => keep.has(f.path));
+  // A merge commit that shows fewer of the PR's files than its own diff (a diff GitHub cut short) is not what landed.
+  return landed.length && new Set(landed.map((f) => f.path)).size >= keep.size ? { ok: true, sha, text: landed.map((f) => f.text).join("") } : fallback;
 };

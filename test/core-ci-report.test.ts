@@ -28,14 +28,14 @@ function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: MIRA, approved: MIRA,
     acceptedHead: HEAD, seenHead: HEAD, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: at(0), ...over,
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 1, updatedAt: at(0), ...over,
   };
 }
 
 const ready = { first: "mira", ready: true };
 const silentCi: CiFacts = {
   head: HEAD, state: "unreported", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0,
-  noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false, seenAt: at(0), medianMs: null, restart: null,
+  noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false, seenAt: at(0), medianMs: null, restart: null,
 };
 
 function pr(now: string, ci: Partial<CiFacts>, r: Partial<ItemRow> = {}): PrFacts {
@@ -43,11 +43,11 @@ function pr(now: string, ci: Partial<CiFacts>, r: Partial<ItemRow> = {}): PrFact
     kind: "pr", item: { repo: REPO, number: 7 }, row: row(r), now, question: null, live: { pushing: null, readOnly: [] },
     tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
-    github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null },
     redMain: null, ci: { ...silentCi, ...ci },
     review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null },
-    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+    merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   };
 }
 

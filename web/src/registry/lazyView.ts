@@ -1,6 +1,8 @@
 import { lazy, type ComponentType } from "react";
 import { matchPath } from "react-router-dom";
 import type { FeatureModule, ViewProps } from "./types";
+import { reportBrowserError } from "../shell/errorReports";
+import { isChunkLoadError, recoverStaleBuild } from "../shell/staleBuild";
 
 type LazyView = ComponentType<ViewProps> & { preload?: () => void };
 
@@ -9,10 +11,25 @@ type LazyView = ComponentType<ViewProps> & { preload?: () => void };
  * module's small index file; the code behind a view loads as its own chunk when its route opens.
  */
 export function lazyView<K extends string>(load: () => Promise<Record<K, ComponentType<ViewProps>>>, name: K): ComponentType<ViewProps> {
-  const view: LazyView = lazy<ComponentType<ViewProps>>(() => load().then((m) => ({ default: m[name] })));
-  view.preload = () => void load();
+  const view: LazyView = lazy<ComponentType<ViewProps>>(() =>
+    load().then(
+      // No module: the vite:preloadError handler cancelled the failure because the page is reloading.
+      (m: Record<K, ComponentType<ViewProps>> | undefined) => (m ? { default: m[name] } : untilReload()),
+      (e: unknown) => {
+        if (!isChunkLoadError(e)) throw e;
+        reportBrowserError(e);
+        if (recoverStaleBuild() === "reloading") return untilReload();
+        throw e;
+      },
+    ),
+  );
+  // A failed preload is handled when the view renders and loads again.
+  view.preload = () => void load().catch(() => {});
   return view;
 }
+
+/** Keeps the view suspended while the page reloads. */
+const untilReload = () => new Promise<never>(() => {});
 
 const preload = (c: unknown) => (c as LazyView | undefined)?.preload?.();
 

@@ -2,8 +2,8 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
-import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView } from "./types";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse } from "./v2";
+import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -88,6 +88,8 @@ export interface Api {
   repos(): Promise<RepoName[]>;
   /** Owners of the visible repos that are not storytold's, by repo name. */
   repoOwners(): Promise<Record<string, string>>;
+  /** Sends a browser error report; never throws, and sends nothing before the session's token is known. */
+  reportError(report: WebErrorReport): Promise<void>;
   /** What needs attention on the instance. */
   health(): Promise<Health>;
   /** Top bar: jumps by number, logins, words in titles and bodies. */
@@ -107,8 +109,16 @@ export interface Api {
     events(repo: RepoName, number: number, before?: string | null): Promise<ItemEventsResponse>;
     /** The viewer has seen the notes written to them on the item: they leave the viewer's inbox. */
     notesRead(repo: RepoName, number: number): Promise<{ read: number }>;
+    /** The sender, or an operator, withdraws a message (its entry's `key`) whose work waits for a Task Runner. */
+    withdraw(repo: RepoName, number: number, key: string): Promise<WithdrawReply>;
     /** The work of the last 7 days: the task half of the Stats page. */
     stats(): Promise<StatsResponse>;
+    /** Merges per day and the period's reviews, implementations and backlog change, for the last 7 or 30 days. */
+    statsHeadline(days: 7 | 30): Promise<HeadlineResponse>;
+    /** Operators and maintainers: the spend of the model calls of the last `days` days. */
+    statsCost(days: number): Promise<CostResponse>;
+    /** Model calls per step per hour (24h) or day (7d). */
+    statsRates(window: "24h" | "7d"): Promise<RatesResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;
   };
@@ -174,6 +184,8 @@ export interface Api {
     setScopes(id: number, scopes: LoginScopes): Promise<unknown>;
     /** Renames one of the user's runners (operators: anyone's); 1 to 64 characters. */
     rename(id: number, label: string): Promise<unknown>;
+    /** Sets one of the user's runners' Max calls at once (1 to 64). */
+    setMaxCalls(id: number, maxCalls: number): Promise<unknown>;
   };
   /** Operator only. */
   access: {

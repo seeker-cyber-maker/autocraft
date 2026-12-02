@@ -1,4 +1,4 @@
-// What the command parser reads text into (parse.ts): the command words with their arguments, the items, the weight words and
+// What the exact match reads text into (parse.ts): the command words with their arguments, the items, the weight words and
 // the longest command text. Plain types and constants, shared by every surface and by the dashboard bundle.
 
 export const WEIGHT_MIN = 1;
@@ -26,7 +26,7 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
 
 /** One command word with its arguments, as the parser understood it. */
 export type CommandPart =
-  | { word: "review" | "fix-up" | "implement" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore"; args?: string }
+  | { word: "review" | "fix-up" | "implement" | "plan" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update"; args?: string }
   /** `args`: the person's own words for the author, as written. */
   | { word: "ask-author"; args?: string }
   | { word: "close"; reason?: CloseReason }
@@ -35,7 +35,7 @@ export type CommandPart =
     /** The words followed an entry word's colon (`merge: X`): that word says how the work starts, not where it ends. */ colon?: true;
   }
   | { word: "weight"; weight: number }
-  /** "don't merge", "review only", "hold after": beside instructions, the work comes back to the person instead of merging. */
+  /** After an entry word's colon, a clause that puts the merge off ("keep it open"): the work comes back to the person instead of merging. */
   | { word: "no-merge" };
 
 /**
@@ -45,11 +45,5 @@ export type CommandPart =
 export type Parsed =
   | { kind: "yes"; items?: ItemRef[]; weight?: number }
   | { kind: "commands"; items: ItemRef[]; parts: CommandPart[]; /** A yes-word stood beside the commands ("yes, merge"). */ yes?: true }
-  | {
-    kind: "ambiguous"; understood: string; rest: string;
-    /**
-     * Instructions that leave open whether the work ends in a merge: the fix to offer with each end, or the usage. A model reading
-     * (read.ts) may settle the end instead.
-     */
-    ends?: string;
-  };
+  | { kind: "ambiguous"; understood: string; rest: string };
+

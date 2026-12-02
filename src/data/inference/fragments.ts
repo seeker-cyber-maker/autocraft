@@ -1,5 +1,5 @@
 // Predicates other modules embed.
-import type { Expression, SqlBool } from "kysely";
+import type { Expression, SelectQueryBuilder, SqlBool } from "kysely";
 import { schemaEb, type Eb } from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Db } from "../../db/index.ts";
@@ -36,4 +36,9 @@ export function runItems(db: Db, keys: KeySource) {
   return queryDb(db).k.selectFrom("agent_run_items as ri")
     .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "ri.repo").onRef("kk.number", "=", "ri.number"))
     .select("ri.run_id as run_id");
+}
+
+/** The agent runs of a remote call, one per lease: the runs its workspace tool calls name (workspace_calls.run_id). */
+export function runsOfCall(db: Db, callId: number): SelectQueryBuilder<any, any, { id: number }> {
+  return queryDb(db).k.selectFrom("agent_runs").select("id").where("call_id", "=", callId);
 }

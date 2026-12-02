@@ -25,16 +25,20 @@ export async function repos(db: Db, req: Req): Promise<MaintainRepo[]> {
   const names = await allVisibleRepos(db, req);
   if (!names.length) return [];
   const since = new Date(Date.now() - WEEK_MS).toISOString();
-  const [tracked, open, mergedWeek, live] = await db.together(() => Promise.all([
+  const [tracked, open, mergedWeek, live, trips] = await db.together(() => Promise.all([
     control.loadTrackedRepos(db, names),
     mirror.countItems(db, { repos: names, states: ["OPEN"] }, "repo"),
     mirror.countItems(db, { repos: names, mergedBetween: [since, FAR] }, "repo"),
     liveCountsByRepo(db, names),
+    control.loadTrips(db, { keys: names.map((n) => `merge:${n}`) }),
   ]));
   const out: MaintainRepo[] = [];
   for (const r of [...tracked.values()].sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const c = live.get(r.name);
-    out.push({ name: r.name, on: r.on, canRun: await mayRunRepo(req.user, r.name), open: open.get(r.name) ?? 0, started: c?.started ?? 0, waiting: c?.waiting ?? 0, mergedWeek: mergedWeek.get(r.name) ?? 0 });
+    const key = `merge:${r.name}`;
+    const canRun = await mayRunRepo(req.user, r.name);
+    const trip = trips.get(key);
+    out.push({ name: r.name, on: r.on, canRun, trips: trip ? [{ key, text: trip.reason, canResume: canRun }] : [], open: open.get(r.name) ?? 0, started: c?.started ?? 0, waiting: c?.waiting ?? 0, mergedWeek: mergedWeek.get(r.name) ?? 0 });
   }
   return out;
 }

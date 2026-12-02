@@ -228,7 +228,7 @@ export const commands = {
     },
   },
   repos: {
-    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>",
+    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>; as the shell user, with no per-user role check (box operators only)",
     run: async (args: string[]) => {
       const f = args[0] ? sub[args[0]] : undefined;
       if (!f) {

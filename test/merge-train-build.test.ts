@@ -1,0 +1,103 @@
+// The merge train's car builder (src/merge/train/build.ts) on a real bare repository: contributors' commits land unchanged, a PR that
+// conflicts goes last with AutoCraft's resolution, and a rebuild of the same base and PRs is the same commit.
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { addResolution } from "../src/data/landing/index.ts";
+import { exec } from "../src/github/git.ts";
+import { BatchGit } from "../src/merge/batch-git.ts";
+import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
+import { resolutionLookup } from "../src/merge/train/resolve.ts";
+import { AT, both } from "./data/app-db.ts";
+import { SCRATCH } from "./scratch.ts";
+
+const WHO = { name: "AutoCraft", email: "autocraft@invalid" };
+const ENV = { GIT_AUTHOR_NAME: "dev", GIT_AUTHOR_EMAIL: "dev@invalid", GIT_COMMITTER_NAME: "dev", GIT_COMMITTER_EMAIL: "dev@invalid" };
+
+async function repo() {
+  const git = new BatchGit(exec, mkdtempSync(join(SCRATCH, "train-build-")), "app");
+  await git.init();
+  let n = 0;
+  /** A commit on `parents` (first parent's tree) with `files` replaced, dated in order so every commit differs. */
+  const commit = async (parents: string[], files: Record<string, string>, tree?: string): Promise<string> => {
+    const from = tree ?? (parents.length ? await git.treeOf(parents[0]!) : "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    const t = await git.withFiles(from, Object.entries(files).map(([path, content]) => ({ path, mode: "100644", content })), join(git.dir, `index-${++n}`));
+    const date = `${1_700_000_000 + n} +0000`;
+    return (await git.must(["commit-tree", t, ...parents.flatMap((p) => ["-p", p]), "-m", `c${n}`], { env: { ...ENV, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
+  };
+  const isAncestor = async (a: string, b: string) => (await git.git(["merge-base", "--is-ancestor", a, b])).code === 0;
+  const file = async (sha: string, path: string) => (await git.must(["cat-file", "blob", `${sha}:${path}`]));
+  return { git, commit, isAncestor, file };
+}
+
+both("a conflicting PR goes last with its resolution, contributors' commits stay in, and a rebuild is the same commit", async ({ db }) => {
+  const { git, commit, isAncestor, file } = await repo();
+  const main = await commit([], { "a.txt": "one\ntwo\nthree\n" });
+  const a1 = await commit([main], { "a.txt": "ONE-A\ntwo\nthree\n" });
+  const b1 = await commit([main], { "b.txt": "b\n" });
+  const b2 = await commit([b1], { "a.txt": "ONE-B\ntwo\nthree\n" });
+  const c1 = await commit([main], { "c.txt": "c\n" });
+  const prs: Record<string, BuildPr> = { a: { number: 1, head: a1 }, b: { number: 2, head: b2 }, c: { number: 3, head: c1 } };
+  const lookup = resolutionLookup(db, "app", git);
+  const input = { repo: "app", base: main, who: WHO, resolution: lookup, layers: [[prs.a!, prs.b!], [prs.c!]] };
+
+  const first = await buildBurst(git, input);
+  assert.deepEqual(first.cars.map((c) => c.merged.map((m) => m.number)), [[1], [3]], "#2 conflicts with #1 and waits for a resolution");
+  const clean = first.cars.at(-1)!.tip;
+  assert.deepEqual(first.unresolved, [{ number: 2, head: b2, base: clean }], "the resolution is asked for onto the tip of the clean layers");
+
+  // The conflict task's resolution onto that tip: parents the PR head and the base, the conflict settled.
+  const resolved = await commit([b2, clean], { "a.txt": "ONE-A-B\ntwo\nthree\n", "b.txt": "b\n" }, await git.treeOf(clean));
+  await addResolution(db, { repo: "app", number: 2, head: b2 }, { commit: resolved, base: clean, taskId: 7, at: AT });
+
+  const second = await buildBurst(git, input);
+  assert.deepEqual(second.cars.map((c) => c.merged.map((m) => m.number)), [[1], [3, 2]], "the resolved PR goes last, after the clean ones");
+  assert.deepEqual(second.unresolved, []);
+  const tip = second.cars.at(-1)!.tip;
+  assert.equal(second.cars.at(-1)!.merged.at(-1)!.resolved, true);
+  assert.equal(await file(tip, "a.txt"), "ONE-A-B\ntwo\nthree\n");
+  for (const c of [a1, b1, b2, c1]) assert.ok(await isAncestor(c, tip), `${c} reaches the car tip unchanged`);
+  assert.equal((await git.must(["rev-parse", `${tip}^2`])).trim(), b2, "the PR head is the merge commit's second parent");
+  assert.ok(!await isAncestor(resolved, tip), "only the resolution's tree is used, not its commit");
+
+  const again = await buildBurst(git, input);
+  assert.deepEqual(again.cars.map((c) => c.tip), second.cars.map((c) => c.tip), "a rebuild of the same base and PRs is the same commit");
+  // Both builds may fall in the same second: the tip's date coming from its parents, not the clock, is what keeps it at any time.
+  const dates = (await git.must(["show", "-s", "--format=%ct", tip, `${tip}^1`, `${tip}^2`])).trim().split("\n").map(Number);
+  assert.ok(dates[0]! <= Math.max(dates[1]!, dates[2]!), "the car tip is dated by its parents, not the clock");
+});
+
+both("a resolution made onto a car's clean tip is reused when the car is built on more PRs", async ({ db }) => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "one\ntwo\nthree\n" });
+  const a1 = await commit([main], { "a.txt": "ONE-A\ntwo\nthree\n" });
+  const b1 = await commit([main], { "a.txt": "ONE-B\ntwo\nthree\n" });
+  const d1 = await commit([main], { "d.txt": "d\n" });
+  const lookup = resolutionLookup(db, "app", git);
+  const first = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: lookup, layers: [[{ number: 1, head: a1 }, { number: 2, head: b1 }]] });
+  const clean = first.unresolved[0]!.base;
+  const resolved = await commit([b1, clean], { "a.txt": "ONE-A-B\ntwo\nthree\n" }, await git.treeOf(clean));
+  await addResolution(db, { repo: "app", number: 2, head: b1 }, { commit: resolved, base: clean, taskId: 8, at: AT });
+
+  // A clean PR approved meanwhile goes in ahead of the resolved one: the car's clean tip is no longer the resolution's base.
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: lookup, layers: [[{ number: 1, head: a1 }, { number: 4, head: d1 }, { number: 2, head: b1 }]] });
+  assert.deepEqual(built.cars.map((c) => c.merged.map((m) => [m.number, m.resolved])), [[[1, false], [4, false], [2, true]]]);
+  assert.deepEqual(built.unresolved, [], "no new resolution is asked for");
+});
+
+both("a merge commit names who queued the PR as its author, with AutoCraft committing it as co-author", async ({ db }) => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "a\n" });
+  const b1 = await commit([main], { "b.txt": "b\n" });
+  const c1 = await commit([main], { "c.txt": "c\n" });
+  const d1 = await commit([main], { "d.txt": "d\n" });
+  const ann = { name: "ann", email: "7+ann@users.noreply.github.com" };
+  // ann queued #3 at another head than the one the car builds.
+  const authors = new Map([[1, { head: b1, ...ann }], [3, { head: main, ...ann }]]);
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, authors, resolution: resolutionLookup(db, "app", git), layers: [[{ number: 1, head: b1 }, { number: 2, head: c1 }, { number: 3, head: d1 }]] });
+  const [queued, ruled, stale] = built.cars[0]!.merged.map((m) => m.commit);
+  const show = async (sha: string) => (await git.must(["show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%(trailers:key=Co-authored-by,valueonly)", sha])).trim().split("\n");
+  assert.deepEqual(await show(queued!), ["ann <7+ann@users.noreply.github.com>", "AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"]);
+  assert.deepEqual(await show(ruled!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "a PR with no queuer stays AutoCraft's alone");
+  assert.deepEqual(await show(stale!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "nor does a head the queuer did not queue");
+});

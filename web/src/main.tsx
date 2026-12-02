@@ -12,10 +12,12 @@ import type { User } from "./api/types";
 import { UserContext } from "./shell/UserContext";
 import { AppShell } from "./shell/AppShell";
 import { initTheme } from "./shell/theme";
+import { installErrorReports, startErrorReports } from "./shell/errorReports";
 import { modules } from "./registry";
 import { preloadAll, preloadRoute } from "./registry/lazyView";
 import { setRepoOwners } from "./lib/links";
 
+installErrorReports();
 initTheme();
 // The page's own chunks load beside the sign-in request, not after it.
 preloadRoute(modules, window.location.pathname);
@@ -36,7 +38,8 @@ function App({ api }: { api: Api }) {
   const source = useMemo(() => (import.meta.env.VITE_MOCK === "1" ? mockSource(api.subscribe) : eventSource()), [api]);
   const [user, setUser] = useState<User | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => void api.me().then(setUser, (e: Error) => setError(e.message)), [api]);
+  // Reports go out once the session's token is known, which the first read of the user brings.
+  useEffect(() => void api.me().then((u) => { setUser(u); startErrorReports(api); }, (e: Error) => setError(e.message)), [api]);
   // Links read the owners when they render, so the app waits for them (after a failed read, no item has a GitHub link).
   const [ownersLoaded, setOwnersLoaded] = useState(false);
   useEffect(() => void api.repoOwners().then(setRepoOwners, () => {}).finally(() => setOwnersLoaded(true)), [api]);

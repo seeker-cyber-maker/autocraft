@@ -7,24 +7,67 @@ import type * as K from "kysely";
 import type * as Pg from "pg";
 import type { Args, Engine, EngineContext, Listener, Op, Tx } from "./handle.ts";
 import { callSite, siteError, withoutInsertId } from "./handle.ts";
-import type { DB, DbRole, Row } from "./index.ts";
+import type { BatchResult, DB, DbRole, Row } from "./index.ts";
 import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, type ParsedParams } from "./params.ts";
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
-import { AnswerTimeout, ConnectionLost, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
+import { CHANNEL, listensViaParent, parentListener } from "./ipc-listener.ts";
+import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
+import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
 import { COLUMNS } from "./types.ts";
 
 /**
- * Connections per process role: the database allows 100 direct connections, shared by every process of the instance, and each
- * process that listens holds one more outside its pool. Up to 32 job processes run at once (DEFAULT_MAX_JOBS): 32 x (1 pool + 1 listener) = 64,
- * the dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2, periodic 2 + 1 come to about 88, leaving room for CLI sessions; a job pool of 2 would reach about 120.
+ * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
+ * processes, which listen through the runner (src/db/ipc-listener.ts). Jobs run in the runner's worker pool (src/runner/pool.ts)
+ * hold no connection of their own: W workers x 8 pool, plus up to EXCLUSIVE_AT_ONCE lock connections each, within the runner's
+ * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1. The
+ * dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
  */
-export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, job: 1, planner: 2, periodic: 2, cli: 1 };
+export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };
+/** Db.exclusive lock connections a worker process holds at once (each lock takes a connection of its own): later ones wait their turn. */
+export const EXCLUSIVE_AT_ONCE = 2;
+
+/** Up to `n` holders at once: `take` waits up to `ms` for a turn and returns what gives it back (once). */
+class Turns {
+  #free: number;
+  readonly #waiting: (() => void)[] = [];
+  constructor(n: number) {
+    this.#free = n;
+  }
+
+  async take(ms: number): Promise<() => void> {
+    if (this.#free > 0) this.#free--;
+    else {
+      await new Promise<void>((resolve, reject) => {
+        const go = (): void => { clearTimeout(timer); resolve(); };
+        const timer = setTimeout(() => {
+          const i = this.#waiting.indexOf(go);
+          if (i >= 0) this.#waiting.splice(i, 1);
+          reject(new Error(`no lock connection free within ${Math.round(ms)} ms`));
+        }, Math.max(1, ms));
+        this.#waiting.push(go);
+      });
+    }
+    let given = false;
+    return () => {
+      if (given) return;
+      given = true;
+      const next = this.#waiting.shift();
+      if (next) next();
+      else this.#free++;
+    };
+  }
+}
+
+/** This process's turns for Db.exclusive lock connections (a worker process's alone are capped). */
+const lockTurns = new Turns(EXCLUSIVE_AT_ONCE);
 
 /** Key of the one writer lock every write takes (a write transaction, or a write statement outside one), so writes run one at a time as on SQLite. */
-const WRITER_LOCK = 0x61637772; // "acwr"
+export const WRITER_LOCK = 0x61637772; // "acwr"
 /** First key of the named locks (WriteOptions.lock), taken as two 32-bit keys: a space apart from the single-key writer and migration locks. */
 const NAMED_LOCKS = 0x61636e6c; // "acnl"
+/** Takes the writer lock while the setting `row_writes` is "off": the switch back of the writes that skip it. */
+const ROWS_GATE = `DO $rows$BEGIN IF EXISTS (SELECT 1 FROM settings WHERE key = 'row_writes' AND value = 'off') THEN PERFORM pg_advisory_xact_lock(${WRITER_LOCK}); END IF; END$rows$`;
 /** First key of the session locks of Db.exclusive, taken on a connection of their own. */
 const EXCLUSIVE_LOCKS = 0x61636578; // "acex"
 
@@ -228,6 +271,118 @@ const fromBrokenConnection = (e: unknown): boolean => {
   return false;
 };
 
+/** Heads the text of a batch (Engine.batch): its client answers with the results of all its statements (batchResults). */
+const BATCH_MARK = "/* batch */ ";
+
+/** The text observers see for a batch in flight, by the text sent: its statements with `$n` in place of the values, as for any statement. */
+const shownBatches = new Map<string, { shown: string; n: number }>();
+
+/** Registers `shown` as what observers see of `sent` until the returned function is called. */
+function showBatchAs(sent: string, shown: string): () => void {
+  const e = shownBatches.get(sent) ?? { shown, n: 0 };
+  e.n++;
+  shownBatches.set(sent, e);
+  return () => { if (--e.n === 0) shownBatches.delete(sent); };
+}
+
+/** What observers see of a statement text: a batch's without its values. */
+const observedText = (text: string): string => (text.startsWith(BATCH_MARK) ? shownBatches.get(text)?.shown ?? `${BATCH_MARK}(values hidden)` : text);
+
+/**
+ * A batch's one round trip answers with one result per statement; Kysely keeps only a single result's rows, so a batch's
+ * results come back as the rows of one result.
+ */
+function batchResults(client: Pg.PoolClient): void {
+  const query = client.query.bind(client) as (...a: unknown[]) => unknown;
+  (client as { query: unknown }).query = (...a: unknown[]): unknown => {
+    const r = query(...a);
+    if (typeof a[0] !== "string" || !a[0].startsWith(BATCH_MARK) || !(r instanceof Promise)) return r;
+    return (r as Promise<Pg.QueryResult | Pg.QueryResult[]>).then((x) => {
+      const all = (Array.isArray(x) ? x : [x]).map((r) => ({ command: r.command, rowCount: r.rowCount, rows: r.rows }));
+      return { command: "BATCH", rowCount: all.length, rows: all, fields: [] };
+    });
+  };
+}
+
+/** A statement's text with each `$n` outside quotes and comments replaced by its value as a literal, for a batch sent with no parameters. */
+export function inlineParams(text: string, values: readonly unknown[]): string {
+  let out = "", last = 0;
+  for (let i = 0; i < text.length;) {
+    const c = text[i]!;
+    if (c === "'" || c === '"') {
+      // E'...' strings take backslash escapes.
+      const backslash = c === "'" && /[eE]/.test(text[i - 1] ?? "") && !/[\w$]/.test(text[i - 2] ?? "");
+      for (i++; i < text.length; i++) {
+        if (backslash && text[i] === "\\") { i++; continue; }
+        if (text[i] === c) {
+          if (text[i + 1] !== c) break;
+          i++;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (c === "-" && text[i + 1] === "-") {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (c === "$" && !/[\w$]/.test(text[i - 1] ?? "")) {
+      const ahead = text.slice(i, i + 64);
+      const param = /^\$(\d+)/.exec(ahead);
+      if (param) {
+        const k = Number(param[1]) - 1;
+        if (k < 0 || k >= values.length) throw new Error(`db.batch: no value for $${param[1]}`);
+        out += text.slice(last, i) + sqlLiteral(values[k]);
+        i += param[0].length;
+        last = i;
+        continue;
+      }
+      const tag = /^\$(?:[A-Za-z_]\w*)?\$/.exec(ahead);
+      if (tag) {
+        const end = text.indexOf(tag[0], i + tag[0].length);
+        i = end < 0 ? text.length : end + tag[0].length;
+        continue;
+      }
+    }
+    i++;
+  }
+  return out + text.slice(last);
+}
+
+/**
+ * A parameter value as an SQL literal of unknown type, which Postgres resolves from its use as it does an untyped parameter:
+ * the text pg would send for it, quoted (E'' when it holds a backslash, whatever standard_conforming_strings says).
+ */
+function sqlLiteral(v: unknown): string {
+  if (v === null || v === undefined) return "NULL";
+  let text: string;
+  if (typeof v === "string") {
+    if (v.includes("\0")) throw new Error("db.batch: a string with a NUL character cannot be inlined (Postgres text holds none)");
+    text = v;
+  }
+  else if (typeof v === "number" || typeof v === "bigint" || typeof v === "boolean") text = String(v);
+  else if (v instanceof Uint8Array) text = `\\x${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("hex")}`;
+  // pg writes a Date in the process's time zone and an array as a Postgres array; the code passes neither.
+  else if (typeof v === "object" && !(v instanceof Date) && !Array.isArray(v)) text = JSON.stringify(v);
+  else throw new Error(`db.batch: a parameter of type ${Object.prototype.toString.call(v)} cannot be inlined`);
+  return text.includes("\\") ? ` E'${text.replaceAll("\\", "\\\\").replaceAll("'", "''")}'` : `'${text.replaceAll("'", "''")}'`;
+}
+
+/** What a batch statement returned: changes counted for row writes only, as Kysely counts them. */
+const batchResult = (r: Pg.QueryResult): BatchResult => ({
+  rows: (r.rows ?? []) as Row[],
+  changes: r.command === "INSERT" || r.command === "UPDATE" || r.command === "DELETE" || r.command === "MERGE" ? Number(r.rowCount ?? 0) : 0,
+});
+
+/** Ms since the server received the batch: after its locks, and after its statements (Tx.lockWaitMs, Tx.holdMs). */
+const BATCH_CLOCK = "SELECT (extract(epoch FROM clock_timestamp() - statement_timestamp()) * 1000)::float8 AS ms";
+
 /**
  * Ends `client` once a round trip fails because its connection broke, so the pool drops it at its release instead of handing
  * it out again: a session the server ended (57P01) can still look usable until its socket closes.
@@ -258,7 +413,7 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
       if (!observed) return r;
       // A script with several statements answers with one result per statement.
       const rows = (Array.isArray(r) ? r : [r]).flatMap((x) => x.rows ?? []);
-      ctx.emit({ kind: "query", sql: text, rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
+      ctx.emit({ kind: "query", sql: observedText(text), rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
       return r;
     }, (e: unknown) => {
       if (m) m.ms += performance.now() - t0;
@@ -313,6 +468,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     answerWithin(client, answerMs);
     observeClient(client, ctx);
     dropWhenLost(client);
+    // Outermost, so the meter and observers see a batch's own results.
+    batchResults(client);
     // The pool listens only while a connection is idle. One the server ends while it is checked out (an idle transaction
     // past its limit, a terminated backend) must not crash the process: its next statement fails, and the pool drops it.
     client.on("error", () => {});
@@ -327,12 +484,47 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // A fenced process (src/db/fence.ts) checks its epoch after the writer lock: the check sees every write committed before
-  // it. So it takes the writer lock under a named lock too, first, as every holder of both takes them.
+  // Locks are taken in one order: domains, writer, named, fence, streams. A write takes the writer lock exclusive unless it
+  // names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in
+  // a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
+  // classes are all enabled (`tx.shared`) takes it shared: first its domains' locks, in their one order (src/db/domains.ts),
+  // so its wait for a domain holds no writer lock and keeps no exclusive writer waiting, nor the shared requests queued
+  // behind one; then the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock waits for a
+  // domain lock (a nested write under other domains throws or runs again under the writer lock exclusive), so no cycle forms;
+  // every writer takes stream locks after the writer lock (Db.lockStreams). It is all one round trip, whose statements the
+  // server runs in this order. A fenced process (src/db/fence.ts) checks its epoch under its fence lock.
   const beginWrite = (tx: Tx | undefined) => {
     const fence = fenceSql();
-    const locks = [...(!tx?.lock || fence ? [`SELECT pg_advisory_xact_lock(${WRITER_LOCK})`] : []), ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : [])];
-    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}; ${locks.join("; ")}${fence}`;
+    if (tx?.shared && tx.locks) {
+      const locks = domainLocks(tx.locks);
+      const sql = (ls: typeof locks) => domainLockSql(ls).map((l) => `; ${l}`).join("");
+      const domains = sql(locks.filter((l) => l.cls !== "stream")), streams = sql(locks.filter((l) => l.cls === "stream"));
+      return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${domains}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${streams}`;
+    }
+    const writer = `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`;
+    const locks = [
+      ...(!tx?.lock && !tx?.rows ? [writer] : tx?.rows || fence ? [ROWS_GATE] : []),
+      ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : []),
+    ];
+    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${locks.map((l) => `; ${l}`).join("")}${fence}`;
+  };
+  /**
+   * The domain classes `writer_lock_domains` enables, as this process last read it: read again on the transaction's own
+   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read counts
+   * as none enabled (the writer lock exclusive) and is tried again at the next declared write.
+   */
+  let domainSetting: { at: number; generation: number; classes: ReadonlySet<DomainClass> } | undefined;
+  const enabledClasses = async (conn: K.DatabaseConnection): Promise<ReadonlySet<DomainClass>> => {
+    const now = performance.now();
+    const generation = domainSettingGeneration();
+    if (domainSetting && domainSetting.generation === generation && now - domainSetting.at < DOMAINS_TTL_MS) return domainSetting.classes;
+    try {
+      const r = await conn.executeQuery<{ value: string | null }>(raw(`SELECT value FROM settings WHERE key = ${quoteLiteral(DOMAINS_SETTING)}`));
+      domainSetting = { at: now, generation, classes: parseDomainClasses(r.rows[0]?.value) };
+      return domainSetting.classes;
+    } catch {
+      return new Set();
+    }
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
   const inTransaction = new WeakSet<K.DatabaseConnection>();
@@ -356,12 +548,15 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     const run = conn.executeQuery.bind(conn);
     conn.executeQuery = async <R>(q: K.CompiledQuery): Promise<K.QueryResult<R>> => {
       const inTx = inTransaction.has(conn);
+      const tx = ctx.tx();
+      if (inTx && tx?.committed && tx.conn === conn) throw new Error("db: a statement after its transaction's batch committed it");
       if (inTx || !writesRows(q.sql) || (opts.rowWrites && !fenceSql())) {
         try {
           return await run<R>(q);
         } catch (e) {
           // Kysely refuses a discarded connection itself, before the client sees the statement.
           markBroken(e);
+          if (inTx && isConflict(e)) { const tx = ctx.tx(); if (tx && tx.conflict === undefined) tx.conflict = e; }
           // A lone write in autocommit may have committed before the connection broke. Transaction control is never run
           // again: Kysely's ROLLBACK after a failed COMMIT comes once the connection has left `inTransaction`, and running its
           // transaction again would run the callback twice.
@@ -401,10 +596,16 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     override async beginTransaction(conn: K.DatabaseConnection, settings: K.TransactionSettings): Promise<void> {
       const tx = ctx.tx();
       if (tx) tx.conn = conn;
+      if (tx?.mode === "write" && tx.locks?.length && settings.accessMode !== "read only") {
+        const enabled = await enabledClasses(conn);
+        tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
+      }
       inTransaction.add(conn);
       const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : beginWrite(tx);
       try {
+        const sent = performance.now();
         await conn.executeQuery(raw(text));
+        if (tx?.mode === "write") tx.lockWaitMs = performance.now() - sent;
       } catch (e) {
         // Kysely rolls back only a transaction that began; a failed lock wait leaves this one open on the connection.
         await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]).catch(() => undefined);
@@ -414,12 +615,13 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       }
     }
 
+    // A batch with `commit` sent the COMMIT already (Tx.committed); a rollback after it has nothing left to undo.
     override async commitTransaction(conn: K.DatabaseConnection): Promise<void> {
-      try { await super.commitTransaction(conn); } finally { inTransaction.delete(conn); }
+      try { if (!ctx.tx()?.committed) await super.commitTransaction(conn); } finally { inTransaction.delete(conn); }
     }
 
     override async rollbackTransaction(conn: K.DatabaseConnection): Promise<void> {
-      try { await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]); } finally { inTransaction.delete(conn); }
+      try { if (!ctx.tx()?.committed) await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]); } finally { inTransaction.delete(conn); }
     }
   }
 
@@ -456,11 +658,16 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const engine: Engine = {
     dialect: "postgres",
     kysely,
-    listener: () => pgListener(pg, url),
+    // A job process the runner started listens through the runner (src/db/ipc-listener.ts).
+    listener: () => (listensViaParent() ? parentListener(() => pgListener(pg, url)) : pgListener(pg, url)),
+    loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
-      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE).
-      const wait = Math.max(1, Math.floor(waitMs));
+      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE). A worker process runs many
+      // jobs, so its lock connections are capped (EXCLUSIVE_AT_ONCE); the wait for a turn counts toward `waitMs`.
+      const t0 = Date.now();
+      const turn = opts.role === "worker" ? await lockTurns.take(waitMs) : () => {};
+      const wait = Math.max(1, Math.floor(waitMs - (Date.now() - t0)));
       const c = new pg.Client({ connectionString: pgConnectionString(url), application_name: "autocraft-lock", keepAlive: true, keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS, connectionTimeoutMillis: 10_000, query_timeout: wait + 5_000 });
       let held = false;
       c.on("error", () => (held = false));
@@ -477,9 +684,10 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         held = true;
       } catch (e) {
         await end();
+        turn();
         throw e;
       }
-      return { release: end, held: () => held };
+      return { release: async () => { await end(); turn(); }, held: () => held };
     },
     exec: async (op: Op, text: string, args: Args, tx: Tx | undefined) => {
       const { text: q, values } = bindParams(parse(text), args, (i) => `$${i + 1}`);
@@ -489,6 +697,50 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       return withoutInsertId(Number(r.numAffectedRows ?? 0n));
     },
     script: async (text, tx) => void (await on(tx, (conn) => conn.executeQuery(raw(rewriteScriptForPostgres(text, opts.scope))))),
+    // One simple-query message: a failed statement skips the rest, COMMIT included, and leaves an open transaction aborted.
+    batch: async (statements, tx, o) => {
+      const body = statements.map((c) => inlineParams(c.sql, c.parameters));
+      // Observers see the statements with their parameters, not their values (showBatchAs).
+      const send = async (conn: K.DatabaseConnection, parts: readonly string[]): Promise<Pg.QueryResult[]> => {
+        const text = BATCH_MARK + parts.join(";\n");
+        let i = 0;
+        const done = showBatchAs(text, BATCH_MARK + parts.map((p) => (p === body[i] ? statements[i++]!.sql : p)).join(";\n"));
+        try {
+          return (await conn.executeQuery(raw(text))).rows as unknown as Pg.QueryResult[];
+        } finally {
+          done();
+        }
+      };
+      if (tx.state === "open") {
+        if (!tx.conn) throw new Error("db: transaction has no connection");
+        const all = await send(tx.conn, o.commit ? [...body, "COMMIT"] : body);
+        if (o.commit) tx.committed = true;
+        return all.slice(0, statements.length).map(batchResult);
+      }
+      return await on(undefined, async (conn) => {
+        if (tx.locks?.length) {
+          const enabled = await enabledClasses(conn);
+          tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
+        }
+        tx.conn = conn;
+        inTransaction.add(conn);
+        try {
+          const all = await send(conn, [beginWrite(tx), BATCH_CLOCK, ...body, BATCH_CLOCK, "COMMIT"]);
+          // BEGIN's text holds several statements: the batch's own results are counted from the end.
+          const end = all.length - 2, start = end - statements.length;
+          const ms = (r: Pg.QueryResult | undefined): number => Number((r?.rows[0] as { ms?: unknown } | undefined)?.ms ?? 0);
+          tx.lockWaitMs = ms(all[start - 1]);
+          tx.holdMs = Math.max(0, ms(all[end]) - tx.lockWaitMs);
+          tx.committed = true;
+          return all.slice(start, end).map(batchResult);
+        } catch (e) {
+          await conn.executeQuery(raw("ROLLBACK")).catch(() => undefined);
+          throw safeIf(e, neverSent(e));
+        } finally {
+          inTransaction.delete(conn);
+        }
+      });
+    },
     // Each read becomes `(select coalesce(json_agg(agg), '[]') from (<read>) as agg) AS qN`, as Kysely's jsonArrayFrom
     // helper writes it; the compiler puts the parentheses around a SELECT inside raw SQL. CTEs the reads share head the statement.
     fuse: (kysely, nodes) => {
@@ -565,8 +817,6 @@ export function hoistShared(nodes: readonly K.OperationNode[]): { shared: K.With
   return { shared: hoisted.size ? ({ kind: "WithNode", expressions: [...hoisted.values()] } as K.WithNode) : undefined, reads };
 }
 
-/** Channel names a handle may listen on: plain lower-case identifiers, so LISTEN needs no quoting. */
-const CHANNEL = /^[a-z][a-z0-9_]{0,62}$/;
 const RECONNECT_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const LISTEN_CONNECT_MS = 5_000;
 
@@ -579,8 +829,15 @@ const LISTEN_CONNECT_MS = 5_000;
  */
 export function pgListener(pg: typeof Pg.default, url: string): Listener {
   const fns = new Map<string, Set<(payload: string | null) => void>>();
+  /** ListenOptions.onListening of the subscriptions, per channel. */
+  const watchers = new Map<string, Set<(on: boolean) => void>>();
   /** Channels whose LISTEN went through on `client`. */
   const active = new Set<string>();
+  const changed = (channel: string, on: boolean): void => {
+    for (const w of watchers.get(channel) ?? []) {
+      try { w(on); } catch (e) { console.warn(`db: listening watcher of ${channel} failed: ${(e as Error).message}`); }
+    }
+  };
   let client: Pg.Client | null = null;
   let connecting: Promise<Pg.Client | null> | null = null;
   let closed = false, failures = 0, warned = false;
@@ -603,7 +860,9 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
   const lost = (c: Pg.Client, why: string): void => {
     if (client !== c) return;
     client = null;
+    const was = [...active];
     active.clear();
+    for (const ch of was) changed(ch, false);
     c.removeAllListeners("notification");
     void c.end().catch(() => undefined);
     if (!warned) console.warn(`db: listening connection lost (${why}); reconnecting`);
@@ -621,7 +880,10 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       if (active.has(ch)) continue;
       try {
         await c.query(`LISTEN ${ch}`);
-        if (client === c && fns.has(ch)) active.add(ch);
+        if (client === c && fns.has(ch) && !active.has(ch)) {
+          active.add(ch);
+          changed(ch, true);
+        }
       } catch (e) {
         lost(c, (e as Error).message);
         return;
@@ -668,6 +930,12 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       let set = fns.get(channel);
       if (!set) fns.set(channel, set = new Set());
       set.add(fn);
+      const watch = o?.onListening;
+      if (watch) {
+        let ws = watchers.get(channel);
+        if (!ws) watchers.set(channel, ws = new Set());
+        ws.add(watch);
+      }
       const waiting = !o?.background;
       if (waiting) waits++;
       hold();
@@ -677,10 +945,12 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
         listening: () => client !== null && active.has(channel),
         off: () => {
           if (!set.delete(fn)) return;
+          if (watch) watchers.get(channel)?.delete(watch);
           if (waiting) waits--;
           hold();
           if (set.size || fns.get(channel) !== set) return;
           fns.delete(channel);
+          watchers.delete(channel);
           active.delete(channel);
           if (client) void client.query(`UNLISTEN ${channel}`).catch(() => undefined);
         },
@@ -690,6 +960,7 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       closed = true;
       clearTimeout(retry);
       fns.clear();
+      watchers.clear();
       active.clear();
       const c = client ?? await connecting;
       client = null;

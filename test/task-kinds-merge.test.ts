@@ -69,6 +69,7 @@ function gateSeams(checked: GateInput[], pushed: GateInput[], tree: TreeReader):
     pushCheck: async (i) => { checked.push(i); return []; },
     push: async (i) => { pushed.push(i); return { ok: true, head: i.commit }; },
     licences: async () => new Map(),
+    npmLicences: async () => new Map(),
   };
 }
 
@@ -381,12 +382,12 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
         tries: await triesAt(db, item, head, row.triesSince),
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, behind: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, place: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } satisfies Facts;
     },
   };
@@ -407,6 +408,70 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
     assert.equal(await openQuestion(db, pr), null, "a conflict is no question for a person");
     assert.equal(tasks.filter((t) => t.kind === "update").length, 1, "the update is not tried again");
     assert.ok(tasks.some((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running")), "a conflict task starts");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a queued PR the train finds not merging onto a car's base gets one conflict task onto that base, and goes back to the queue once resolved", async () => {
+  const db = await connectDb(":memory:");
+  const T0 = "2026-11-29T10:00:00.000Z";
+  const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
+  const pr: ItemKey = { repo: "org/app", number: 2 };
+  const head = "h1", base = "c".repeat(40);
+  let resolution: { commit: string; base: string; at: string } | null = null;
+  const route = { first: null, ready: true };
+  const deps: Partial<ReduceDeps> = {
+    itemKindOf: async () => "pr",
+    emit: async () => {},
+    loadFacts: async (db, item, now) => {
+      const row = await loadItemRow(db, item);
+      if (!row) return null;
+      const tasks = await tasksOf(db, item);
+      const live = tasks.filter((t) => t.state === "queued" || t.state === "running");
+      const pushing = live.find((t) => t.pushes);
+      const r = row.mergeRefused?.head === head ? row.mergeRefused : null;
+      return {
+        kind: "pr", item, row, now, question: await openQuestion(db, item),
+        live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
+        tries: await triesAt(db, item, head, row.triesSince),
+        runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
+        pods: { workspace: true, build: true }, paused: {}, infra: {},
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        landing: resolution ? { to: "own-side", why: null, resolution } : { to: "branch", why: null, resolution: null },
+        redMain: null,
+        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+        review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
+        merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: r, approverCanWrite: true, humanRule: null, ejected: null },
+      } satisfies Facts;
+    },
+  };
+  try {
+    await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+    const review = await insertTask(db, { item: pr, kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: head }, at(1));
+    for (const t of await tasksOf(db, pr)) if (t.id !== review.id) await moveTask(db, t.id, ["queued", "running"], { state: "cancelled", at: at(1) });
+    await moveTask(db, review.id, ["queued"], { state: "done", at: at(1), outcome: "replied", result: { summary: "fine" } });
+    const queued = await recheckItem(db, pr, at(2), "recheck", { deps });
+    assert.equal(queued.next.type, "merge", "green and covered: the PR waits in the merge queue");
+
+    const needs = { item: pr, at: at(3), kind: "merge-event" as const, event: { kind: "needs-resolution" as const, item: pr, head, base } };
+    const r = await reduceItem(db, needs, deps);
+    assert.ok(r.next.type === "start-task" && r.next.task.kind === "conflict", r.next.why);
+    assert.equal(r.next.task.trigger.batchResolve, true);
+    assert.equal(r.next.task.trigger.base, base, "the resolution is made onto the car's base");
+    assert.equal((await loadItemRow(db, pr))?.mergeQueued, null, "out of the queue while it is resolved");
+    // The train tells it again while the conflict task runs: still one conflict task.
+    await reduceItem(db, { ...needs, at: at(4) }, deps);
+    await recheckItem(db, pr, at(5), "recheck", { deps });
+    assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 1);
+
+    // The resolution onto that base is made: back to the queue, with no second conflict task.
+    const conflict = (await tasksOf(db, pr)).find((t) => t.kind === "conflict")!;
+    await moveTask(db, conflict.id, ["queued", "running"], { state: "done", at: at(6), outcome: "pushed", result: { summary: "resolved" } });
+    resolution = { commit: "r".repeat(40), base, at: at(6) };
+    const back = await recheckItem(db, pr, at(7), "recheck", { deps });
+    assert.equal(back.next.type, "merge", back.next.why);
+    assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 1);
   } finally {
     await db.close();
   }

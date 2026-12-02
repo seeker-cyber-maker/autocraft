@@ -63,7 +63,7 @@ test("a deletion request by the sender's Discord id removes their keyed hash fro
   await coreRows(w.db);
   const keys = new DiscordKeys("k".repeat(40));
   const author = keys.hash("author", "4242");
-  const readers = { choose: async () => null, translate: async () => ({ command: "hold", confidence: 0.9 }), score: async () => 0.97 };
+  const readers = { choose: async () => null, translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "hold" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   const store: Partial<RequestStore> = { refusal: async () => null, talk: async () => ({ state: "own", changes: true }) };
   const r = await request(w.db, { actor: { login: "op", githubId: null }, on: null, items: [ITEM, { repo: "app", number: 2 }], text: "please park both of these for now", via: "discord", replyTo: "discord:1/2/3", replyAuthor: author },
     { replyLater: true, refuseWithoutRunner: true, readers, store, now: () => SENT });

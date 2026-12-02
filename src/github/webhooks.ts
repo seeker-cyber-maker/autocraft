@@ -1,7 +1,7 @@
 // GitHub App webhooks. A delivery is verified, reduced to the repo and item number it names, and queued; the
 // runner re-reads those items from GitHub. Every verified delivery also marks the webhooks as working (sync_state.webhook_at), which
 // lets the sync poll only as a backstop (src/mirror.ts pollReason). A push or completed check suite on a default branch makes the
-// default-branch CI poll due. A new comment addressed to the app with a command (src/github/commands.ts) also
+// default-branch CI poll due, and a push there wakes the repo's merge pass. A new comment addressed to the app with a command (src/github/commands.ts) also
 // queues that command, with the commenter and the comment's id. An installation delivery is checked against the allowed
 // owners (src/github/allowed-owners.ts). Nothing else in the payload is stored, and none of it reaches a prompt.
 import { createHmac } from "node:crypto";
@@ -12,7 +12,9 @@ import { ensureOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { clearRunDenials } from "../data/merge/index.ts";
+import { activeBatchRepos, clearRunDenials } from "../data/merge/index.ts";
+import { mergeQueueRepos } from "../data/item/index.ts";
+import { enqueueJobs } from "../data/jobs/index.ts";
 
 export const WEBHOOK_PATH = "/webhooks/github";
 export const WEBHOOK_BODY_LIMIT = 1024 * 1024;
@@ -111,6 +113,24 @@ export function resetDeliveryNote(): void {
 
 const isoS = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 
+/** Who the item core's jobs are requested by (src/runner/core-schedule.ts CORE_USER). */
+const CORE_USER = "core";
+
+/**
+ * A push to the default branch of a repo with a merge queue or cars in flight: an `effects` job now, so its merge pass sees the new
+ * head (an outside push rebuilds the train on it, the train's own landing is confirmed) without waiting for the queue poll. A job
+ * already queued takes it. A failure is logged; the queue poll is the backstop.
+ */
+async function wakeMergePass(db: Db, repo: string): Promise<void> {
+  try {
+    const [queued, cars] = await Promise.all([mergeQueueRepos(db), activeBatchRepos(db)]);
+    if (!queued.includes(repo) && !cars.includes(repo)) return;
+    await enqueueJobs(db, [{ step: "effects", params: {}, repo: null, by: CORE_USER }]);
+  } catch (e) {
+    console.log(`webhook push in ${repo}: merge pass not woken: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
+}
+
 /** Queues the items one delivery names, one row per item, and a command to the app (`appSlug`) in a new comment. Returns how many items were queued. */
 export async function queueDelivery(db: Db, event: string, payload: unknown, now: Date = new Date(), appSlug?: string | null): Promise<number> {
   const p = obj(payload);
@@ -123,6 +143,7 @@ export async function queueDelivery(db: Db, event: string, payload: unknown, now
     console.log(`webhook command in ${repo}: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
   if (touchesDefaultBranch(event, p)) await saveSyncState(db, { main_ci_polled_at: null });
+  if (event === "push" && touchesDefaultBranch(event, p)) await wakeMergePass(db, repo);
   const numbers = await itemNumbers(db, repo, event, p);
   if (!numbers.length) return 0;
   const at = isoS(now);

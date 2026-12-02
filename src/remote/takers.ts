@@ -1,5 +1,5 @@
 // Takers in the user-local model queue: whether some Task Runner may take calls on a repo now, and what happens when none
-// can. A taker is a fresh, ready Task Runner (helpers.ts) of a user who is not cooled off (cooloff.ts) and who may take the
+// can. A taker is a fresh, ready Task Runner (helpers.ts) that is not cooled off (cooloff.ts) of a user who may take the
 // call (runnerTakes: role rules, write permission by the room's rule roomCanWrite, My repos narrowed by the runner's own
 // list), busy or not. A Manual only user's runner (manual-only.ts) is no taker for automatic work, which it never claims: only
 // for the calls it claims (work its user started or approved, calls bound to its user, follow-ups and picks). For work
@@ -13,7 +13,7 @@ import { NO_TAKER_PREFIX } from "./calls.ts";
 import { t, tk } from "../i18n/index.ts";
 import { orderedOf, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
-import { heldForOwner, STARTED_HOLD_MS, startedOf, type OwnerRole } from "./started.ts";
+import { startedOf, type OwnerRole } from "./started.ts";
 import { acceptedModels } from "./mode.ts";
 import type { Tier } from "./protocol.ts";
 import { roleFits, runnerTakes } from "./rules.ts";
@@ -44,6 +44,8 @@ export type TakerCall = {
   tier?: Tier;
   /** For a bound call: the runner credential whose model declined it, which is no taker for it. */
   refusedToken?: number | null;
+  /** An unbound call's fallback login (NewCall.fallbackLogin): their runners count as for their started work (StartedCalls.waitersFor). */
+  fallbackLogin?: string | null;
 };
 
 /**
@@ -107,7 +109,7 @@ export function waitingOnIn(v: RemoteView, c: TakerCall): RunnerWait[] {
 export function runnerHoldOf(v: RemoteView, login: string): RunnerWait {
   const key = login.toLowerCase(), nowMs = v.now;
   const fresh = v.snapshot.runners.filter((r) => r.login.toLowerCase() === key && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
-  const hold: RunnerHold = !fresh.length ? "offline" : fresh.some((r) => r.readiness === "quota-held") ? "usage-limit" : v.snapshot.cooled.has(key) || fresh.some((r) => r.readiness === "cooled-off") ? "cooling-off" : "not-ready";
+  const hold: RunnerHold = !fresh.length ? "offline" : fresh.some((r) => r.readiness === "quota-held") ? "usage-limit" : fresh.some((r) => v.snapshot.cooled.has(r.tokenId) || r.readiness === "cooled-off") ? "cooling-off" : "not-ready";
   const ends = hold === "usage-limit" ? fresh.flatMap((r) => (r.readiness === "quota-held" && r.until !== null && Date.parse(r.until) > nowMs ? [Date.parse(r.until)] : [])) : [];
   return { login: key, hold, until: ends.length ? Math.min(...ends) : null };
 }
@@ -183,7 +185,7 @@ export function tierTaker(v: RemoteView, c: TakerCall & { tier: Tier }, exceptTo
   const canWrite = canWriteOf(v.snapshot), s = startedOf(v);
   const logins = c.forLogin ? new Set([c.forLogin.toLowerCase()]) : null;
   // An unbound call also runs on a runner of the people whose started work it is, whatever their My repos, tasks or Manual only.
-  const owners = logins ? null : s.ownersFor({ repos: c.repos, ...(c.refs && { refs: c.refs }), ...(c.step !== undefined && { step: c.step }), tier: c.tier });
+  const owners = logins ? null : s.ownersFor({ repos: c.repos, ...(c.refs && { refs: c.refs }), ...(c.step !== undefined && { step: c.step }), tier: c.tier, fallbackLogin: c.fallbackLogin ?? null });
   const asPerson = (r: Runner): boolean => roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
   return takersIn(v).some((r) => r.tokenId !== exceptToken && r.tiers.has(c.tier) && (logins
     ? logins.has(r.login.toLowerCase()) && asPerson(r)
@@ -235,12 +237,14 @@ export async function ownTaker(db: Db, login: string, c: { prompt_id: string; re
 }
 
 /**
- * Whether a fresh, ready Task Runner whose user keeps Interactive slots, with a model of `tier`, may take an interactive call on
- * `repos` now (role rules and write permission); its slots may all be taken, so the call may still wait for one.
+ * Whether an interactive call whose fallback is `login` (NewCall.fallbackLogin) has a taker now: a fresh, ready Task Runner of another
+ * user who keeps Interactive slots, offers `tier` and whose settings take the call as automatic work (src/remote/calls.ts claimOrder;
+ * its slots may all be taken, so the call may still wait for one), or one of `login`'s own runners (ownTaker).
  */
-export async function interactiveTaker(db: Db, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
-  const v = await loadView(db, nowMs), canWrite = canWriteOf(v.snapshot);
-  return takersIn(v).some((r) => slotsOf(settingsOf(v.snapshot, r.login).interactiveSlots, r.role) > 0 && r.tiers.has(c.tier) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
+export async function interactiveTaker(db: Db, login: string, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
+  const v = await loadView(db, nowMs), canWrite = canWriteOf(v.snapshot), self = login.toLowerCase();
+  return takersIn(v).some((r) => r.login.toLowerCase() !== self && slotsOf(settingsOf(v.snapshot, r.login), r.role) > 0 && !r.manual && r.tiers.has(c.tier) && runnerTakes(r, c, canWrite))
+    || takerTestIn(v)({ ...c, forLogin: login });
 }
 
 /** The error of a call withdrawn because the only Task Runners that would take it are on Manual only, which take no automatic work. */
@@ -277,7 +281,7 @@ export async function noTakerFor(db: Db, repo: string, step: string, nowMs: numb
 /**
  * One maintenance pass at `nowMs`. Each pipeline-on repo with no taker whose user takes some task keeps the time it was first seen so
  * (remote_no_taker); one with a taker loses it. Each queued call with a live caller that is no follow-up, has no pick
- * that counts and is not held for the user who started its work (started.ts) gets the same mark (no_taker_since), and is withdrawn once
+ * that counts gets the same mark (no_taker_since), and is withdrawn once
  * the mark is NO_TAKER_MS old. Before that, queued calls whose items all merged or closed are withdrawn (withdrawGoneCalls), so one the sync
  * did not see close (queued before that rule, say) ends here; their jobs skip the item. One statement, one read wave and one write transaction.
  * Then `stalled` gets the calls that cannot run now (StalledHook). Returns the
@@ -287,12 +291,12 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const gone = (await withdrawGoneCalls(db, nowMs)).length;
   const [st, accepted] = await db.together(() => Promise.all([loadSweepState(db, nowMs), acceptedModels(db)]));
   const v: RemoteView = { now: nowMs, snapshot: st.snapshot, accepted };
-  const takes = takerTestIn(v), started = startedOf(v), pickers = pickerLoginsOf(st.snapshot, nowMs);
+  const takes = takerTestIn(v), pickers = pickerLoginsOf(st.snapshot, nowMs);
   const untaken = st.pipelineRepos.filter((repo) => !takes({ prompt_id: "", repos: [repo], someTask: true }));
   const plan = { insertRepos: untaken, deleteRepos: [...st.noTakerRepos.keys()].filter((r) => !untaken.includes(r)), mark: [] as number[], clear: [] as number[], withdraw: [] as { id: number; reason: string }[] };
   for (const c of orderedOf(st.queue, nowMs).all) {
     const since = st.marked.get(c.id);
-    const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || heldForOwner(started, c, null, nowMs) || pickCounts(c, nowMs, (who) => pickers.has(who));
+    const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who));
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);
@@ -301,12 +305,12 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const withdrawn = await saveTakerSweep(db, plan, nowMs);
   if (o.stalled) {
     const cleared = new Set(plan.clear), marking = new Set(plan.mark);
-    // Without a taker (a bound call only when it is an item workflow's implementation, whose people are told); or started work past its
-    // owners' hold that waits for their runners, none of which can claim it (waitingOnIn).
+    // Without a taker (a bound call only when it is an item workflow's implementation, whose people are told); or started work that
+    // waits for its people's runners, none of which can claim it (waitingOnIn).
     const untaken = (c: Cand): boolean => !cleared.has(c.id) && (st.marked.has(c.id) || marking.has(c.id));
     const stalled = orderedOf(st.queue, nowMs).all.filter((c) => c.parent_id === null && c.seen_at >= nowMs - CALLER_STALE_MS && (c.forLogin !== null
       ? takeableBound(c.prompt_id) && untaken(c)
-      : untaken(c) || (c.since < nowMs - STARTED_HOLD_MS && waitingOnIn(v, c).length > 0)));
+      : untaken(c) || waitingOnIn(v, c).length > 0));
     if (stalled.length) await o.stalled(v, stalled);
   }
   return gone + withdrawn;
@@ -314,7 +318,7 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
 
 /**
  * What the sweep hands on: queued calls with a live caller that have no taker (marked or withdrawn this pass, or marked before), and calls
- * of started work queued longer than STARTED_HOLD_MS that wait only for their people's runners, none of which can claim now. Of the bound
+ * of started work that wait only for their people's runners, none of which can claim now. Of the bound
  * calls only an item workflow's implementation calls with no taker; follow-ups are left out.
  */
 export type StalledHook = (v: RemoteView, calls: readonly Cand[]) => Promise<void>;

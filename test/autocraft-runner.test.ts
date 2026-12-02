@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as helper from "../worker/autocraft.mjs";
 import type * as H from "../worker/autocraft.mjs";
 import * as protocol from "../src/remote/protocol.ts";
@@ -242,6 +243,35 @@ test("the macOS profile denies by default, names the secrets before the narrow a
   assert.throws(() => helper.macProfile({ deny: [], dirs: ["relative"] }), /unsafe path/);
 });
 
+test("the macOS profile opens Homebrew OpenSSL's configuration and CA bundle, not the rest of Homebrew's etc", () => {
+  const p = helper.macProfile({ deny: [] });
+  // A rule is a line starting with "(" and the indented lines below it; only allow rules that grant file-read* open a path.
+  const rules: string[] = [];
+  for (const line of p.split("\n")) {
+    if (line.startsWith("(")) rules.push(line);
+    else if (/^\s/.test(line) && rules.length) rules[rules.length - 1] += `\n${line}`;
+  }
+  const allows = rules.filter((r) => /^\(allow\s+[^()]*\bfile-read\*/.test(r));
+  const regexes = allows.flatMap((r) => [...r.matchAll(/\(regex #"([^"]+)"\)/g)].map((m) => new RegExp(m[1]!)));
+  const subpaths = allows.flatMap((r) => [...r.matchAll(/\(subpath "((?:[^"\\]|\\.)*)"\)/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1")));
+  assert.ok(regexes.length > 0 && subpaths.length > 0);
+  const reads = (f: string) => regexes.some((r) => r.test(f)) || subpaths.some((s) => f === s || f.startsWith(`${s}/`));
+  for (const f of ["/opt/homebrew/etc/openssl@4/openssl.cnf", "/opt/homebrew/etc/openssl@3/cert.pem", "/usr/local/etc/openssl@3/certs/a.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"]) assert.ok(reads(f), f);
+  for (const f of ["/opt/homebrew/etc/openssl@4/private/key.pem", "/opt/homebrew/etc/redis.conf", "/opt/homebrew/etc/openssl@4/openssl.cnf.bak/x", "/opt/homebrew/var/db"]) assert.ok(!reads(f), f);
+});
+
+test("Node starts inside the macOS profile (a Homebrew Node reads its OpenSSL configuration at start)", { skip: process.platform !== "darwin" }, () => {
+  const node = realpathSync(process.execPath);
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "sb-node-")));
+  try {
+    writeFileSync(join(dir, "p.sb"), helper.macProfile({ deny: [], files: [node], dirs: [dirname(dirname(node))] }));
+    const r = spawnSync(helper.SANDBOX_EXEC, ["-f", join(dir, "p.sb"), "-D", `ROOT=${dir}`, "-D", `TMP=${dir}`, node, "-e", "0"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } });
+    assert.equal(r.status, 0, r.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a slot holds the call's trees as copies, keeps an unchanged tree, and drops what the next call does not use", async () => {
   const dir = mkdtempSync(join(tmpdir(), "slot-"));
   try {
@@ -374,4 +404,30 @@ test("an open tool call counts as progress up to its own limit and the grace, an
   assert.equal(helper.idleFor(until - 1, 0, [until]), 0, "covered within its limit and the grace");
   assert.ok(helper.idleFor(until + 60_000, 0, [until]) > 0, "idle once the cover ends, while the call is still open");
   assert.ok(helper.idleFor(until + 60_000, until + 30_000, [until]) < helper.idleFor(until + 60_000, 0, [until]), "an output line is progress");
+});
+
+test("the slots run up to Max calls at once, and a lowered limit lets running calls finish before the next claim", async () => {
+  let limit = 3, claims = 0;
+  const ends: (() => void)[] = [];
+  const stop = new AbortController();
+  const slots = helper.runSlots({
+    limit: () => limit, signal: stop.signal,
+    claim: async () => { claims++; return { run: new Promise<void>((r) => ends.push(r)) }; },
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  await settle();
+  assert.equal(claims, 3, "three calls run and no fourth claim goes out");
+  limit = 1;
+  slots.changed();
+  ends.shift()!();
+  await settle();
+  ends.shift()!();
+  await settle();
+  assert.equal(claims, 3, "one call still runs: nothing is claimed at the lowered limit");
+  ends.shift()!();
+  await settle();
+  assert.equal(claims, 4, "under the limit again: the next claim");
+  stop.abort();
+  ends.shift()!();
+  await slots.done;
 });

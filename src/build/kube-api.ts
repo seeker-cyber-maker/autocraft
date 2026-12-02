@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { wsConnect, WsHandshakeError, type WsConn } from "./ws-client.ts";
+import { fakeKubeApi } from "./kube-fake.ts";
 
 export const SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
 
@@ -31,7 +32,7 @@ export type KPod = {
     message?: string;
     /** When the kubelet took the pod; unset while it waits for a node. */
     startTime?: string;
-    conditions?: { type: string; status: string; reason?: string; message?: string }[];
+    conditions?: { type: string; status: string; reason?: string; message?: string; lastTransitionTime?: string }[];
     initContainerStatuses?: ContainerStatus[];
     containerStatuses?: ContainerStatus[];
   };
@@ -78,6 +79,14 @@ export interface CapacityApi {
   listClusterPods(): Promise<KPod[]>;
   /** The namespace's ResourceQuotas. */
   getQuota(ns: string): Promise<KResourceQuota[]>;
+  /** Each node's CPU use in millicores from the metrics API (metrics.k8s.io, metrics-server); absent where no such read exists. */
+  nodeCpuUse?(): Promise<Map<string, number>>;
+}
+
+/** A metrics API CPU quantity (`123456789n`, `1500u`, `250m`, `2`) in millicores, or NaN. */
+export function metricsCpuM(q: string | undefined): number {
+  const m = /^([0-9]+(?:\.[0-9]+)?)(n|u|m)?$/.exec(q ?? "");
+  return m ? Number(m[1]) * { n: 1e-6, u: 1e-3, m: 1, "": 1000 }[m[2] ?? ""]! : NaN;
 }
 
 export interface KubeApi {
@@ -150,8 +159,12 @@ export const passingStatus = (status: number): boolean => status === 0 || status
 
 const enc = encodeURIComponent;
 
-/** The client for the cluster the runner runs in, or null outside a cluster (no KUBERNETES_SERVICE_HOST). */
+/**
+ * The client for the cluster the runner runs in, or null outside a cluster (no KUBERNETES_SERVICE_HOST). With
+ * AUTOCRAFT_KUBE_FAKE (the load test's cluster stand-in), the client of that fake.
+ */
 export function inClusterApi(env: NodeJS.ProcessEnv = process.env, dir = SA_DIR): (KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi) | null {
+  if (env.AUTOCRAFT_KUBE_FAKE) return fakeKubeApi(env.AUTOCRAFT_KUBE_FAKE);
   const host = env.KUBERNETES_SERVICE_HOST;
   if (!host) return null;
   const port = Number(env.KUBERNETES_SERVICE_PORT || 443);
@@ -230,6 +243,10 @@ export function kubeApi(conn: KubeConn | (() => KubeConn)): KubeApi & ConfigMapA
     deletePvc: (ns, name) => call("DELETE", `${pvcs(ns)}/${enc(name)}`).then(() => {}, gone),
     listNodes: async () => (JSON.parse(await call("GET", "/api/v1/nodes")) as { items: KNode[] }).items,
     listClusterPods: async () => (JSON.parse(await call("GET", `/api/v1/pods?fieldSelector=${enc("status.phase!=Succeeded,status.phase!=Failed")}`)) as { items: KPod[] }).items,
+    nodeCpuUse: async () => {
+      const items = (JSON.parse(await call("GET", "/apis/metrics.k8s.io/v1beta1/nodes")) as { items: { metadata: { name: string }; usage?: { cpu?: string } }[] }).items;
+      return new Map(items.flatMap((n) => { const v = metricsCpuM(n.usage?.cpu); return Number.isFinite(v) ? [[n.metadata.name, Math.round(v)] as const] : []; }));
+    },
     getQuota: async (ns) => (JSON.parse(await call("GET", `/api/v1/namespaces/${enc(ns)}/resourcequotas`)) as { items: KResourceQuota[] }).items,
     getNode: (name) => call("GET", `/api/v1/nodes/${enc(name)}`).then((t) => JSON.parse(t) as KNode, (e: unknown) => {
       if (e instanceof KubeError && e.status === 404) return null;

@@ -73,3 +73,16 @@ export async function resolutionBranches(db: Db, item: Key): Promise<{ remote: s
     .where("repo", "=", item.repo).where("number", "=", item.number).where("remote", "is not", null).where("branch", "is not", null), { label: "landing.branches" });
   return rows.map((r) => ({ remote: r.remote!, branch: r.branch! }));
 }
+
+/**
+ * The resolutions at `head`, newest first; with `base`, only those made onto that commit (a merge train car's base). Resolutions with
+ * no commit (the base merged cleanly) are left out: they hold nothing to merge. 1 statement.
+ */
+export async function resolutionsAt(db: Db, item: Key, head: string, base?: string): Promise<(Resolution & { commit: string })[]> {
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("resolutions").selectAll()
+    .where("repo", "=", item.repo).where("number", "=", item.number).where("head", "=", head).where("commit_sha", "is not", null);
+  if (base !== undefined) sel = sel.where("base", "=", base);
+  const rows = await q.all(sel.orderBy("id", "desc"), { label: "landing.resolutions-at" });
+  return rows.map((r) => ({ commit: r.commit_sha!, base: r.base, ...(r.remote ? { remote: r.remote } : {}), ...(r.branch ? { branch: r.branch } : {}), at: r.at }));
+}

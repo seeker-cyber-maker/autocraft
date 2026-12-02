@@ -11,7 +11,7 @@
 // tracked repo whose `repos` row is private or internal is left out.
 import type { Db } from "../db/index.ts";
 import { normalizeRepo } from "../cratemirror/git.ts";
-import { loadMirrorSources, saveMirrorSources, type MirrorSources } from "../data/build/index.ts";
+import { loadMirrorSources, loadRepoToolchains, saveMirrorSources, saveRepoToolchains, type MirrorSources } from "../data/build/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadPinnedTargets, saveRepoDeps } from "../data/deps/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
@@ -26,6 +26,7 @@ import type { Querier } from "../mirror.ts";
 import { perAlias, type Answer, type Field } from "../github/aliased.ts";
 import { MIRROR_ALLOWLIST_CONFIGMAP, MIRROR_ALLOWLIST_DATA_KEY, MIRROR_DERIVED_CONFIGMAP, parseAllowlist } from "./caches.ts";
 import type { ConfigMapApi } from "./kube-api.ts";
+import { detectToolchain, PRESENCE_FILES, TOOLCHAIN_FILES } from "./toolchain-choice.ts";
 
 export { MIRROR_DERIVED_CONFIGMAP };
 /** The runner compares the list with the ConfigMap at most this often. */
@@ -53,15 +54,16 @@ export const visibilityField = (repo: string): Field => {
 };
 
 const BLOB = "__typename ... on Blob { text isTruncated }";
-/** The dependency manifests read with Cargo.lock (src/deps/reader.ts), each under the alias `f<j>`. */
-const OTHER_FILES = DEP_FILES.filter((p) => p !== "Cargo.lock");
+const PRESENT = "__typename ... on Blob { byteSize }";
+/** The dependency manifests (src/deps/reader.ts) and the toolchain files (src/build/toolchain-choice.ts) read with Cargo.lock, each under the alias `f<j>`. */
+const OTHER_FILES = [...new Set([...DEP_FILES, ...TOOLCHAIN_FILES])].filter((p) => p !== "Cargo.lock");
 const fileVar = (j: number): string => `x${String.fromCharCode(97 + j)}`;
 
 /** The Cargo.lock blob of a repo at a commit (`object`), with the other dependency manifests (`f<j>`). */
 export const lockField = (owner: string, name: string, sha: string): Field => ({
   vars: { o: owner, n: name, e: `${sha}:Cargo.lock`, ...Object.fromEntries(OTHER_FILES.map((p, j) => [fileVar(j), `${sha}:${p}`])) },
   decl: `$o: String!, $n: String!, $e: String!${OTHER_FILES.map((_, j) => `, $${fileVar(j)}: String!`).join("")}`,
-  body: `repository(owner: $o, name: $n) { object(expression: $e) { ${BLOB} }${OTHER_FILES.map((_, j) => ` f${j}: object(expression: $${fileVar(j)}) { ${BLOB} }`).join("")} }`,
+  body: `repository(owner: $o, name: $n) { object(expression: $e) { ${BLOB} }${OTHER_FILES.map((_, j) => ` f${j}: object(expression: $${fileVar(j)}) { ${PRESENCE_FILES.includes(OTHER_FILES[j]!) ? PRESENT : BLOB} }`).join("")} }`,
 });
 
 type LockObject = { __typename?: string; text?: string | null; isTruncated?: boolean } | null | undefined;
@@ -78,12 +80,16 @@ function lockSources(a: Answer): { repos: string[] } | { note: string } {
   return { repos: cargoLockGitRepos(obj.text) };
 }
 
-/** The dependency manifests an answer holds, by path; null when the repository could not be read. */
+/** The dependency manifests and toolchain files an answer holds, by path; null when the repository could not be read. */
 export function depFiles(a: Answer): Map<string, string> | null {
   if ("error" in a || !a.node) return null;
   const node = a.node;
   const out = new Map<string, string>();
-  const put = (path: string, o: LockObject): void => { if (o?.__typename === "Blob" && typeof o.text === "string" && !o.isTruncated) out.set(path, o.text); };
+  const put = (path: string, o: LockObject): void => {
+    if (o?.__typename !== "Blob") return;
+    if (PRESENCE_FILES.includes(path)) out.set(path, "");
+    else if (typeof o.text === "string" && !o.isTruncated) out.set(path, o.text);
+  };
   put("Cargo.lock", node.object as LockObject);
   OTHER_FILES.forEach((p, j) => put(p, node[`f${j}`] as LockObject));
   return out;
@@ -115,15 +121,18 @@ async function publicRepos(db: Db, client: Querier, repos: string[]): Promise<Se
   return out;
 }
 
-/** Reads the Cargo.lock of every head whose sha differs from the one its stored sources were read at, and stores the public git sources it names. Returns the repos read. */
+/**
+ * Reads the Cargo.lock of every head whose sha differs from the one its stored sources (or its stored toolchain) were read at,
+ * and stores the public git sources it names, the dependency map and the toolchain its root files ask for. Returns the repos read.
+ */
 export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[], log: (line: string) => void = () => {}, now: () => number = Date.now): Promise<number> {
   if (!heads.length) return 0;
-  const [stored, rows] = await db.together(() => Promise.all([loadMirrorSources(db, heads.map((h) => h.repo)), loadRepos(db, { names: heads.map((h) => h.repo), all: true })]));
+  const [stored, rows, toolchains] = await db.together(() => Promise.all([loadMirrorSources(db, heads.map((h) => h.repo)), loadRepos(db, { names: heads.map((h) => h.repo), all: true }), loadRepoToolchains(db, heads.map((h) => h.repo))]));
   // A repo without a `repos` row has no owner to read its lockfile from.
-  // A head whose dependencies were never read under this code is read once more, and one whose read failed after its backoff.
+  // A head whose dependencies or toolchain were never read under this code is read once more, and one whose read failed after its backoff.
   const at = new Date(now()).toISOString();
   const retry = (s: MirrorSources | undefined): boolean => s?.deps === false && (!s.depsAt || Date.parse(at) - Date.parse(s.depsAt) >= depsBackoffMs(s.depsFails ?? 1));
-  const due = heads.filter((h) => { const s = stored.get(h.repo); return (s?.sha !== h.sha || s.deps === undefined || retry(s)) && rows.has(h.repo); });
+  const due = heads.filter((h) => { const s = stored.get(h.repo); return (s?.sha !== h.sha || s.deps === undefined || retry(s) || (s.deps === true && toolchains.get(h.repo)?.sha !== h.sha)) && rows.has(h.repo); });
   const tracked = due.length ? [...(await loadTrackedRepos(db)).keys()] : [];
   for (let i = 0; i < due.length; i += LOCKS_PER_QUERY) {
     const chunk = due.slice(i, i + LOCKS_PER_QUERY);
@@ -149,8 +158,12 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
     // The tracked repos each default branch depends on, and how (src/deps). A repo that could not be read keeps its last map.
     const slugs = await slugsOf(tracked);
     const deps = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, sha: h.sha, deps: trackedPins(readDeps(files).pins, tracked, (n) => slugs.get(n) ?? null) }] : []));
+    // The toolchain the root files ask for; a repo that could not be read keeps its last read.
+    const reads = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, read: { sha: h.sha, ...detectToolchain(files) } }] : []));
+    for (const r of reads) if (r.read.toolchain !== toolchains.get(r.repo)?.toolchain) log(`toolchain: ${r.repo}@${r.read.sha.slice(0, 8)}: ${r.read.toolchain ?? "none detected"} (${r.read.why})`);
     await saveMirrorSources(db, save);
     await saveRepoDeps(db, deps, at);
+    await saveRepoToolchains(db, reads);
   }
   return due.length;
 }

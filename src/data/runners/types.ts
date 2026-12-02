@@ -22,21 +22,27 @@ export type NewCall = {
   /** Only this user's own Task Runners take the call. */
   forLogin?: string;
   boundSlot?: boolean;
+  /** An unbound call: this user's own Task Runners take it when no shared runner has room (src/remote/calls.ts NewCall.fallbackLogin). */
+  fallbackLogin?: string;
   /** The interactive lane for a call whose prompt does not put it there (CallLane); a follow-up keeps its parent's lane. */
   lane?: CallLane;
+  /** The workspace whose tools the call uses (remote_calls.workspace_id). */
+  workspaceId?: number;
 };
 export type CallSummary = {
   id: number; state: CallState; error: string | null; promptId: string; items: ItemRef[]; userLogin: string | null; ownLane: boolean;
   runId: number | null; since: number; consumedAt: number | null; jobId: number | null;
 };
-/** A queued call as claims read it: items parsed, the repos it names and its authors, plus the fields the queue view shows. */
+/** A queued call as claims read it: items parsed, the repos it names, plus the fields the queue view shows. */
 export type QueuedCall = {
   id: number; promptId: string; promptVersion: string; tier: Tier; step: string; parentId: number | null; stickyLogin: string | null; seenAt: number;
-  timeoutMs: number; refs: ItemRef[]; repos: string[]; authors: ReadonlySet<string>; releasedBy: string | null; releasedAt: number | null; releaseWaitMs: number | null;
-  forLogin: string | null; boundSlot: boolean; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
+  timeoutMs: number; refs: ItemRef[]; repos: string[]; releasedBy: string | null; releasedToken: number | null; releasedAt: number | null; releaseWaitMs: number | null;
+  forLogin: string | null; boundSlot: boolean; fallbackLogin: string | null; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
   askedModel: string; queuedMs: number; queuedSince: number | null; error: string | null; level: number; jobId: number | null; since: number;
   /** Queue class and the call's repo: the inputs of the pure queue order. */
   cls: number; repo: string | null;
+  /** A workspace session's call, which only the claude harness takes (src/remote/calls.ts leaseOne); absent where it was not read. */
+  workspace?: boolean;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -52,7 +58,7 @@ export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSinc
 export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {
-  reserve: Reserve; repos: string[]; maxCalls: number | null; interactiveSlots: number | null; manualOnly: boolean;
+  reserve: Reserve; repos: string[]; interactiveSlots: number | null; manualOnly: boolean;
   skipTasks: string[]; taskItems: "all" | "started" | "mine"; runnerPrivate: boolean;
   /** Fix red main on the user's Task Runners (src/remote/fix-red-main.ts): main-fix calls of `fixRedMainRepos` (empty: every repo), Manual only or not. */
   fixRedMain: boolean; fixRedMainRepos: string[];
@@ -62,10 +68,20 @@ export type RunnerRow = {
   canAgent: boolean; canAnswer: boolean; readiness: Readiness | null; until: string | null; reason: string | null; harness: string | null;
   models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; reportedAt: number | null; slots: number | null; busy: number | null;
   lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null; idleRepos: string[] | null;
-  /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
+  /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (src/remote/view.ts; remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
   loginRenewsAt?: number | null;
+  /** Whether the runner runs an interactive lane, as its last status reported (HelperStatus.interactiveLane); null: not reported. */
+  interactiveLane?: boolean | null;
+  /** The runner's Max calls at once (remote_helpers.max_calls, DEFAULT_MAX_CALLS when unset): the most leases it holds outside the own lane. */
+  maxCalls: number;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
+  /**
+   * Of `leased`, those of background calls: bound to nobody (no for_login, no fallback_login) and off the Interactive slots, such
+   * as classify, duplicates and the self-eval. A person's queued core task is bound past them: its call then ranks ahead of every
+   * such call at the runner's next claim (src/remote/calls.ts claimOrder), so a stream of short background calls cannot hold the slot.
+   */
+  yielding: number;
 };
 /** Rows of the workflow module's started-work load: live workflows and the PR each implement workflow works on. */
 export type StartedWork = {
@@ -80,7 +96,7 @@ export type StartedWork = {
 export type LoginLeases = { leased: number; interactive: number; bound: number; asks: number };
 
 export type RunnerSnapshot = {
-  at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<LowerLogin, { until: string; reason: string }>;
+  at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<number, { until: string; reason: string }>;
   denied: ReadonlySet<string>;
   /** Leases by user outside the own lane (`leased`), of them those of calls bound to the user (`bound`: NewCall.forLogin), and own-lane interactive ones. */
   leasedByLogin: Map<LowerLogin, LoginLeases>; started: StartedWork;
@@ -98,11 +114,15 @@ export type HelperInfo = {
   helperVersion: string | null; createdAt: string; expiresAt: string; canAgent: boolean; canAnswer: boolean; cooledUntil: string | null; cooledReason: string | null;
   /** Calls running now and the last error, as the helper last reported them. */
   busy: number | null; lastError: { text: string; at: string } | null;
+  /** The runner's Max calls at once. */
+  maxCalls: number;
 };
 
 export type ClaimCaller = { tokenId: number; login: string; role: Role; claimId?: string };
 export type ClaimFacts = {
-  role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings; leased: number; interactive: number;
+  role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings;
+  /** The calling runner's Max calls at once, and its leases outside the own lane; the user's interactive-lane leases. */
+  maxCalls: number; leased: number; interactive: number;
   signature: string; orphan: { id: number; runId: number | null; leaseSecretHash: string | null } | null; liveness: { alive: boolean; since: number };
   lost: number[]; gone: number[];
 };
@@ -113,8 +133,8 @@ export type LeaseSource = {
 export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean };
 export type LeaseRequest = {
   id: number; caller: ClaimCaller; claim: LeaseClaim; model: string; now: number;
-  /** Leases the login may hold outside the own lane (null: no limit), and its interactive-lane leases. A lane lease counts toward no limit but its own. */
-  caps: { perLogin: number | null; interactive: number | null };
+  /** Leases the calling runner may hold outside the own lane (null: no limit), and its user's interactive-lane leases. A lane lease counts toward no limit but its own. */
+  caps: { perRunner: number | null; interactive: number | null };
   /** The call is for work the caller started or approved: checked in the lease statement; else the Manual only rules apply. */
   started: boolean;
   /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */
@@ -130,7 +150,7 @@ export type LeaseRequest = {
   live: () => boolean;
 };
 export type Lease = { id: number; secret: string; runId: number | null; bundle: string; attempt: number };
-export type ExpiryResult = { requeued: number[]; failed: number[]; withdrawn: number[]; beaten: string[] };
+export type ExpiryResult = { requeued: number[]; failed: number[]; withdrawn: number[]; beaten: number[] };
 /** A validated reply, its path root already taken off the text and the tool rows; `usage` is the stored usage object. */
 export type ParsedSubmit = {
   reply: string; model: string; usage: unknown; turns: number | null; sessionId: string | null; tools: Omit<ToolRow, "runId">[]; durationMs: number;
@@ -141,16 +161,16 @@ export type RefusalRetry = { token: number } | { tier: Tier; model: string } | n
 
 /**
  * What the pick rules read. `callState` is the call's state (null: no such call); `call` is read whatever its state. `runners` are the
- * user's live Task Runner credentials. `pickerLogins` are the lowercase logins whose picks count now. `cap`: how long a new pick counts, in ms
+ * user's live Task Runner credentials and `cooled` the live cool-offs among them. `pickerLogins` are the lowercase logins whose picks count now. `cap`: how long a new pick counts, in ms
  * (null: until it ends otherwise). `max`: the most live picks one user holds whatever their slots (`PICKS_MAX`).
  */
 export type PickContext = {
-  call: QueuedCall | null; callState: CallState | null; runners: RunnerRow[]; livePicks: number; cooled: { until: string; reason: string } | null;
+  call: QueuedCall | null; callState: CallState | null; runners: RunnerRow[]; livePicks: number; cooled: Map<number, { until: string; reason: string }>;
   pickerLogins: string[]; cap: number | null; max: number;
 };
 /** `limit`: the user already holds `max` live picks; `taken`: another user's pick counts, or the call is no longer queued. */
 export type PickResult = "picked" | "limit" | "taken";
-export type ReadyRunner = { login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string> };
+export type ReadyRunner = { tokenId: number; login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string> };
 export type TakerSweepPlan = { insertRepos: string[]; deleteRepos: string[]; mark: number[]; clear: number[]; withdraw: { id: number; reason: string }[] };
 export type SweepState = { snapshot: RunnerSnapshot; queue: QueueSnapshot; pipelineRepos: string[]; noTakerRepos: Map<string, number>; marked: Map<number, number> };
 /**

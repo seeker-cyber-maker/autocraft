@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_REVIEW_BOTS, withoutBotBlocks } from "./bot-text.ts";
 
 export type Config = { db: string; diffs: string | null };
 export type ToolResult = { text: string; isError?: boolean };
@@ -143,6 +144,12 @@ function search(db: DatabaseSync, a: Record<string, string | number>): ToolResul
   return { text: frame("search results", lines.join("\n")) };
 }
 
+/** The review bot logins the host passes in the environment (the list `reviewBots()` gives); the default list when it is not set. */
+function reviewBotList(): string[] {
+  const list = process.env.ITEM_TOOLS_REVIEW_BOTS?.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  return list ?? DEFAULT_REVIEW_BOTS;
+}
+
 function loadItem(db: DatabaseSync, repo: string, number: number): Item {
   const it = db.prepare("SELECT * FROM items WHERE repo = ? AND number = ?").get(repo, number) as Item | undefined;
   if (!it) throw new BadArgs(`no item ${repo}#${number} in the snapshot`);
@@ -152,8 +159,12 @@ function loadItem(db: DatabaseSync, repo: string, number: number): Item {
 function item(db: DatabaseSync, a: Record<string, string | number>): ToolResult {
   const it = loadItem(db, String(a.repo), Number(a.number));
   const n = Math.min(Number(a.comments ?? 10), 30);
+  // Other review tools' comments are left out, as they are from review prompts.
+  const bots = reviewBotList();
   const rows = db.prepare(`SELECT kind, author, created_at, body, review_state, commit_oid FROM (
-      SELECT * FROM comments WHERE repo = ? AND number = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at`).all(it.repo, it.number, n) as
+      SELECT * FROM comments WHERE repo = ? AND number = ? AND NOT (lower(coalesce(author, '')) LIKE '%[bot]'
+        OR replace(lower(coalesce(author, '')), '[bot]', '') IN (${bots.map(() => "?").join(", ")}))
+      ORDER BY created_at DESC LIMIT ?) ORDER BY created_at`).all(it.repo, it.number, ...bots, n) as
     { kind: string | null; author: string | null; created_at: string | null; body: string | null; review_state: string | null; commit_oid: string | null }[];
   const labels = (() => { try { return (JSON.parse(it.labels ?? "[]") as string[]).join(", "); } catch { return ""; } })();
   const head = [
@@ -169,7 +180,7 @@ function item(db: DatabaseSync, a: Record<string, string | number>): ToolResult 
     ] : []),
     `comments: ${it.comments_count ?? 0} (showing the latest ${rows.length})`,
   ];
-  const parts = [head.join("\n"), `--- body ---\n${cut(it.body, 8000)}`];
+  const parts = [head.join("\n"), `--- body ---\n${cut(withoutBotBlocks(it.body), 8000)}`];
   for (const c of rows) {
     const what = c.kind === "review" ? `review${c.review_state ? ` ${c.review_state.toLowerCase()}` : ""}` : "comment";
     parts.push(`--- ${what} by ${c.author ?? "?"} at ${c.created_at ?? ""}${c.commit_oid ? ` on ${c.commit_oid.slice(0, 8)}` : ""} ---\n${cut(c.body, 2000)}`);

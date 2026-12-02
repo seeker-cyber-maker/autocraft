@@ -1,4 +1,4 @@
-// Help pages: Getting started, Commands, After a command, Workflows, Examples, Who can do what, Keyboard.
+// Help pages: Get started, Overview, Commands, After a command, Workflows, Examples, Who can do what, Keyboard.
 import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
@@ -27,7 +27,7 @@ const BLOCKERS: Partial<Record<QuestionKind, string>> = {
   "failed-twice": "A step failed twice at the same commit.",
   cannot: "Only a person can go on: a required human review, a protected file the fix needs, an approver who lost write access, or a base branch that is not the default branch.",
 };
-const ITEM = "photocraft#803";
+const ITEM = "app#803";
 /** Commands whose example ends in the person's own words: an item written after them would be part of the words, so it goes after a colon. */
 const FREE_WORDS: ReadonlySet<string> = new Set(["fix", "ask-author"]);
 
@@ -38,9 +38,10 @@ const WORKS: [string, () => string][] = [
   ["drop the second one", () => "drop 2"],
   ["merge once CI is green", () => t("merge; it only merges on green CI anyway")],
   ["close, it's a dupe of #12", () => "close as duplicate of #12"],
-  ["fix the UV seam normals and add a test for empty meshes", () => t("does what the words say, then merges on green CI")],
-  ["fix the UV seam normals but don't merge", () => t("does what the words say, then comes back to you")],
-  ["implement: store the setting per document", () => t("implements the issue with your words as instructions, then merges")],
+  ["fix the UV seam normals and add a test for empty meshes", () => t("does what the words say; on an item approved for merge, it then merges on green CI")],
+  ["fix the UV seam normals but don't merge", () => t("does what the words say, then comes back to you with one recommendation")],
+  ["implement: store the setting per document", () => t("implements the issue with your words as instructions, then comes back to you")],
+  ["keep the old export and add the header behind an option", () => t("on an issue whose plan waits for you: writes the plan again with your changes and comes back with it")],
 ];
 /** Phrasings that run nothing, with why. */
 const NOT_RUN: [string, () => string][] = [
@@ -137,7 +138,7 @@ function Start() {
             {t("Reply to a message with")} <Code>@AutoCraft status</Code> {t("for the status of the items it names, or name items after it; anyone may ask.")}
           </li>
           <li>{t("Your agent: the AutoCraft tools take the same words.")}</li>
-          <li>{t("This app: the Tell AutoCraft box on an item's page, or the command bar on Items after ticking items.")}</li>
+          <li>{t("This app: the message box on an item's page, or the command bar on Items after ticking items.")}</li>
         </ul>
       </Part>
     </Page>
@@ -166,7 +167,7 @@ function Surfaces({ c }: { c: HelpCommand }) {
         </>
       )}
       <dt className={dt}>{t("App")}</dt>
-      <dd className="min-w-0 break-words">{t("{word} in Tell AutoCraft on the item's page", { word: c.example })}</dd>
+      <dd className="min-w-0 break-words">{t("{word} in the message box on the item's page", { word: c.example })}</dd>
     </dl>
   );
 }
@@ -225,7 +226,7 @@ function Commands() {
       </Part>
       <Part title={t("Combining")}>
         <p>
-          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review and fix the export normals</Code>.
+          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>review and plan</Code>, <Code>review and implement</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review and fix the export normals</Code>.
         </p>
       </Part>
       <Part title={t("Writing normally")}>
@@ -256,7 +257,7 @@ function Commands() {
       </Part>
       <Part title={t("Several items")}>
         <p>
-          {t("On Discord and in an agent, write them inline:")} <Code>merge photocraft#803 photocraft#19</Code>, {t("or as a list after a colon:")} <Code>merge, urgent: photocraft#803 #19</Code>. {t("A bare number takes the repo before it. Each item gets its own answer line. A GitHub comment acts only on the item it is written on.")}
+          {t("On Discord and in an agent, write them inline:")} <Code>merge app#803 app#19</Code>, {t("or as a list after a colon:")} <Code>merge, urgent: app#803 #19</Code>. {t("A bare number takes the repo before it. Each item gets its own answer line. A GitHub comment acts only on the item it is written on.")}
         </p>
         <p>
           {t("In this app, tick the items on Items, or paste text with refs or links into its search box to list exactly those items and tick them with Select all, then write only the command's words in the command bar:")} <Code>review and merge</Code>.
@@ -292,15 +293,15 @@ function After() {
         <p className="rounded border border-line bg-sunken px-3 py-2 text-sm">{t("Fixing 1 and 2, then merging when CI is green (approved by mira, 09:31 UTC). Reply hold to halt.")}</p>
       </Part>
       <Part title={t("On GitHub")}>
-        <p>{t("One status comment per started item, edited in place: the steps, the state, the open recommendation, who it asks and who approved.")}</p>
+        <p>{t("One status comment per started item, and per open item in repos that are On, edited in place when its state changes: the state in a few words, who started and approved it, its place in the merge queue, the numbered findings, the open question and, last, the commands that fit its state.")}</p>
       </Part>
       <Part title={t("Following progress")}>
-        <p>{t("Each item page starts with its state line: what AutoCraft does now, or what it waits for and until when. Below it are the open question with its recommendation, the findings, a box to tell AutoCraft what to do, the item's history and its tasks. The GitHub tab shows the item's text and conversation.")}</p>
-        <p>{t("Home lists the questions for you, the items that wait longer than expected, your repos and what runs now. The Home entry in the sidebar counts your questions.")}</p>
-        <p>{t("The Work queue shows the tasks running and waiting, and each repo's merge queue in order, with whether a pull request merges directly or in a batch.")}</p>
+        <p>{t("Each item page starts with its state line: what AutoCraft does now, or what it waits for and what ends the wait. Below it is the chat with AutoCraft: what people said on every surface and AutoCraft's replies, one row per task it ran, and the open question last, with its numbered findings and what a yes runs. The message box under the chat takes commands, answers, questions and notes. The GitHub tab shows the item's text and conversation; Events lists everything that happened, with each task's tries and cost.")}</p>
+        <p>{t("Home lists the questions for you, notes people wrote to you, the items that wait longer than expected, the repos and what runs now. The Home entry in the sidebar counts your questions and unread notes.")}</p>
+        <p>{t("The Work queue shows the tasks running and waiting, and each repo's merge queue in order, with the car of the merge train each pull request is in.")}</p>
       </Part>
       <Part title={t("When AutoCraft asks you")}>
-        <p>{t("AutoCraft asks one question with one recommendation, with the findings numbered, on the item's page and in its status comment on GitHub. It asks whoever started the item and whoever approved its merge; anyone with write access may answer.")}</p>
+        <p>{t("AutoCraft asks one question with one recommendation, with the findings numbered, on the item's page and in its status comment on GitHub. The question reaches whoever started the item, whoever approved its merge and the people who wrote in its chat; anyone with write access to the repo may answer.")}</p>
         <MessageSample tone="asks">{t("Recommendation: Fix 1 and 2, then merge. Reply to go ahead: fix 1 and 2, then merge when CI is green.")}</MessageSample>
         <ul className="flex list-disc flex-col gap-1 pl-5">
           <li>
@@ -326,9 +327,9 @@ function After() {
             <Code>merge</Code> {t("asks AutoCraft to get the item merged, alone or with a start command. So does a yes to a recommendation that ends in a merge.")}{" "}
             <Code>merge</Code> {t("alone skips the full review: a final check of the code runs while CI runs.")} <Code>review and merge</Code> {t("reviews it in full first.")}
           </li>
-          <li>{t("An approved item merges in the approver's name when no step is left, CI is green or adds no new failures, and GitHub can merge it.")}</li>
-          <li>{t("AutoCraft makes every fix the merge needs: the review's blocking findings, red CI with new failures, and conflicts. Findings that don't block the merge go to a follow-up issue.")}</li>
-          <li>{t("A pull request whose green CI is fresh merges at once. Pull requests whose CI is stale go into one batch on top of the default branch, and CI runs once for the batch.")}</li>
+          <li>{t("An approved item enters the merge queue when no step is left, CI is green or adds no new failures, and GitHub can merge it.")}</li>
+          <li>{t("AutoCraft makes every fix the merge needs: the review's blocking findings, red CI with new failures, and conflicts. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge too. Other findings go to follow-up issues and never hold the merge.")}</li>
+          <li>{t("The merge queue lands pull requests in cars: each car stacks the waiting pull requests on the default branch or on the car before it, and CI runs once for the car. A car lands only when CI passed on that exact commit, and every pull request keeps its own commits. Cars are named by their place in landing order, with their integration pull request: car 1 (#130) lands first.")}</li>
           <li>{t("A red default branch stops no merge: a pull request merges when its CI adds no failing test of its own.")}</li>
           <li>{t("The approval stays through AutoCraft's own fixes and through a hold. It ends with backlog or close, and when the approver loses write access.")}</li>
           <li>{t("An approved item comes back only where AutoCraft cannot get to the merge:")}</li>
@@ -340,21 +341,22 @@ function After() {
         </ol>
         <p className="text-sm">{t("At a blocker the approval stays. A yes resumes the plan.")}</p>
         <p className="text-sm">{t("New commits from the author after the approval are reviewed first, and the approval stays. Fixes, answers to review or CI, a merge of the base branch and small adjustments go on to the merge; the item comes back only when the review finds the commits beyond what was approved. A merge of the base branch that leaves the pull request's own changes as they were keeps the earlier review.")}</p>
-        <p className="text-sm">{t("After the merge, a model reviews the change only if AutoCraft changed code after the approval or the automatic rule merged it. Its findings become follow-up issues; a regression it finds starts a fix on the approver's Task Runner.")}</p>
+        <p className="text-sm">{t("After the merge, a model reviews the change only if AutoCraft changed code after the approval or the automatic rule merged it. Its findings become follow-up issues; a regression it finds starts a fix, on a shared Task Runner or the approver's.")}</p>
       </Part>
       <Part title={t("Messages AutoCraft can't read")}>
         <ul className="flex list-disc flex-col gap-1 pl-5">
-          <li>{t("AutoCraft reads a message it can't read as a command with a model, on your own Task Runner or another free one.")}</li>
+          <li>{t("Plain commands run as written. A model reads the rest: first a small classifier, then, when it is unsure, a model on a free Task Runner of someone who opted in, or on your own when none is free.")}</li>
           <li>{t("A clear reading runs. The confirmation line ends with the command it read from your words.")}</li>
-          <li>{t("Otherwise AutoCraft replies with the command it thinks you meant. Send that command to run it.")}</li>
+          <li>{t("Otherwise AutoCraft replies with the command it thinks you meant and runs nothing. Send that command to run it.")}</li>
           <li>{t("A message that says not to, hedges, asks a question or sets a condition never runs this way, except a hold.")}</li>
-          <li>{t("With no Task Runner free, AutoCraft says what it understood and waits.")}</li>
+          <li>{t("When the classifier is unsure and no Task Runner is free, AutoCraft also proposes a command and runs nothing.")}</li>
+          <li>{t("In this app and on Discord the message shows at once, and the reading's result arrives as AutoCraft's reply to it.")}</li>
         </ul>
       </Part>
       <Part title={t("Holding and resuming")}>
         <ul className="flex list-disc flex-col gap-1 pl-5">
           <li>
-            <Code>hold</Code> {t("ends all work on the item at once, its place in a batch included. AutoCraft keeps off it and shows who holds it. It works on any open item, started or not.")}
+            <Code>hold</Code> {t("ends all work on the item at once, its place in a car included. AutoCraft keeps off it and shows who holds it. It works on any open item, started or not.")}
           </li>
           <li>
             {t("On their own,")} <Code>stop</Code>, <Code>pause</Code>, <Code>wait</Code>, <Code>hold on</Code>, <Code>not yet</Code> {t("mean the same. In a longer message that asks for something else they run nothing.")}
@@ -383,34 +385,40 @@ function flows(): { title: string; note?: string; rows: FlowRow[] }[] {
     },
     {
       title: t("Review (issues)"),
-      note: t("The review reads the issue and the code, posts one comment, and recommends one next step."),
+      note: t("The review reads the issue and the code and recommends one next step. With review and implement, AutoCraft plans and implements the issue when the review recommends it, without asking."),
       rows: [
         { text: "review", kind: "you" }, { text: t("Model review of the issue against the code") },
-        [
-          { when: t("Recommends implement"), text: t("Implement: at once after review and implement, after your yes after review") },
-          { when: t("Otherwise"), text: t("one recommendation: close, ask the reporter, or backlog"), kind: "asks" },
-        ],
+        { text: t("one recommendation: implement, close, ask the reporter, or backlog"), kind: "asks" },
       ],
     },
-    { title: t(ENTRY_LABEL.fixup), rows: [{ text: "fix-up", kind: "you" }, { text: t("Review") }, { text: t("Fix what the review found") }, ends(t("Merge when CI is green"))] },
+    {
+      title: t("Review and plan (issues)"),
+      note: t("Answer yes or implement to build it as planned, implement and merge to approve the merge too, or reply with changes: the plan is written again and comes back."),
+      rows: [
+        { text: "review and plan", kind: "you" }, { text: t("Model review of the issue against the code") },
+        { text: t("Implementation plan: approach, files, tests, risks and size") },
+        { text: t("the plan, with implement as the recommendation"), kind: "asks" },
+      ],
+    },
+    { title: t(ENTRY_LABEL.fixup), note: t("With findings listed already, the review step is skipped."), rows: [{ text: "fix-up", kind: "you" }, { text: t("Review, when nothing is found yet") }, { text: t("Fix what the review found") }, ends(t("Merge when CI is green"))] },
     {
       title: t(ENTRY_LABEL.implement),
       note: t("The new pull request is an item of its own: questions about the work are asked there, and the issue links to it."),
-      rows: [{ text: "implement", kind: "you" }, { text: t("Write the change and its tests in a new pull request") }, { text: t("Review the pull request and fix its blocking findings") }, ends(t("Merge when CI is green"))],
+      rows: [{ text: "implement", kind: "you" }, { text: t("Follow the issue's plan, or write the plan first") }, { text: t("Write the change and its tests in a new pull request") }, { text: t("Review the pull request and fix its blocking findings") }, ends(t("Merge when CI is green"))],
     },
     {
       title: t(ENTRY_LABEL.merge),
       note: t("No full review; the approval is the command itself."),
-      rows: [{ text: "merge", kind: "you" }, { text: t("Final check of the code while CI runs") }, { text: t("Fix conflicts and red CI") }, { text: t("Merge in your name: at once when CI is fresh, else in one batch with the other stale pull requests"), kind: "done" }],
+      rows: [{ text: "merge", kind: "you" }, { text: t("Final check of the code while CI runs") }, { text: t("Fix conflicts and red CI") }, { text: t("Merge in the next car of the merge queue, once CI passes on the car"), kind: "done" }],
     },
     {
       title: t("Automatic, for everything new"),
-      note: t("Only small and medium bug fixes and infra changes from contributors with a good merge history, in repos where automatic work is on. Everything else waits for a maintainer's command."),
+      note: t("Only small and medium bug fixes and infra changes from contributors with a good merge history, in repos where automatic work is on, while a Task Runner that opted in for the repo can review them. Everything else waits for a maintainer's command."),
       rows: [
         { text: t("Classify: kind, size, duplicates, priority") },
-        { text: t("Review, and fix if needed") },
-        { text: t("Green CI") },
-        [{ when: t("All clear"), text: t("Merge"), kind: "done" }, { when: t("Needs a person"), text: t("stops and asks nobody; a maintainer's command takes the item over"), kind: "asks" }],
+        { text: t("Final check of the code while CI runs") },
+        { text: t("Fix conflicts and red CI") },
+        [{ when: t("All clear"), text: t("Merge"), kind: "done" }, { when: t("Needs a person"), text: t("one question, in nobody's inbox; any maintainer may answer it, and take makes the item theirs"), kind: "asks" }],
       ],
     },
   ];
@@ -462,10 +470,10 @@ function Examples() {
         title={t("A contributor's bug fix")}
         steps={[
           { text: t("A contributor with a good merge history opens a 40-line bug fix. Nobody types anything.") },
-          { text: t("AutoCraft reviews it, finds two small problems and fixes them.") },
+          { text: t("AutoCraft checks the code for blocking problems while CI runs, and finds none.") },
           { text: t("CI is green. AutoCraft merges it, then reviews the merged change, because the automatic rule merged it.") },
-          { text: t("Another time the review is unsure. AutoCraft stops and asks nobody. The item's status says why and what it would do:"), said: t("Stopped: the review is unsure. AutoCraft would: review it again, then come back with the result."), tone: "neutral" },
-          { text: <>{by("mira", `@${mention} fix-up and merge`)} {t("Mira now owns the item. Had the author pushed before anyone wrote, the automatic rule would have taken the pull request back.")}</> },
+          { text: t("Another time the check names a decision about the change's scope. AutoCraft asks one question on the item. Nobody started it, so the question is in nobody's inbox; maintainers find it with the Needs answer status on Items."), said: t("Needs answer: the fix also changes the export format. Keep that change, or drop it?"), tone: "asks" },
+          { text: <>{by("mira", `@${mention} take`)} {t("Mira now owns the item: its questions reach her, and its merge approval is hers.")}</> },
         ]}
       />
       <Story
@@ -483,8 +491,8 @@ function Examples() {
         steps={[
           { text: t("AutoCraft has asked: Fix 1 and 2, then merge.") },
           { text: by("mira", `@${mention} sure thing, just get the export bug sorted and land it`) },
-          { text: t("That is not a command AutoCraft can read. A model on Mira's Task Runner reads it as fix 1, merge.") },
-          { text: t("A second model check is sure, and the message has no but, if or question. So it runs:"), said: t("Fixing 1, then merging when CI is green (approved by mira, 10:02 UTC). Reply hold to halt. Read from your words as `fix 1, merge`.") },
+          { text: t("That is not a plain command, and the classifier is unsure. A model on Mira's Task Runner reads it as fix 1, merge.") },
+          { text: t("The classifier is sure of that reading, and the message has no but, if or question. So it runs:"), said: t("Fixing 1, then merging when CI is green (approved by mira, 10:02 UTC). Reply hold to halt. Read from your words as `fix 1, merge`.") },
           { text: t("Had she written land it once you've sorted the export bug, it would not run. AutoCraft would reply with the command to send instead.") },
         ]}
       />
@@ -494,9 +502,9 @@ function Examples() {
 
 function Roles() {
   const rows: [string, string[]][] = [
-    [t("Viewer"), [t("Reads items, Work queue, Stats, Prompts, Environments and Repos."), t("Sends no commands.")]],
-    [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Turns the repo's automatic handling on or off, resumes paused steps and releases outside authors' items."), t("Connects a Task Runner.")]],
-    [t("Operator"), [t("Everything a maintainer can, on every repo where they have write access."), t("Admin: users and access, accounts, inference, GitHub App, Discord, limits, health, audit log.")]],
+    [t("Viewer"), [t("Reads items, Work queue, Agents, Stats, Prompts, Environments, Repos and Downloads."), t("Sends no commands.")]],
+    [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Writes notes to people on an item, and asks the model about it."), t("Turns the repo's automatic work on or off, approves Fix red main, edits the repo's guidance for reviews, resumes paused steps and releases outside authors' items."), t("Connects a Task Runner.")]],
+    [t("Operator"), [t("Everything a maintainer can, on every repo where they have write access."), t("Admin: users and access, health, instance settings, inference, storage, GitHub App, Discord and limits.")]],
     [t("Outside contributor"), [t("Sees the status of their own issues and pull requests.")]],
   ];
   return (

@@ -33,10 +33,12 @@ import { finishRegistration, githubAppRoutes, startRegistration } from "./github
 import { OrgSetup } from "./github-setup.ts";
 import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
+import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
+import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
@@ -83,7 +85,7 @@ const WORKSPACE_BODY_LIMIT = 12 * 1024 * 1024;
 const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ? WORKSPACE_BODY_LIMIT : TOOL_BODY_LIMIT);
 const HELPER_FILE = new URL("../../../worker/autocraft.mjs", import.meta.url);
 /** The routes answered without a dashboard session (a trailing slash: every path below it). */
-const SESSIONLESS = ["/auth/", "/mcp", "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
+const SESSIONLESS = ["/auth/", "/mcp", ROUTES.helperMcp, "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
 const PUBLIC_FILES = new Set(["/artcraft-mark.svg", "/artcraft-mark.png"]);
 const FILE_TYPES: Record<string, string> = {
   css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
@@ -181,6 +183,13 @@ async function readBody(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(raw.toString("utf8"));
 }
 
+/**
+ * The body cap of an MCP message from a credential offered the workspace tools (one that sends commands, of an operator or
+ * a maintainer with the workspaces permission): workspace_open takes a patch of up to 1 MiB and workspace_write a file, which
+ * JSON escaping can grow; any other keeps BODY_LIMIT.
+ */
+const MCP_BODY_LIMIT = 4 * 1024 * 1024;
+
 async function readJson(req: IncomingMessage, limit: number = BODY_LIMIT): Promise<unknown> {
   const raw = await readRaw(req, limit);
   if (raw.length === 0) return undefined;
@@ -263,16 +272,17 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   };
   const vault = new Vault(db, box, () => appProviderNow() ?? provider);
   const appDeps = { apiBase: opts.githubApi };
-  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps)]);
+  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps, opts.githubApi ? installationTokenAt(opts.githubApi) : undefined)]);
   const signinLimit = new RateLimiter(share(60), 10 * 60_000);
   // The public contributor verification: its own budgets, so its traffic never uses up the dashboard's sign-ins. A flow is a few
   // page requests and up to seven status polls.
   const verifyLimit = new RateLimiter(share(60), 10 * 60_000);
   const verifyStatusLimit = new RateLimiter(share(120), 10 * 60_000);
+  const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
   const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
-  const writeLimitSession = new RateLimiter(share(60), 60_000);
-  const writeLimitIp = new RateLimiter(share(300), 60_000);
+  const writeLimitSession = new RateLimiter(share(120), 60_000);
+  const writeLimitIp = new RateLimiter(share(600), 60_000);
   const imageIndex = new ImageIndex(db);
   registerImageRepos(async (href) => await imageIndex.reposOf(href));
   const images = opts.images ?? new ImageProxy({
@@ -281,12 +291,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   });
   const imageLimit = new RateLimiter(share(120), 60_000);    // upstream fetches per session; cache hits are free
   const imageLimitIp = new RateLimiter(share(240), 60_000);  // and per client address
-  // GET endpoints that aggregate the mirror or run the embedder: a burst, then 30 a minute, per session.
-  const expensiveGets = new TokenBucket(share(20), shareRate(0.5));
+  // GET endpoints that aggregate the mirror or run the embedder: a burst, then 60 a minute, per session.
+  const expensiveGets = new TokenBucket(share(40), shareRate(1));
   const live = new LiveHub(db, opts.live);
   const known = new KnownSessions();
   // The Inbox MCP server (POST /mcp): calls per login and failed authentications per client address, and feedback posts per login as on the dashboard.
-  const mcpLimitToken = new RateLimiter(share(120), 60_000);
+  const mcpLimitToken = new RateLimiter(share(240), 60_000);
   const mcpLimitIp = new RateLimiter(share(300), 60_000);
   // Per helper token, sized for a helper with 16 slots and its fast-lane slot: each idle slot claims every CLAIM_RETRY_S
   // and again at once after a call ends, with retries on errors; status reports come on every change.
@@ -305,8 +315,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const loginPollLimit = new RateLimiter(share(30), 60_000);
   const webhookLimitIp = new RateLimiter(share(5000), 60_000);  // flood guard only; the periodic sync still runs. Before the body is read or the signature checked
   // Feedback shares the dashboard's limiter, so the two doors together stay within one budget per login.
-  // list_repos and list_merge_queue aggregate the mirror like the dashboard's expensive GETs: a burst, then 30 a minute, per login.
-  const mcpExpensive = new TokenBucket(share(20), shareRate(0.5));
+  // list_repos and list_merge_queue aggregate the mirror like the dashboard's expensive GETs: a burst, then 60 a minute, per login.
+  const mcpExpensive = new TokenBucket(share(40), shareRate(1));
   const callbackUrl = `${config.baseUrl ?? ""}/auth/callback`;
   let lastPrune = 0;
   // The previous maintenance pass, for the runners whose status went stale in between; the first pass looks back two periods.
@@ -697,7 +707,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (url.pathname.startsWith("/api/remote/")) return await handleRemoteHttp(req, res, url);
       if (url.pathname.startsWith(`${ROUTES.mcp}/`)) return await handleTaskMcp(req, res, url);
       // Public: the helper script, which a maintainer downloads before having any credential.
-      if (url.pathname === ROUTES.helper || url.pathname === ROUTES.legacyHelper) return await sendHelper(req, res);
+      if (url.pathname === ROUTES.helper || url.pathname === ROUTES.helperMcp || url.pathname === ROUTES.legacyHelper) return await sendHelper(req, res);
       if (url.pathname === WEBHOOK_PATH) return await handleWebhook(req, res);
       const method = req.method;
       // Public: contributor verification for Discord members who are not dashboard users; every path under /verify answers here.
@@ -719,6 +729,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         if (out) return send(res, nonce, out.r, out.cookies);
       }
       if (method === "GET" && url.pathname === DISCORD_TERMS_PATH) return send(res, nonce, { html: discordTermsPage(nonce, await contactOf(db)) });
+      // Public: an AutoCraft CI run's full log, for a public repo only (src/autoci/log-page.ts), the "AutoCraft CI" check's link.
+      if ((method === "GET" || method === "HEAD") && CI_LOG_PATH.test(url.pathname)) {
+        const plain = { "content-type": "text/plain; charset=utf-8", "content-security-policy": "sandbox; default-src 'none'" };
+        if (!ciLogLimit.allow(clientIp(req))) return send(res, nonce, { status: 429, body: Buffer.from("Too many requests; wait a minute.\n"), headers: { ...plain, "retry-after": "60" } });
+        const match = req.headers["if-none-match"];
+        const page = await ciLogPage(db, url.pathname, typeof match === "string" ? { ifNoneMatch: match } : {});
+        // An ended run's log stays as it is until the run starts again: clients cache it a while and revalidate by its ETag.
+        const caching: Record<string, string> = page.etag ? { etag: page.etag, "cache-control": "public, max-age=300" } : {};
+        return send(res, nonce, { status: page.status, body: method === "HEAD" || page.status === 304 ? Buffer.alloc(0) : Buffer.from(page.text), headers: { ...plain, ...caching } });
+      }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
       if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
       const cookieId = cookies.get(SESSION_COOKIE);
@@ -803,19 +823,22 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
-      msg = await readJson(req);
+      msg = await readJson(req, caller.canAnswer && caller.mayUseWorkspaces && caller.role !== "viewer" ? MCP_BODY_LIMIT : BODY_LIMIT);
     } catch (e) {
       if (e instanceof HttpError) return reply(e.status, rpcError(e.status === 400 ? -32700 : -32600, e.message));
       throw e;
     }
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) return reply(400, rpcError(-32600, "send one JSON-RPC message as an object; batches are not supported"));
     const m = msg as McpMsg;
+    // A tool call may wait minutes (a workspace's shell command): its reply keeps the request open with leading spaces.
+    const waiting = m.method === "tools/call" ? waitingJson(res) : null;
     let perm: ReturnType<typeof claimPermission> | undefined;
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
-      db, baseUrl: config.baseUrl, expensive: () => mcpExpensive.take(caller.login.toLowerCase()), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"),
+      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
+      ...(waiting && { wait: waiting.opts }),
     }, m);
     // As on the dashboard: a call that only reads takes its settings from one reading, shares its rows and sends side-by-side
     // reads as one, and a read ahead that failed is left to the code that needs it.
@@ -827,6 +850,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));
     }));
     if (mcpWrites(m)) await live.poke();
+    if (waiting && res.headersSent) return waiting.send(out ?? { jsonrpc: "2.0", id: null, result: {} });
     // A notification or a response from the client: accepted, nothing to say.
     if (!out) return reply(202, null);
     return reply(200, out);
@@ -1117,9 +1141,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 
   // The frontend's build output: hashed files under /assets/ are cached for a
   // year; any other path gets index.html, never cached, so a new build is
-  // picked up on the next load.
+  // picked up on the next load. A missing asset (a chunk of a build no image
+  // carries any more) is a plain uncached 404, so the page's dynamic import
+  // fails cleanly and the app reloads itself onto the current build.
   async function sendWeb(res: ServerResponse, nonce: string, pathname: string): Promise<void> {
     const notFound = () => send(res, nonce, errorPage(nonce, 404, "Not found", "No such file."));
+    const assetMissing = () => {
+      res.writeHead(404, secure({ "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }, "default-src 'none'"));
+      res.end("Not found\n");
+    };
     const rel: string[] = [];
     for (const raw of pathname.split("/")) {
       let seg: string;
@@ -1135,7 +1165,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const ext = rel.length ? /\.([a-z0-9]+)$/.exec(rel[rel.length - 1]!)?.[1] : undefined;
     if (rel[0] === "assets") {
       const data = ext && FILE_TYPES[ext] ? await readDist(rel) : null;
-      if (!data) return notFound();
+      if (!data) return assetMissing();
       return sendFile(res, FILE_TYPES[ext!]!, "private, max-age=31536000, immutable", "default-src 'none'", data);
     }
     if (rel.length === 1 && ext && FILE_TYPES[ext]) {

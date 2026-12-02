@@ -335,7 +335,7 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
     : head === null ? t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` }) : null;
   if (line !== null) { await settle(db, d, r, "refused", line, now, { reply, allowed }); return "settled"; }
   try {
-    const out = await sendRequest(db, { repo: r.repo, number: r.number, login: r.login, githubId: Number(r.github_id), commentId: Number(r.comment_id), text, names, canWrite: perm === "ok", ...(head ? { head } : {}), now: () => clock().toISOString() });
+    const out = await sendRequest(db, { repo: r.repo, number: r.number, login: r.login, githubId: Number(r.github_id), commentId: Number(r.comment_id), text, names, canWrite: perm === "ok", ...(head ? { head } : {}), ...(r.created_at ? { at: r.created_at } : {}), now: () => clock().toISOString() });
     // While core_v2 is off nothing is settled or posted: the command stays queued and runs once the core is on.
     if (out.coreOff) return "wait";
     await settle(db, d, r, out.ok ? "done" : "refused", out.line, now, { reply, allowed });

@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import type { EvalEvidence, EvalFacts } from "../data/eval/index.ts";
 import { PACED_SUMMARY } from "../data/jobs/index.ts";
+import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
@@ -16,28 +17,19 @@ export const EVAL_LIMITS = {
   idleJobsPerDay: 8,
   churnPerDay: 10,
   writeFailuresPerDay: 3,
-  retriesPerDay: 3,
+  taskRunsPerDay: 5,
   healthOnMs: HOUR,
   callsPerMergeMin: 15,
   callsPerMergeFactor: 3,
+  ciSlowMinMs: 15 * MIN,
+  ciSlowFactor: 1.5,
+  /** Builds of the same repo and step in the 7 days that the median needs. */
+  ciSlowMinBuilds: 3,
+  podStartMs: 3 * MIN,
+  taskStartGapMs: 2 * MIN,
 };
 
-export type Detector = "queued-call-idle-runner" | "queued-job" | "jobs-wait-on-calls" | "step-failing" | "idle-repeat"
-  | "comment-churn" | "refused-write" | "retries" | "health-stays-on" | "calls-per-merge";
-
-/** What each detector looks for, in one sentence (shown to the model and in the issue). */
-export const DETECTOR_RULES: Record<Detector, string> = {
-  "queued-call-idle-runner": "A model call stays queued for 30 minutes or more while a ready Task Runner has a free slot.",
-  "queued-job": "A job stays queued for an hour or more.",
-  "jobs-wait-on-calls": "A job stays queued for an hour or more while every running job waits on a model call queued for 10 minutes or more.",
-  "step-failing": "Jobs of one step fail 3 or more times in 24 hours with the same error.",
-  "idle-repeat": "One step runs 8 or more jobs in 24 hours on one repo that handle and act on nothing.",
-  "comment-churn": "One GitHub comment or status action is written 10 or more times on the same item in 24 hours.",
-  "refused-write": "One kind of GitHub write fails 3 or more times in 24 hours with the same error.",
-  "retries": "One item gets 3 or more retry requests in 24 hours.",
-  "health-stays-on": "A health check stays in warning or failure for an hour or more.",
-  "calls-per-merge": "A pull request merged in the last 7 days took at least 15 model calls and 3 times the median of merged pull requests.",
-};
+export { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "./rules.ts";
 
 export type Group = { key: string; detector: Detector; summary: string; evidence: EvalEvidence[] };
 export type HealthCheck = { id: string; state: "ok" | "warn" | "fail"; brief: string; since: string | null };
@@ -128,15 +120,13 @@ export function detect(x: DetectInput): Group[] {
     if (rows.length < L.churnPerDay) continue;
     for (const a of rows) collect(out, `churn:${a.action}`, "comment-churn", { id: `audit:${a.rowid}`, at: a.at, note: `${a.action} (${rows.length} on this item in 24 h)`, ...(refOf(a.target) && { ref: refOf(a.target)! }) });
   }
-  for (const [k, rows] of groupBy(audit.filter((a) => a.error !== null && a.action !== "retry"), (a) => `${a.action}\u0000${normalizeError(a.error!)}`)) {
+  for (const [k, rows] of groupBy(audit.filter((a) => a.error !== null), (a) => `${a.action}\u0000${normalizeError(a.error!)}`)) {
     if (rows.length < L.writeFailuresPerDay) continue;
     const [action, norm] = k.split("\u0000") as [string, string];
     for (const a of rows) collect(out, `write-failed:${action}:${hash8(norm)}`, "refused-write", { id: `audit:${a.rowid}`, at: a.at, note: `${action} failed: ${a.error!.slice(0, 200)}`, ...(refOf(a.target) && { ref: refOf(a.target)! }) });
   }
-  for (const [, rows] of groupBy(audit.filter((a) => a.action === "retry" && a.target !== null), (a) => a.target!)) {
-    if (rows.length < L.retriesPerDay) continue;
-    for (const a of rows) collect(out, `retries:${a.step ?? "any"}`, "retries", { id: `audit:${a.rowid}`, at: a.at, note: `retry of ${a.step ?? "a step"} (${rows.length} on this item in 24 h)`, ...(refOf(a.target) && { ref: refOf(a.target)! }) });
-  }
+
+  taskRunDetectors(out, f, day);
 
   for (const c of x.checks) {
     if (c.state === "ok" || !c.since || now - Date.parse(c.since) < L.healthOnMs) continue;
@@ -150,6 +140,170 @@ export function detect(x: DetectInput): Group[] {
     collect(out, "calls-per-merge", "calls-per-merge", { id: `item:${m.repo}#${m.number}`, at: m.mergedAt, note: `${m.calls} model calls ($${m.costUsd.toFixed(2)}; median ${med}): ${parts}`, ref: { repo: m.repo, number: m.number } });
   }
 
+  ciSlow(out, f, now);
+  podStartSlow(out, f);
+  taskStartGap(out, f, now);
+
   for (const g of out.values()) g.summary = `${plural(g.evidence.length, "piece")} of evidence: ${DETECTOR_RULES[g.detector]}`;
   return [...out.values()].sort((a, b) => a.key.localeCompare(b.key));
+}
+
+// ---- the item core's task runs, builds and pods ----------------------------------------------------------------------
+
+type Facts = EvalFacts;
+type Phase = Facts["podPhases"][number];
+type Run = Facts["taskRuns"][number];
+type Ref = { repo: string; number: number };
+
+/** A duration for a person: seconds under 90 s, minutes under 90 min, else hours and minutes. */
+export function dur(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return `${s} s`;
+  const m = Math.round(s / 60);
+  return m < 90 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** One pod as its phase rows show it: when it was made, scheduled, had its sandbox and was ready, and its containers in start order. */
+type Pod = { pod: string; createdAt: number; stage: number | null; scheduled: number | null; sandbox: number | null; ready: number | null; seeded: number[]; containers: { name: string; start: number; end: number | null }[] };
+
+/** The pods of one build task or workspace, in creation order. */
+function podsOf(phases: readonly Phase[]): Pod[] {
+  const by = new Map<string, Pod>();
+  for (const p of phases) {
+    const k = `${p.pod}\u0000${p.podCreatedAt}`;
+    const pod = by.get(k) ?? by.set(k, { pod: p.pod, createdAt: Date.parse(p.podCreatedAt), stage: p.stage, scheduled: null, sandbox: null, ready: null, seeded: [], containers: [] }).get(k)!;
+    const at = Date.parse(p.startedAt);
+    if (p.phase === "created") pod.createdAt = at;
+    else if (p.phase === "scheduled") pod.scheduled = at;
+    else if (p.phase === "sandbox") pod.sandbox = at;
+    else if (p.phase === "ready") pod.ready = at;
+    else if (p.phase === "seeded") pod.seeded.push(at);
+    else if (p.phase.startsWith("container:")) pod.containers.push({ name: p.phase.slice("container:".length), start: at, end: p.endedAt === null ? null : Date.parse(p.endedAt) });
+  }
+  for (const p of by.values()) p.containers.sort((a, b) => a.start - b.start);
+  return [...by.values()].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** When a pod could do work: Ready, else its first container's start, else when it was scheduled; null when none is known. */
+const upAt = (p: Pod): number | null => p.ready ?? p.containers[0]?.start ?? p.scheduled;
+
+/** Each container's wait before it started (image pull and mounts), from the sandbox or the container before it. */
+function startWaits(p: Pod): { name: string; ms: number }[] {
+  let prev = p.sandbox ?? p.scheduled;
+  return p.containers.map((c) => {
+    const ms = prev === null ? 0 : Math.max(0, c.start - prev);
+    prev = c.end ?? c.start;
+    return { name: c.name, ms };
+  });
+}
+
+/** How one pod came up after `from` (the claim): made, scheduled, sandbox, each container's wait and run, and ready. */
+function podLine(p: Pod, from: number): string {
+  const parts = [`pod made ${dur(p.createdAt - from)} after the claim`];
+  if (p.scheduled !== null) parts.push(`scheduled ${dur(p.scheduled - p.createdAt)} later`);
+  if (p.sandbox !== null && p.scheduled !== null) parts.push(`sandbox ${dur(p.sandbox - p.scheduled)} later`);
+  const waits = startWaits(p);
+  p.containers.forEach((c, i) => parts.push(`${c.name}: waited ${dur(waits[i]!.ms)} (image pull and setup)${c.end !== null ? `, ran ${dur(c.end - c.start)}` : ""}`));
+  if (p.ready !== null) parts.push(`ready ${dur(p.ready - from)} after the claim`);
+  return parts.join("; ");
+}
+
+/** The phase rows of `kind` by the build task or workspace they belong to. */
+const phasesBy = (f: Facts, kind: Phase["kind"]): Map<string, Phase[]> => groupBy(f.podPhases.filter((p) => p.kind === kind), (p) => String(p.refId));
+const phasesOf = (m: Map<string, Phase[]>, id: number): Phase[] => m.get(String(id)) ?? [];
+const runRef = (r: Run): Ref => ({ repo: r.repo, number: r.number });
+
+/** step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task runs. */
+function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number): void {
+  const L = EVAL_LIMITS;
+  const failed = f.taskRuns.filter((r) => r.error && r.endedAt && Date.parse(r.endedAt) >= day && (r.endKind === "infra" || r.outcome === "failed"));
+  for (const [k, rows] of groupBy(failed, (r) => `${r.kind}\u0000${normalizeError(r.error!)}`)) {
+    if (rows.length < L.failuresPerDay) continue;
+    const [kind, norm] = k.split("\u0000") as [string, string];
+    for (const r of rows) collect(out, `task-failed:${kind}:${hash8(norm)}`, "step-failing", { id: `run:${r.id}`, at: r.endedAt!, note: `${kind} task ${r.taskId} try ${r.try} failed${r.endKind === "infra" ? ` (infrastructure${r.layer ? `: ${r.layer}` : ""})` : ""}: ${r.error!.slice(0, 200)}`, ref: runRef(r) });
+  }
+  for (const [, rows] of groupBy(f.taskRuns, (r) => String(r.taskId))) {
+    if (rows.length < L.taskRunsPerDay) continue;
+    for (const r of rows) {
+      const end = r.endedAt === null ? "running" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
+      collect(out, `retries:${r.kind}`, "retries", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId} try ${r.try}: ${end} (${rows.length} runs of this task in 24 h)`, ref: runRef(r) });
+    }
+  }
+}
+
+/** Build tasks over 15 minutes and 1.5 times their repo and step's 7-day median, with where the time went. */
+function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
+  const L = EVAL_LIMITS, day = now - 24 * HOUR;
+  const ran = f.builds.filter((b) => (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
+  const total = (b: (typeof ran)[number]): number => Date.parse(b.endedAt!) - Date.parse(b.queuedAt);
+  const phases = phasesBy(f, "build");
+  for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}`)) {
+    if (rows.length < L.ciSlowMinBuilds) continue;
+    const med = median(rows.map(total));
+    for (const b of rows) {
+      const t = total(b);
+      if (Date.parse(b.endedAt!) < day || t <= L.ciSlowMinMs || t <= L.ciSlowFactor * med) continue;
+      const claimed = Date.parse(b.claimedAt!);
+      const parts = [`queued → claimed ${dur(claimed - Date.parse(b.queuedAt))}`];
+      const pods = podsOf(phasesOf(phases, b.id));
+      if (pods.length) {
+        const first = pods[0]!;
+        if (first.scheduled !== null) parts.push(`claimed → first pod scheduled ${dur(first.scheduled - claimed)}`);
+        const nodeWait = pods.reduce((n, p) => n + (p.scheduled === null ? 0 : Math.max(0, p.scheduled - p.createdAt)), 0);
+        const pulls = pods.reduce((n, p) => n + startWaits(p).reduce((m, w) => m + w.ms, 0), 0);
+        parts.push(`${plural(pods.length, "pod")}: waiting for a node ${dur(nodeWait)}, image pulls and container starts ${dur(pulls)}`);
+      } else parts.push("no pod phases recorded");
+      if (b.steps?.length) parts.push(`steps: ${[...b.steps].sort((x, y) => y.durationMs - x.durationMs).slice(0, 8).map((s) => `${s.step} ${dur(s.durationMs)}`).join(", ")}`);
+      collect(out, `ci-slow:${b.step}`, "ci-slow", {
+        id: `build:${b.id}`, at: b.endedAt!, note: `${b.step} ${b.state} on ${b.repo}${b.number ? `#${b.number}` : ""} in ${dur(t)} (median ${dur(med)} over ${rows.length} builds): ${parts.join("; ")}`.slice(0, 600),
+        ...(b.number && { ref: { repo: b.repo, number: b.number } }),
+      });
+    }
+  }
+}
+
+/** Build pods (a task's first pod) and workspace pods (made after the run's claim) up more than 3 minutes after the claim. */
+function podStartSlow(out: Map<string, Group>, f: Facts): void {
+  const L = EVAL_LIMITS;
+  const builds = phasesBy(f, "build"), workspaces = phasesBy(f, "workspace");
+  for (const b of f.builds) {
+    if (b.claimedAt === null) continue;
+    const claimed = Date.parse(b.claimedAt);
+    const first = podsOf(phasesOf(builds, b.id))[0];
+    const up = first ? upAt(first) : null;
+    if (!first || up === null || up - claimed <= L.podStartMs) continue;
+    collect(out, `pod-start:build:${b.step}`, "pod-start-slow", {
+      id: `build:${b.id}`, at: b.claimedAt, note: `${b.step} on ${b.repo}${b.number ? `#${b.number}` : ""}: first pod up ${dur(up - claimed)} after the claim: ${podLine(first, claimed)}`.slice(0, 600),
+      ...(b.number && { ref: { repo: b.repo, number: b.number } }),
+    });
+  }
+  for (const r of f.taskRuns) {
+    if (r.workspaceId === null) continue;
+    const claimed = Date.parse(r.claimedAt), ended = r.endedAt === null ? Infinity : Date.parse(r.endedAt);
+    const pod = podsOf(phasesOf(workspaces, r.workspaceId)).find((p) => p.createdAt >= claimed && p.createdAt <= ended);
+    const up = pod ? upAt(pod) : null;
+    if (!pod || up === null || up - claimed <= L.podStartMs) continue;
+    collect(out, `pod-start:workspace:${r.kind}`, "pod-start-slow", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId}, workspace ${r.workspaceId}: pod up ${dur(up - claimed)} after the claim: ${podLine(pod, claimed)}`.slice(0, 600), ref: runRef(r) });
+  }
+}
+
+/** Task runs whose first model call started more than 2 minutes after the workspace was ready (or the claim, for a workspace ready before it). */
+function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
+  const L = EVAL_LIMITS;
+  const calls = new Map(f.firstCalls.map((c) => [c.id, c]));
+  const workspaces = phasesBy(f, "workspace");
+  for (const r of f.taskRuns) {
+    const call = r.firstCallId === null ? undefined : calls.get(r.firstCallId);
+    if (!call || r.workspaceId === null) continue;
+    const seeded = podsOf(phasesOf(workspaces, r.workspaceId)).flatMap((p) => p.seeded).filter((t) => t <= call.since);
+    if (!seeded.length) continue;
+    const claimed = Date.parse(r.claimedAt), ready = Math.max(claimed, ...seeded);
+    const start = call.startedAt ?? call.leasedAt ?? (call.state === "queued" ? now : null);
+    if (start === null || start - ready <= L.taskStartGapMs) continue;
+    const parts = [`${ready === claimed ? "claim (workspace already ready)" : "workspace ready"} → call queued ${dur(call.since - ready)}`];
+    if (call.leasedAt !== null) parts.push(`queued → taken by the Task Runner ${dur(call.leasedAt - call.since)}`);
+    else parts.push(`still queued after ${dur(now - call.since)}`);
+    if (call.leasedAt !== null && call.startedAt !== null) parts.push(`taken → running ${dur(call.startedAt - call.leasedAt)}`);
+    collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"} ${dur(start - ready)} after ${ready === claimed ? "the claim" : "the workspace was ready"}: ${parts.join("; ")}`, ref: runRef(r) });
+  }
 }

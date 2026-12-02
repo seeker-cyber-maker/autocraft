@@ -2,14 +2,18 @@
 // against a server (AUTOCRAFT_TEST_PG_URL; `pnpm test:pg` starts one) and is skipped with the reason otherwise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { connect as netConnect, createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { SCRATCH } from "./scratch.ts";
 import { countQueries } from "../src/db/counter.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
+import { forwardListens, LISTEN_VIA_ENV } from "../src/db/ipc-listener.ts";
+import { connectDb as openDb } from "../src/db/open.ts";
 import { rewriteScriptForPostgres } from "../src/db/params.ts";
+import { sampleLocks } from "../src/db/lock-sample.ts";
+import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { needsPg, TEST_PG_URL, testDatabase } from "./test-db.ts";
 import type { Generated } from "kysely";
@@ -287,6 +291,130 @@ console.log("listening");
     const out = await new Promise<string>((resolve, reject) => execFile(process.execPath, ["--no-warnings", script, t.target], { timeout: 15_000 }, (e, stdout) => (e ? reject(e) : resolve(stdout))));
     assert.match(out, /listening/);
   } finally {
+    await t.close();
+  }
+});
+
+test("a job process listening through its parent holds no listening connection, gets notifications, and gets the resync after the parent's connection is lost", { skip: needsPg, timeout: 30_000 }, async () => {
+  const t = await testDatabase("", "postgres", { empty: true });
+  const looker = await t.open();
+  const parent = await openDb(t.target, { role: "runner", migrate: false });
+  const src = JSON.stringify(new URL("../src/db/open.ts", import.meta.url).href);
+  const script = join(SCRATCH, `listen-via-parent-${process.pid}.ts`);
+  writeFileSync(script, `import { connectDb } from ${src};
+const db = await connectDb(process.argv[2], { migrate: false });
+const sub = db.listen("job_wake", (p) => console.log(p === null ? "resync" : "note " + p));
+while (!sub.listening()) await new Promise((r) => setTimeout(r, 20));
+console.log("listening");
+`);
+  const child = spawn(process.execPath, ["--no-warnings", script, t.target], { stdio: ["ignore", "pipe", "inherit", "ipc"], env: { ...process.env, [LISTEN_VIA_ENV]: "parent" } });
+  forwardListens(parent, child);
+  let out = "";
+  child.stdout!.on("data", (b: Buffer) => (out += b.toString()));
+  const seen = async (line: string): Promise<void> => {
+    for (const end = Date.now() + 10_000; !out.split("\n").includes(line); await new Promise((r) => setTimeout(r, 20))) {
+      if (Date.now() > end) assert.fail(`the job process did not print "${line}"; it printed: ${out}`);
+    }
+  };
+  const listenConns = `SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'autocraft-listen'`;
+  try {
+    await seen("listening");
+    assert.equal((await looker.prepare(listenConns).all()).length, 1, "one listening connection: the parent's");
+    await looker.prepare("SELECT pg_notify('job_wake', 'hello') AS n").get();
+    await seen("note hello");
+    await looker.prepare(`SELECT pg_terminate_backend(pid) AS n FROM (${listenConns}) l`).get();
+    await seen("resync");
+    await looker.prepare("SELECT pg_notify('job_wake', 'again') AS n").get();
+    await seen("note again");
+    assert.equal((await looker.prepare(listenConns).all()).length, 1, "still one listening connection after the reconnect");
+  } finally {
+    child.kill("SIGKILL");
+    await parent.close();
+    await t.close();
+  }
+});
+
+test("two handles of a job process listening through its parent on one channel: one stops and the other still gets notifications; when the parent goes away it listens on its own connection and resyncs", { skip: needsPg, timeout: 30_000 }, async () => {
+  const t = await testDatabase("", "postgres", { empty: true });
+  const looker = await t.open();
+  const parent = await openDb(t.target, { role: "runner", migrate: false });
+  const src = JSON.stringify(new URL("../src/db/open.ts", import.meta.url).href);
+  const script = join(SCRATCH, `listen-two-handles-${process.pid}.ts`);
+  writeFileSync(script, `import { connectDb } from ${src};
+const [a, b] = [await connectDb(process.argv[2], { migrate: false }), await connectDb(process.argv[2], { migrate: false })];
+const subA = a.listen("job_wake", (p) => {
+  console.log(p === null ? "a resync" : "a note " + p);
+  if (p === "stop-a") { subA.off(); console.log("a stopped"); }
+});
+const subB = b.listen("job_wake", (p) => console.log(p === null ? "b resync" : "b note " + p));
+while (!subA.listening() || !subB.listening()) await new Promise((r) => setTimeout(r, 20));
+console.log("listening");
+`);
+  const child = spawn(process.execPath, ["--no-warnings", script, t.target], { stdio: ["ignore", "pipe", "inherit", "ipc"], env: { ...process.env, [LISTEN_VIA_ENV]: "parent" } });
+  forwardListens(parent, child);
+  let out = "";
+  child.stdout!.on("data", (b: Buffer) => (out += b.toString()));
+  const seen = async (line: string): Promise<void> => {
+    for (const end = Date.now() + 10_000; !out.split("\n").includes(line); await new Promise((r) => setTimeout(r, 20))) {
+      if (Date.now() > end) assert.fail(`the job process did not print "${line}"; it printed: ${out}`);
+    }
+  };
+  const listenConns = `SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'autocraft-listen'`;
+  try {
+    await seen("listening");
+    await looker.prepare("SELECT pg_notify('job_wake', 'stop-a') AS n").get();
+    await seen("a stopped");
+    // The stop's unlisten reaches the parent before the next notification.
+    await new Promise((r) => setTimeout(r, 300));
+    await looker.prepare("SELECT pg_notify('job_wake', 'after') AS n").get();
+    await seen("b note after");
+    assert.equal((await looker.prepare(listenConns).all()).length, 1, "one listening connection: the parent's");
+    child.disconnect();
+    await seen("b resync");
+    await looker.prepare("SELECT pg_notify('job_wake', 'own') AS n").get();
+    await seen("b note own");
+    assert.ok(!out.includes("a note own"), "the stopped handle stays stopped");
+    assert.equal((await looker.prepare(listenConns).all()).length, 2, "the job process listens on a connection of its own");
+  } finally {
+    child.kill("SIGKILL");
+    await parent.close();
+    await t.close();
+  }
+});
+
+test("the lock sample shows a write waiting for the writer lock and the holder's role, and the waiter's time is counted", { skip: needsPg }, async () => {
+  const t = await testDatabase(SCHEMA);
+  const holder = await connectDb(t.target, { role: "runner", migrate: false });
+  try {
+    const [writer, looker] = [await t.open(), await t.open()];
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    let holding!: () => void;
+    const held = new Promise<void>((r) => (holding = r));
+    const hold = holder.write(async () => {
+      await holder.prepare("INSERT INTO t (v) VALUES ('held')").run();
+      holding();
+      await released;
+    });
+    await held;
+    takeWriteLockTimes();
+    const write = writer.write(() => writer.prepare("INSERT INTO t (v) VALUES ('waits')").run());
+    const deadline = Date.now() + 20_000;
+    let s = await sampleLocks(looker);
+    while (s && s.waiters < 1 && Date.now() < deadline) {
+      await new Promise((f) => setTimeout(f, 20));
+      s = await sampleLocks(looker);
+    }
+    assert.equal(s?.waiters, 1);
+    assert.equal(s?.holders, 1);
+    assert.equal(s?.oldestHolder?.app, "autocraft-runner");
+    await new Promise((f) => setTimeout(f, 200));
+    release();
+    await Promise.all([hold, write]);
+    assert.ok((takeWriteLockTimes().writer?.waitMax ?? 0) >= 200, "the waiting write's wait for the lock is counted");
+    assert.equal((await sampleLocks(looker))?.waiters, 0);
+  } finally {
+    await holder.close();
     await t.close();
   }
 });

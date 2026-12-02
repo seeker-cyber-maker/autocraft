@@ -18,3 +18,4 @@ export const warmBytesKey = (key: string): string => `warm_bytes:${key}`;
 export const warmReflinkKey = (node: string): string => `warm_reflink:${node}`;
 export const warmRebuildKey = (repo: string): string => `warm_rebuild:${repo}`;
 export const mirrorSourcesKey = (repo: string): string => `mirror_git_sources:${repo}`;
+export const repoToolchainKey = (repo: string): string => `repo_toolchain:${repo}`;

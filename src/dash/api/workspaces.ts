@@ -11,6 +11,8 @@ import { loadSessionCosts, loadSessionDetails } from "../../data/views/workspace
 import { isHiddenRepo } from "../../data/control/index.ts";
 import { securityRepo } from "../../security/rules.ts";
 import type { Db } from "../../db/index.ts";
+import { audit } from "../audit.ts";
+import { agentOf } from "../../build/agent-workspaces.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
@@ -80,13 +82,21 @@ export async function list(db: Db, req: Req): Promise<WorkspacePage> {
   if (cursor && !/^\d{1,15}$/.test(cursor)) throw new HttpError(400, "bad cursor");
   const limit = limitOf(req, PAGE, 100);
   const page = await loadWorkspacePage(db, { state, cursor: cursor || undefined, limit }, { hiddenRepos: await hiddenRepos(db, req), staff: canSeeInternals(req) });
-  return { workspaces: await summaries(db, req, page.rows), next: page.next };
+  // An agent workspace (opened over MCP) is its starter's; operators see all.
+  const rows = page.rows.filter((r) => mayOpenAgent(req, r));
+  return { workspaces: await summaries(db, req, rows), next: page.next };
 }
+
+const mayOpenAgent = (req: Req, w: { owner: string | null }): boolean => {
+  const agent = agentOf(w);
+  return agent === null || req.user.role === "operator" || agent.toLowerCase() === req.user.login.toLowerCase();
+};
 
 async function visibleWorkspace(db: Db, req: Req, id: number) {
   const w = (await loadWorkspaces(db, { ids: [id] })).get(id);
   // The list's rule: the same answer for a workspace that does not exist and one of a repo the viewer cannot see.
   if (!w || isHiddenRepo(await hiddenRepos(db, req), isSecurityWorkspace(w) ? securityRepo(w.repo) : w.repo)) throw new HttpError(404, "no such workspace");
+  if (!mayOpenAgent(req, w)) throw new HttpError(404, "no such workspace");
   return w;
 }
 
@@ -125,7 +135,14 @@ function cutOutput(text: string): { output: string; chars: number } {
 async function seenWorkspace(db: Db, req: Req) {
   const w = await visibleWorkspace(db, req, idOf(req.params.id, "workspace"));
   if (!(await mayRunRepo(req.user, w.repo))) throw new HttpError(403, "only operators and maintainers of the repo read a workspace's calls");
+  await auditOverride(db, req, w, "calls");
   return w;
+}
+
+/** An operator reading another login's agent workspace is an override, audited as on the MCP path. */
+async function auditOverride(db: Db, req: Req, w: { id: number; repo: string; owner: string | null }, tool: string): Promise<void> {
+  const agent = agentOf(w);
+  if (agent !== null && agent.toLowerCase() !== req.user.login.toLowerCase()) await audit(db, req.user.login, "mcp-workspace-override", w.repo, { workspace: w.id, owner: agent, tool, via: "dashboard" });
 }
 
 /**
@@ -174,6 +191,7 @@ export async function image(db: Db, req: Req): Promise<Res> {
   try {
     const w = await visibleWorkspace(db, req, idOf(req.params.id, "workspace"));
     if (!(await mayRunRepo(req.user, w.repo))) throw new HttpError(403, "only operators and maintainers of the repo see a workspace's screenshots");
+    await auditOverride(db, req, w, "image");
     const row = await loadCallImage(db, w.id, idOf(req.params.call, "call"));
     if (!row?.data && row?.sha) throw new HttpError(404, "this screenshot was not kept");
     if (!row?.data || !row.mime || !IMAGE_TYPES.has(row.mime)) throw new HttpError(404, "no such screenshot");

@@ -2,8 +2,8 @@
 // end or reopening the mirror shows for a row in any state, and check invariants I1–I5. A sweep that changes an item's state
 // counts in health as a missed event. T1.3.
 import type { Db } from "../db/index.ts";
-import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId } from "./contract.ts";
-import type { ItemEvent, ItemKey, ItemRow, State, WaitKind } from "./contract.ts";
+import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
+import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -139,6 +139,17 @@ async function* pages(db: Db, d: SweepDeps, states: readonly State[]): AsyncGene
 const isLive = (t: Task) => t.state === "queued" || t.state === "running";
 
 /**
+ * I3 for a wait on the default branch's failures (ci `main:<repo>` with `main`): it names the failing checks it waits on, and
+ * the red-main PR never waits on them, since its CI fix is what ends them. Null when the wait is none of these.
+ */
+export function mainWaitViolation(wait: Wait | null, redMainPr: boolean): string | null {
+  if (wait?.kind !== "ci" || !wait.detail.main) return null;
+  if (redMainPr) return `the red-main PR waits for the default branch's failures (${wait.ref}) instead of fixing them`;
+  if (!wait.detail.main.checks.length) return `wait ${wait.ref} names no failing check of the default branch`;
+  return null;
+}
+
+/**
  * I1–I5 and I10 for one row and what is live on it. Pure. I2–I5 are checked on open rows only: a post-merge review's claimed
  * run on a `merged` row is no violation (SWEPT_STATES). `mergeInFlight` is `mergeCallLive` (src/merge/adapter.ts) of the
  * row's `mergeStarted`, never the column alone: a row left working by a lost merge call is an I2 violation.
@@ -170,10 +181,13 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
     const timed = w.kind === "backoff" || (w.kind === "paused" && w.detail.by === "limit");
     if (timed && !until) add("I3", `wait ${w.kind} without its time`);
     if (!timed && until) add("I3", `wait ${w.kind} carries a time`);
+    const main = mainWaitViolation(w, row.redMain !== null);
+    if (main) add("I3", main);
   }
 
-  // I4: asking exactly with one open question.
-  const open = live.questions.filter((q) => q.state === "open");
+  // I4: asking exactly with one open question. A proposal (the router's reading of an unclear message) is an offer beside the
+  // workflow, open in any state but parked, merged or closed, so it counts for neither.
+  const open = live.questions.filter((q) => q.state === "open" && !proposalOf(q));
   if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
   if (row.state !== "asking" && open.length) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
 

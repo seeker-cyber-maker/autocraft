@@ -6,7 +6,7 @@ import { scaled } from "../../remote/time-scale.ts";
 import { setting } from "../control/index.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { loadRunnerSnapshot } from "./runner-snapshot.ts";
-import { dropQueueCache, laneOf } from "./calls-shared.ts";
+import { callsWrite, dropQueueCache, laneOf, picksDomain } from "./calls-shared.ts";
 import { pickLapsedExpr } from "./cross.ts";
 import type { CallState, PickContext, PickResult, QueuedCall, RunnerSnapshot, Tier } from "./types.ts";
 
@@ -29,17 +29,14 @@ export function pickerLoginsOf(s: RunnerSnapshot, now: number): Set<string> {
   const out = new Set<string>();
   for (const r of s.runners) {
     const login = r.login.toLowerCase();
-    if (out.has(login) || r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS) continue;
-    if (s.cooled.has(login)) continue;
-    const max = s.settings.get(login)?.maxCalls ?? null;
-    if (max !== null && (s.leasedByLogin.get(login)?.leased ?? 0) >= max) continue;
+    if (out.has(login) || r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS || s.cooled.has(r.tokenId) || r.leased >= r.maxCalls) continue;
     out.add(login);
   }
   return out;
 }
 
-const CALL_COLUMNS = ["id", "state", "prompt_id", "prompt_version", "tier", "step", "parent_id", "sticky_login", "seen_at", "timeout_ms", "items", "repo", "authors", "released_by",
-  "released_at", "release_wait_ms", "for_login", "bound_slot", "lane", "refused_token", "picked_by", "picked_at", "pick_until", "asked_model", "queued_ms", "queued_since", "error", "level", "job_id", "since", "class as cls"] as const;
+const CALL_COLUMNS = ["id", "state", "prompt_id", "prompt_version", "tier", "step", "parent_id", "sticky_login", "seen_at", "timeout_ms", "items", "repo", "released_by",
+  "released_token", "released_at", "release_wait_ms", "for_login", "bound_slot", "fallback_login", "lane", "refused_token", "picked_by", "picked_at", "pick_until", "asked_model", "queued_ms", "queued_since", "error", "level", "job_id", "since", "class as cls"] as const;
 
 /** Live picks of `login` at `now` (a pick counts while its time is not up), not counting call `except`. */
 const livePickCount = (db: Db, login: string, now: number, except = -1) => {
@@ -49,7 +46,7 @@ const livePickCount = (db: Db, login: string, now: number, except = -1) => {
 };
 
 /**
- * The call, the user's live runners, live pick count, cool-off, the logins whose picks count and the pick cap in one wave (the
+ * The call, the user's live runners, live pick count, their runners' cool-offs, the logins whose picks count and the pick cap in one wave (the
  * snapshot's own reads join it). The rules over it (`pickRefusal`, `pickerState`) are pure.
  */
 export async function loadPickContext(db: Db, user: string, callId: number, now: number): Promise<PickContext> {
@@ -61,18 +58,17 @@ export async function loadPickContext(db: Db, user: string, callId: number, now:
     setting(db, PICK_MINUTES_KEY),
   ]));
   const login = user.toLowerCase();
+  const mine = snapshot.runners.filter((r) => r.login.toLowerCase() === login);
   let call: QueuedCall | null = null;
   if (row) {
     let refs: ItemRef[] = [];
     try { refs = JSON.parse(row.items) as ItemRef[]; } catch { /* no items */ }
-    let authors: string[] = [];
-    try { authors = row.authors !== null ? JSON.parse(row.authors) as string[] : []; } catch { /* no authors */ }
     call = {
       id: Number(row.id), promptId: row.prompt_id, promptVersion: row.prompt_version, tier: row.tier as Tier, step: row.step, parentId: row.parent_id === null ? null : Number(row.parent_id),
       stickyLogin: row.sticky_login, seenAt: Number(row.seen_at), timeoutMs: Number(row.timeout_ms), refs, repos: [...new Set([...refs.map((i) => i.repo), ...(row.repo ? [row.repo] : [])])],
-      authors: new Set(authors.map((a) => a.toLowerCase())), releasedBy: row.released_by?.toLowerCase() ?? null, releasedAt: row.released_at === null ? null : Number(row.released_at),
+      releasedBy: row.released_by?.toLowerCase() ?? null, releasedToken: row.released_token === null ? null : Number(row.released_token), releasedAt: row.released_at === null ? null : Number(row.released_at),
       releaseWaitMs: row.release_wait_ms === null ? null : Number(row.release_wait_ms),
-      forLogin: row.for_login?.toLowerCase() ?? null, boundSlot: Number(row.bound_slot) === 1, lane: laneOf(row), refusedToken: row.refused_token === null ? null : Number(row.refused_token),
+      forLogin: row.for_login?.toLowerCase() ?? null, boundSlot: Number(row.bound_slot) === 1, fallbackLogin: row.fallback_login?.toLowerCase() ?? null, lane: laneOf(row), refusedToken: row.refused_token === null ? null : Number(row.refused_token),
       pickedBy: row.picked_by?.toLowerCase() ?? null, pickedAt: row.picked_at === null ? null : Number(row.picked_at), pickUntil: row.pick_until === null ? null : Number(row.pick_until),
       askedModel: row.asked_model, queuedMs: Number(row.queued_ms), queuedSince: row.queued_since === null ? null : Number(row.queued_since), error: row.error,
       level: Number(row.level), jobId: row.job_id === null ? null : Number(row.job_id), since: Number(row.since),
@@ -80,19 +76,19 @@ export async function loadPickContext(db: Db, user: string, callId: number, now:
     };
   }
   return {
-    call, callState: row ? row.state as CallState : null, runners: snapshot.runners.filter((r) => r.login.toLowerCase() === login), livePicks: Number(live!.n),
-    cooled: snapshot.cooled.get(login) ?? null, pickerLogins: [...pickerLoginsOf(snapshot, now)], cap: pickCapOf(minutes), max: PICKS_MAX,
+    call, callState: row ? row.state as CallState : null, runners: mine, livePicks: Number(live!.n),
+    cooled: new Map(mine.flatMap((r) => { const c = snapshot.cooled.get(r.tokenId); return c ? [[r.tokenId, c] as const] : []; })), pickerLogins: [...pickerLoginsOf(snapshot, now)], cap: pickCapOf(minutes), max: PICKS_MAX,
   };
 }
 
 /**
- * Picks a queued call for `login`: re-counts the login's live picks and sets the pick in one compare-and-set, under the writer lock so two
+ * Picks a queued call for `login`: re-counts the login's live picks and sets the pick in one compare-and-set, under the login's picks domain so two
  * picks of one login cannot both pass the count. `cap`: how long the pick counts in ms (null: until it ends otherwise); `max`: the most
  * live picks the login may hold. `taken`: another user's pick counts, or the call is no longer queued.
  */
 export async function savePick(db: Db, a: { callId: number; login: string; cap: number | null; max: number; now: number }): Promise<PickResult> {
   const q = queryDb(db);
-  const result = await db.write(async (): Promise<PickResult> => {
+  const result = await callsWrite(db, [picksDomain(a.login)], async (): Promise<PickResult> => {
     if (Number((await livePickCount(db, a.login, a.now, a.callId))!.n) >= a.max) return "limit";
     const r = await q.run(q.k.updateTable("main.remote_calls").set({ picked_by: a.login, picked_at: a.now, pick_until: a.cap === null ? null : a.now + a.cap })
       .where("id", "=", a.callId).where("state", "=", "queued").where("parent_id", "is", null).where("for_login", "is", null)

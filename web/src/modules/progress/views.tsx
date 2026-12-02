@@ -9,6 +9,7 @@ import { cn } from "../../ui/cn";
 import { day, num, pct } from "../../lib/format";
 import { DoneSplit, FunnelChart, OUTCOMES, Sparkline, StackBar, Throughput, DONE_PARTS } from "./charts";
 import { useIsPhone } from "../../shell/useMedia";
+import { Headline } from "./headline";
 
 const doneTotal = (d: RepoProgress["done"]) => d.mergedByPipeline + d.closedByPipeline + d.closedByOthers;
 
@@ -56,6 +57,8 @@ export function Overview({ children }: { children?: ReactNode }) {
           </span>
           <Link to="/downloads" className="ml-auto text-sm underline hover:text-accent-ink">Downloads</Link>
         </div>
+
+        <Headline />
 
         <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
           <Stat label="Open now" value={num(p.funnel.open)} sub={<>{num(startOpen)} when tracking began</>} />

@@ -7,6 +7,7 @@ import { loadItems } from "../mirror/items.ts";
 import { openItemKeys } from "../mirror/keys.ts";
 import { loadSettledRows } from "./classify.ts";
 import type { Level, RankBreakdown, RankInputs, RankPut, RankRow, RefKey } from "./types.ts";
+import { isSize, type Size } from "../../rank/score.ts";
 
 const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;
 const noKeys = (keys: KeySource): boolean => Array.isArray(keys) && keys.length === 0;
@@ -42,12 +43,20 @@ export async function loadRankScores(db: Db, k: KeySource | { repos: string[] })
 export async function loadRankInputs(db: Db, run: string | null): Promise<RankInputs> {
   const q = queryDb(db);
   const open = openItemKeys({ tracked: true });
-  const [items, prio, settled, ranks] = await db.together(() => Promise.all([
+  const [items, prio, settled, ranks, plans] = await db.together(() => Promise.all([
     loadItems(db, open, "pr", { alone: true }),
     q.all(q.k.selectFrom("main.item_priority as p").innerJoin(resolveKeys(db, open, "kk"), (j) => j.onRef("kk.repo", "=", "p.repo").onRef("kk.number", "=", "p.number")).select(["p.repo", "p.number", "p.impact", "p.score"]), { alone: true, label: "triage.loadRankInputs.priority" }),
     run === null ? Promise.resolve(new Map()) : loadSettledRows(db, run),
     q.all(q.k.selectFrom("main.item_rank").select(["repo", "number", "score", "breakdown"]), { alone: true, label: "triage.loadRankInputs.ranks" }),
+    q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "result"]).where("kind", "=", "plan").where("state", "=", "done").where("outcome", "=", "replied").orderBy("id"), { alone: true, label: "triage.loadRankInputs.plans" }),
   ]));
+  // Each issue's newest plan gives its size; plans are ordered oldest first, so a later one replaces an earlier one.
+  const planSizes = new Map<RefKey, Size>();
+  for (const p of plans) {
+    let size: unknown;
+    try { size = (JSON.parse(p.result ?? "null") as { plan?: { size?: unknown } } | null)?.plan?.size; } catch { size = undefined; }
+    if (isSize(size)) planSizes.set(refKey(p.repo, Number(p.number)), size);
+  }
   const rated = new Map(prio.map((p) => [refKey(p.repo, p.number), p]));
   const rows = [...items.values()].map((i) => {
     const p = rated.get(refKey(i.repo, i.number));
@@ -55,6 +64,7 @@ export async function loadRankInputs(db: Db, run: string | null): Promise<RankIn
       repo: i.repo, number: i.number, kind: i.kind,
       lines: i.kind === "pr" && (i.additions !== null || i.deletions !== null) ? (i.additions ?? 0) + (i.deletions ?? 0) : null,
       level: (p?.impact ?? null) as Level | null, reach: p?.score ?? null,
+      planSize: i.kind === "issue" ? planSizes.get(refKey(i.repo, i.number)) ?? null : null,
     };
   });
   return { items: rows, settled, old: new Map(ranks.map((r) => [refKey(r.repo, r.number), { score: r.score, breakdown: JSON.parse(r.breakdown) as RankBreakdown }])) };

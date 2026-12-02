@@ -1,4 +1,5 @@
 import type { InstanceConfig } from "./settings.ts";
+import type { ExtraScript } from "../../worker/node.ts";
 
 /** A push of ours that moved a PR's head: the head it was made on and its commit. */
 export type OwnPush = { from: string; to: string };
@@ -52,7 +53,7 @@ export type ControlSnapshot = {
   trips: Map<string, TripRow>;
   limits: Map<string, LimitRow>;
 };
-export type RepoConfig = { readonly optionalChecks: string[]; readonly prBuildsScope: "all" | "outside"; readonly batchSize: number; readonly testRepo: boolean; buildFeature(feature: string): boolean };
+export type RepoConfig = { readonly optionalChecks: string[]; readonly prBuildsScope: "all" | "outside"; readonly mergeQuietMinutes: number; readonly mergeHoldMinutes: number | null; readonly mergeRuns: number; readonly mergeBeta: number; readonly mergeDryRun: boolean; readonly mergeCheck: boolean; readonly testRepo: boolean; readonly toolchain: string | null; readonly ci: "autocraft" | null; readonly ciScripts: ExtraScript[]; buildFeature(feature: string): boolean };
 /** Typed instance properties of the registry (`SETTINGS` in settings.ts) plus the per-repo accessor. */
 export type Config = InstanceConfig & { repo(repo: string): RepoConfig };
 /** The live keys with their defaults applied (`stepParallel` is Infinity for "none"). */

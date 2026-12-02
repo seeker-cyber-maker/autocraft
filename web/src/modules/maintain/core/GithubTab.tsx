@@ -10,7 +10,12 @@ export function GithubTab({ repo, number }: { repo: string; number: number }) {
   if (!g || g.item.repo !== repo || g.item.number !== number) return <Pending error={error} />;
   return (
     <div className="flex flex-col gap-4">
-      {g.ci && <p className="text-sm text-ink/70">{t("CI")}: {g.ci}</p>}
+      {(g.ci || g.ciLog) && (
+        <p className="flex flex-wrap items-center gap-x-3 text-sm text-ink/70">
+          {g.ci && <span>{t("CI")}: {g.ci}</span>}
+          {g.ciLog && <a href={g.ciLog} target="_blank" rel="noreferrer" className="text-accent-ink hover:underline max-md:inline-flex max-md:min-h-11 max-md:items-center">{t("AutoCraft CI log")}</a>}
+        </p>
+      )}
       {g.body ? <Markdown source={g.body} /> : <p className="text-sm text-ink/60">{t("No description.")}</p>}
       <section aria-labelledby={`comments-${number}`}>
         <h2 id={`comments-${number}`} className="mb-1 text-sm font-semibold">{t("Conversation")}</h2>

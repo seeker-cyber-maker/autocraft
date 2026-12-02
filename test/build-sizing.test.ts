@@ -1,11 +1,12 @@
 // Step pod memory per repository: automatic from measured builds, an OOM kill raises it up to the environment's cap, and
-// the step pod carries it, the build priority class and, when the run was placed, the node. The warm target follows the
-// published version's size and whether the nodes reflink.
+// the step pod carries it, the build priority class and, when the run was placed, the node. A step's CPU request follows the
+// cores its measured runs used, between the environment's request and limit. The warm target follows the published version's
+// size and whether the nodes reflink.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { groupsOf, parseSettings, quantity, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { groupsOf, parseSettings, planCpu, quantity, stepCpu, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
 import { warmKeyOf } from "../src/build/tasks.ts";
@@ -80,5 +81,34 @@ test("the warm target is chosen from the published version's size; an operator's
   await setWarmTarget(db, "large", "auto", "op");
   assert.equal(await repoWarmTarget(db, "large"), "pvc");
   assert.equal((await db.all(db.k.selectFrom("build_sizes").select("repo"))).length, 0, "an automatic repo keeps no row");
+  await db.close();
+});
+
+test("a step's CPU request is the median of the cores its measured runs used, between the environment's request and limit", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  const s = parseSettings({ cpuRequest: "4", cpuLimit: "16", toolchainImages: { "rust-stable": "rust-stable:test" } });
+  await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: s }, "op");
+  const at = new Date().toISOString();
+  await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+  const plan: TaskStep[] = ["fetch", "test", "lint"].map((name) => ({ name, cmd: ["true"], network: "none", timeoutSec: 600 }));
+  const build = async (cores: Record<string, number>) => await db.run(db.k.insertInto("build_tasks").values({
+    step: "nightly", repo: "app", head_sha: "a".repeat(40), requires: "{}", plan: JSON.stringify(plan), state: "done", env_id: "pods", queued_at: at, ended_at: at,
+    results: JSON.stringify(Object.entries(cores).map(([step, c]) => ({ step, exitCode: 0, durationMs: 600_000, timedOut: false, cpuMs: c * 600_000 }))),
+  }));
+  for (const c of [10, 12, 14]) await build({ fetch: 0.5, test: c, lint: 30 });
+  const cpu = (await repoSizing(db, "app")).cpu;
+  const floor = quantity(s.cpuRequest) * 1000, cap = quantity(s.cpuLimit) * 1000;
+  assert.ok(stepCpu(s, cpu, "test") > 10_000 && stepCpu(s, cpu, "test") < 14_000, "the median run");
+  assert.equal(stepCpu(s, cpu, "fetch"), floor, "a light step keeps the environment's request");
+  assert.equal(stepCpu(s, cpu, "lint"), cap, "at most the limit");
+  assert.equal(stepCpu(s, cpu, "new step"), floor, "a step without history gets the environment's request");
+
+  const prepared: Prepared = { env: {}, mounts: [], packages: [], checkouts: [] };
+  const pod = stepPod({ s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600, cpu, node: "node-a" }, "rust-stable:test", "autocraft:test", plan, groupsOf(plan)[0]!, prepared, false, "app") as { spec: Record<string, any> };
+  const steps = [...pod.spec.initContainers, ...pod.spec.containers].filter((c: { name: string }) => c.name.startsWith("step-"));
+  assert.deepEqual(steps.map((c: { resources: { requests: { cpu: string } } }) => Math.round(quantity(c.resources.requests.cpu) * 1000)), plan.map((p) => stepCpu(s, cpu, p.name)));
+  assert.ok(steps.every((c: { resources: { limits: { cpu: string } } }) => quantity(c.resources.limits.cpu) === quantity(s.cpuLimit)), "the limit stays the environment's");
+  assert.equal(taskRequest(s, null, 0, false, planCpu(s, cpu, plan)).cpuM, cap, "the run reserves its largest step's request");
   await db.close();
 });

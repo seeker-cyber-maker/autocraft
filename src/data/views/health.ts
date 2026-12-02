@@ -31,6 +31,8 @@ export type HealthFacts = {
   tickFailure: { since: string; state: "warn" | "fail"; error: string } | null;
   /** The runner's job cap and its parts as JSON (src/runner/capacity.ts JobCapacity), as it stored them last. */
   jobCapacity: string | null;
+  /** The runner's latest scale reading as JSON (src/runner/scale.ts ScaleMark). */
+  scale: string | null;
   leaders: LeaderFacts[];
   endpoint: EndpointStatus | null;
   envs: HealthEnv[];
@@ -53,12 +55,7 @@ export type HealthFacts = {
   surge: { trip: TripRow | undefined; held: number };
   runner: RunnerHealth | null;
   takers: TakerRow[] | null;
-  /** The merge step's reads of whether a PR's CI still holds on the default branch, over the last day (audit merge-freshness). */
-  freshness: { target: string | null; details: string | null; at: string }[];
 };
-
-/** How far back the freshness check reads the merge step's freshness reads. */
-export const FRESHNESS_WINDOW_MS = 24 * 3_600_000;
 
 export type HealthOptions = {
   thresholds: HealthThresholds; leaderStaleMs: number; taskQueuedMs: number; foreignWarnMs: number;
@@ -73,7 +70,7 @@ export async function loadTakerRows(db: Db, nowMs: number): Promise<TakerRow[]> 
     .leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
     .leftJoin("main.user_settings as us", (j) => j.onRef("us.login", "=", "t.login").on("us.key", "=", "interactive_slots"))
     .select(["t.id", "t.login", "a.role", "us.value as slots", "h.readiness", "h.until", "h.models", "h.reported_at",
-      (eb) => eb.exists(eb.selectFrom("main.remote_cooloffs as co").select(eb.lit(1).as("one")).whereRef("co.login", "=", "t.login").where("co.until", ">", nowMs)).as("cooled")])
+      (eb) => eb.exists(eb.selectFrom("main.remote_runner_cooloffs as co").select(eb.lit(1).as("one")).whereRef("co.token_id", "=", "t.id").where("co.until", ">", nowMs)).as("cooled")])
     .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(nowMs).toISOString()).where("a.role", "=", "operator"))) as unknown as TakerRow[];
 }
 
@@ -86,7 +83,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
   const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
-    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, freshness] = await db.together(() => Promise.all([
+    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -114,17 +111,17 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     control.readConfig(db, [control.SETTINGS.coreV2.name]),
     q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind as kind", "wait_ref as ref", "wait_since as since", "wait_until as until", "wait_detail as detail"])
       .where("state", "=", "waiting").where("wait_kind", "is not", null).orderBy("wait_since")),
-    q.all(q.k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "merge-freshness").where("at", ">=", new Date(nowMs - FRESHNESS_WINDOW_MS).toISOString())),
   ]));
   // Reading the unbound logins costs a scan, so it waits for an error that could make it matter.
   const unbound = syncState.author_ids_error ? new Set((await mirror.loadUnboundLoginPrs(db)).map((r) => r.login)).size : 0;
   const ackAt = ack?.at ?? null;
   return {
     heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null,
+    scale: lanes.get("mark|scale|")?.value ?? null,
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
     syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
-    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, freshness,
+    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers,
   };
 }

@@ -1,13 +1,21 @@
 // The fence of a process that works as the leader of a role (src/db/leader.ts). Every write transaction it opens on
-// Postgres checks, right after it takes the writer lock, that the role's lease (`leader_leases`) still has the epoch this
-// process won; a later winner moves the epoch, so the writes of a process that lost its lease fail. Child processes inherit the fence through
-// AUTOCRAFT_FENCE, so a job's writes are fenced with its runner's.
+// Postgres takes the role's fence lock shared and then checks that the role's lease (`leader_leases`) still has the epoch
+// this process won. A later winner takes the fence lock exclusive before it moves the epoch, so each write of a process
+// that lost its lease committed before the move or fails. Child processes inherit the fence through AUTOCRAFT_FENCE, so a
+// job's writes are fenced with its runner's.
 import { envVar } from "../env.ts";
 import type { Db } from "./index.ts";
 import { queryDb } from "./query-db.ts";
 
 export type LeaderRole = "runner" | "periodic";
 export const LEADER_ROLES: readonly LeaderRole[] = ["runner", "periodic"];
+
+/** First key of the fence locks, taken as two 32-bit keys (this, the role's number): a space apart from the other advisory locks. */
+const FENCE_LOCK = 0x61636665; // "acfe"
+const roleKey = (role: LeaderRole): number => LEADER_ROLES.indexOf(role) + 1;
+
+/** The call a takeover of `role` runs before it moves the epoch: it waits for every fenced write under way to end. */
+export const takeoverLockSql = (role: LeaderRole): string => `pg_advisory_xact_lock(${FENCE_LOCK}, ${roleKey(role)})`;
 
 /** SQLSTATE of a write refused by the fence. */
 export const FENCED_CODE = "ACF01";
@@ -35,13 +43,14 @@ export function currentFence(): Fence | null {
 }
 
 /**
- * The statement a write transaction runs after its writer lock (empty when the process has no fence). The role and epoch
- * are checked values, so they go in as literals; the statement has no parameters and runs in the BEGIN round trip.
+ * The statements a write transaction runs after its other locks (empty when the process has no fence): the fence lock
+ * shared, then the epoch check, which as a statement of its own reads the lease as committed once the lock is held. The
+ * role and epoch are checked values, so they go in as literals; nothing has parameters, and it runs in the BEGIN round trip.
  */
 export function fenceSql(): string {
   const f = currentFence();
   if (!f) return "";
-  return `; DO $fence$BEGIN IF NOT EXISTS (SELECT 1 FROM leader_leases WHERE role = '${f.role}' AND epoch = ${f.epoch}) THEN `
+  return `; SELECT pg_advisory_xact_lock_shared(${FENCE_LOCK}, ${roleKey(f.role)}); DO $fence$BEGIN IF NOT EXISTS (SELECT 1 FROM leader_leases WHERE role = '${f.role}' AND epoch = ${f.epoch}) THEN `
     + `RAISE EXCEPTION 'this process no longer leads the ${f.role}: another copy took over' USING ERRCODE = '${FENCED_CODE}'; END IF; END$fence$`;
 }
 

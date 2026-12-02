@@ -30,7 +30,7 @@ const firstSentence = (text: string): string => /^.*?\.(?=\s|$)/.exec(text)?.[0]
 const CORE_CHOICES: readonly (Omit<TaskChoice, "models"> & { prompts: readonly ClaudePromptId[] })[] = [
   { id: "review", title: "Review", about: "Reviews a pull request at its head, or an issue, in the item's workspace session.", prompts: ["task.review.full", "task.review.delta", "task.review.final", "task.review.issue"] },
   { id: "fixup", title: "Fix-up", about: "Fixes review findings, red CI and merge conflicts on a pull request's branch.", prompts: ["task.fix", "task.ci-fix", "task.conflict"] },
-  { id: "fix", title: "Implement", about: "Implements an issue and opens its pull request.", prompts: ["task.implement"] },
+  { id: "fix", title: "Implement", about: "Plans and implements an issue and opens its pull request.", prompts: ["task.plan", "task.implement"] },
   { id: "postmerge", title: "Post-merge review", about: "Reviews a merged pull request that AutoCraft changed after its approval.", prompts: ["task.review.post-merge"] },
 ];
 
@@ -39,7 +39,7 @@ export function taskChoiceOf(kind: TaskKind, scope: string | null): string | nul
   switch (kind) {
     case "review": return scope === "post-merge" ? "postmerge" : "review";
     case "fix": case "ci-fix": case "conflict": return "fixup";
-    case "implement": return "fix";
+    case "implement": case "plan": return "fix";
     case "do": case "update": return null;
   }
 }
@@ -53,7 +53,7 @@ export const TASK_CHOICES: readonly TaskChoice[] = [
     ? CORE_CHOICES.map(({ prompts, ...c }) => ({ ...c, models: CLAUDE_MODELS.filter((m) => prompts.some((id) => (CLAUDE_PROMPTS[id].models as readonly string[]).includes(m))) }))
     : [{ id: s.id, title: s.title, about: firstSentence(s.description), models: CLAUDE_MODELS.filter((m) => s.models.some((x) => x.model === m)) }]),
   {
-    id: OTHER_TASK, title: "Other", about: "Calls of steps outside the stages above: the security scan's checks and private fixes, Discord mentions, searches and issue drafts, and any call whose step is not known.",
+    id: OTHER_TASK, title: "Other", about: "Calls of steps outside the stages above: the security scan's checks and private fixes, Discord mentions, searches and issue drafts, the self-evaluation's investigations, and any call whose step is not known.",
     models: CLAUDE_MODELS.filter((m) => Object.values(CLAUDE_PROMPTS).some((p) => /^(security|discord)\./.test(p.id) && (p.models as readonly string[]).includes(m))),
   },
 ];

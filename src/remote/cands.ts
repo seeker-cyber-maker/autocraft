@@ -6,15 +6,23 @@ import { sortQueue } from "../agents/call.ts";
 import { claimClass } from "./claim-class.ts";
 import { scaled } from "./time-scale.ts";
 
-/** A call this login released is not offered to it again for this long (its helper could not run it). */
+/** A call a Task Runner released or failed is not offered to it again for this long (it could not run it). */
 export const RELEASE_SKIP_MS = scaled(10 * 60_000);
 
-/** The login a give-back keeps the call from (lowercase) and until when; null when no give-back's wait is running. */
-export function releaseSkip(r: Pick<QueuedCall, "releasedBy" | "releasedAt" | "releaseWaitMs">, nowMs: number): { login: string; until: number } | null {
+/**
+ * The give-back whose wait is running: the runner token it keeps the call from (`tokenId`; null on rows of before the token was
+ * stored, which keep it from every runner of `login`), its user (lowercase) and until when; null when no wait is running.
+ */
+export type ReleaseSkip = { login: string; tokenId: number | null; until: number };
+export function releaseSkip(r: Pick<QueuedCall, "releasedBy" | "releasedToken" | "releasedAt" | "releaseWaitMs">, nowMs: number): ReleaseSkip | null {
   if (r.releasedBy === null || r.releasedAt === null) return null;
   const until = r.releasedAt + (r.releaseWaitMs ?? RELEASE_SKIP_MS);
-  return until >= nowMs ? { login: r.releasedBy, until } : null;
+  return until >= nowMs ? { login: r.releasedBy, tokenId: r.releasedToken, until } : null;
 }
+
+/** Whether a give-back's wait keeps the call from runner `r`. */
+export const skipsRunner = (s: Pick<ReleaseSkip, "login" | "tokenId"> | null | undefined, r: { login: string; tokenId: number }): boolean =>
+  !!s && (s.tokenId !== null ? s.tokenId === r.tokenId : s.login === r.login.toLowerCase());
 
 /** A queued call with the column-named fields the shared rules read. */
 export type Cand = QueuedCall & { prompt_id: string; parent_id: number | null; sticky_login: string | null; seen_at: number };

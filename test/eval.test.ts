@@ -2,7 +2,8 @@
 // counting what it saw before; filing makes one issue per cause and puts new evidence in one comment a day.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { loadEvalCauses, saveEvalCauses, type EvalCause } from "../src/data/eval/index.ts";
+import { loadEvalCauses, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
+import { detect } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import type { EvalFinding } from "../src/eval/prompt.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
@@ -116,4 +117,29 @@ test("posted text carries no known login (bare, mentioned, in code or a path), h
   const text = posted.join("\n");
   for (const gone of ["dana-k", "bob-dev", "jdoe", "someone-else", "@", "dana@example.org", "runner.internal", "example-host", "svc.cluster", "secretrepo"]) assert.ok(!text.includes(gone), `${gone} is posted`);
   assert.ok(text.includes("a Task Runner owner") && text.includes("src/core/answer.ts:40"));
+});
+
+test("a build is slow only when it is both long and well over its own repo and step's median", () => {
+  const M = 60_000;
+  let id = 0;
+  // A build of `min` minutes that ended `agoH` hours before NOW.
+  const build = (repo: string, step: string, min: number, agoH = 1): EvalFacts["builds"][number] => {
+    const end = NOW - agoH * H;
+    return { id: ++id, step, repo, number: null, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + M), endedAt: iso(end), steps: [{ step: "test", durationMs: (min - 2) * M }] };
+  };
+  const builds = [
+    // Usual builds of 10 to 16 minutes, the 16-minute one within its median's range; one of 40 minutes.
+    build("app", "ci", 10, 30), build("app", "ci", 12, 50), build("app", "ci", 14, 70), build("app", "ci", 16), build("app", "ci", 40),
+    // Another step of the same repo is not compared with it: its builds are all long.
+    build("app", "car", 40, 30), build("app", "car", 42, 50), build("app", "car", 45),
+    // Well over the median but short.
+    build("lib", "ci", 2, 30), build("lib", "ci", 2, 50), build("lib", "ci", 2, 70), build("lib", "ci", 9),
+    // Too few builds for a median.
+    build("tool", "ci", 5, 30), build("tool", "ci", 60),
+    // Slow, but it ended before the last 24 hours.
+    build("app", "ci", 50, 30),
+  ];
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds, taskRuns: [], firstCalls: [], podPhases: [] };
+  const slow = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow").flatMap((g) => g.evidence.map((e) => e.id));
+  assert.deepEqual(slow, [`build:${builds[4]!.id}`]);
 });

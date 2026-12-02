@@ -16,6 +16,7 @@ import { NoTakerError, WaitLimitError } from "../agents/call.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError } from "../effects/infra.ts";
 import { withdrawIfStopped } from "./stop.ts";
+import { runLane } from "../runner/core-route.ts";
 
 export const PUSH_CHECK_ID = "task.push-check";
 /** The most a push check waits in the call queue for its Task Runner. */
@@ -52,8 +53,8 @@ export function readPushCheck(text: string): GateProblem[] | null {
 }
 
 /**
- * Step 5. The call goes to the Task Runner of the task's open run, as the session's turns do: in one of that runner's slots, or
- * in the maintainer's own lane for their own `do` task. No runner, no taker in time or a failed call is infra (runner or call);
+ * Step 5. The call goes to the Task Runner of the task's open run, as the session's turns do (src/runner/core-route.ts runLane): in
+ * one of that runner's slots, or in the maintainer's own lane for their own `do` task on their own runner. No runner, no taker in time or a failed call is infra (runner or call);
  * a reply that is not the verdict is the call's failure too.
  */
 export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]> {
@@ -68,7 +69,7 @@ export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]
   const title = (await loadItems(db, items, "text")).get(refKey(task.item.repo, task.item.number))?.title ?? "";
   const parts = claudeParts(PUSH_CHECK_ID, [pushCheckInput(input, title)], false);
   const tier = tierOfModel(model);
-  const own = task.kind === "do" && task.requestedBy?.login === login;
+  const own = runLane(task, login) === "own";
   const args = claudeArgs(PUSH_CHECK_ID, model, false, undefined, parts.system);
   let out: Awaited<ReturnType<typeof awaitCall>>, id: number;
   try {

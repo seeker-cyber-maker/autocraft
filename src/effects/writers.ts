@@ -10,12 +10,15 @@ import { effectMarker, mayHaveSent, type EffectWriters } from "./outbox.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
+import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreEffect, guardCoreFiling, guardCoreRuns } from "../github/guard.ts";
 import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
+import { writeMergeCheck } from "../merge/check.ts";
+import { CI_RERUN_ID, ciRepos, rerunCi } from "../autoci/index.ts";
 import { readLive } from "../github/live.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -141,6 +144,13 @@ async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: Ef
   if ("refused" in g) throw new Error(g.refused);
   const rerun: string[] = [];
   for (const id of e.runIds) {
+    // A failed AutoCraft CI check runs again in AutoCraft's build pods; nothing is written to GitHub until its check is.
+    if (id === CI_RERUN_ID) {
+      const r = await rerunCi(db, { repo: e.item.repo, number: e.item.number, head: e.head }, ACTOR);
+      if ("refused" in r) throw new Error(`${itemId(e.item)}: ${r.refused}`);
+      rerun.push(id);
+      continue;
+    }
     const r = await ghRerunFailed({ db, login: ACTOR }, d.exec, g, Number(id), { head: e.head, effect: row.id });
     if (r.code !== 0) throw failed(`${itemId(e.item)}: run ${id} was not rerun`, r);
     rerun.push(id);
@@ -148,14 +158,26 @@ async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: Ef
   return { rerun };
 }
 
-/** Restarts the head's workflow runs that never reported; a run still being cancelled is a failure the retry series sends again. */
+/**
+ * Restarts the head's workflow runs that never reported, and in a repo whose CI AutoCraft runs, its AutoCraft CI run there (last,
+ * so a send the retry series repeats does not restart it twice); a run still being cancelled is a failure the retry series
+ * sends again. In such a repo a workflow read GitHub refuses does not fail the send once the AutoCraft CI run restarted.
+ */
 async function restartCi(db: Db, d: WriterDeps, e: Of<"restart-ci">, row: EffectRow): Promise<RestartResult> {
   const g = await guardCoreRuns(db, e.item, "cifix", e.head, e.as);
   if ("refused" in g) throw new Error(g.refused);
+  const ours = (await ciRepos(db)).has(e.item.repo);
   const r = await ghRestartRuns({ db, login: ACTOR }, d.exec, g, { effect: row.id });
-  if ("off" in r) throw failed(`${itemId(e.item)}: the CI runs at ${e.head.slice(0, 8)} were not restarted`, r.off);
-  if (r.waiting.length) throw new InfraError("github", `${itemId(e.item)}: run ${r.waiting.join(", ")} is still being cancelled; it is rerun on the next send`);
-  return { runs: r.runs, cancelled: r.cancelled, rerun: r.rerun };
+  if ("off" in r && !ours) throw failed(`${itemId(e.item)}: the CI runs at ${e.head.slice(0, 8)} were not restarted`, r.off);
+  if (!("off" in r) && r.waiting.length) throw new InfraError("github", `${itemId(e.item)}: run ${r.waiting.join(", ")} is still being cancelled; it is rerun on the next send`);
+  const workflows = "off" in r ? { runs: 0, cancelled: [], rerun: [] } : { runs: r.runs, cancelled: r.cancelled, rerun: r.rerun };
+  if (!ours) return workflows;
+  const ci = await rerunCi(db, { repo: e.item.repo, number: e.item.number, head: e.head }, ACTOR);
+  if ("refused" in ci) {
+    if ("off" in r) throw failed(`${itemId(e.item)}: the CI runs at ${e.head.slice(0, 8)} were not restarted`, r.off);
+    return workflows;
+  }
+  return { ...workflows, runs: workflows.runs + 1, ciRun: ci.id };
 }
 
 async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Promise<unknown> {
@@ -293,6 +315,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     comment: (db, e, row) => comment(db, d, e, e.body, noteOf(e), "core-comment", row),
     "comment-edit": (db, e, row) => editComment(db, d, e, row),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
+    "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),
     reply: (db, e, row) => reply(db, d, e, row),
     "approve-runs": (db, e, row) => approveRuns(db, d, e, row),
     "rerun-failed": (db, e, row) => rerunFailed(db, d, e, row),
@@ -305,5 +328,6 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     notify: (db, e) => notify(db, d, e),
     assignment: (db, e, row) => assignment(db, d, e, row),
     ...redMainWriters(),
+    ...carryWriters(),
   };
 }

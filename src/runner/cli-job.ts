@@ -12,7 +12,7 @@ import { cliGate, jobLimit } from "./autopilot.ts";
 import { checkRequest, endJob, JobError } from "./jobs.ts";
 import { logsDir } from "./runner.ts";
 import { loadSteps, type StepDef } from "./steps.ts";
-import { claimCliJob, setPids } from "../data/jobs/index.ts";
+import { claimCliJob, jobsWrite, setPids } from "../data/jobs/index.ts";
 import type { Db } from "../db/index.ts";
 
 /** How a command maps to a step. `apply`: a job only with --apply (a dry run without it stays read-only); `dry-run`: a job unless --dry-run; `always`: always. */
@@ -51,8 +51,9 @@ export async function runCliJob(db: Db, req: CliRequest): Promise<number> {
   let job: { id: number; logPath: string };
   try {
     const { step, params } = await checkRequest(db, req.step, req.params);
-    // The gate and the insert are one write transaction, so two CLI runs cannot both pass the gate.
-    job = await db.write(async () => {
+    // The gate and the insert are one write transaction under the job queue's domain, so neither another CLI run nor a runner's
+    // claim (claimJob) can pass its gate in between.
+    job = await jobsWrite(db, async () => {
       const why = await cliGate(db, step, steps, params);
       if (why) throw new JobError(409, why);
       const lim = await jobLimit(db, step, Date.now(), typeof params.limit === "number" ? params.limit : undefined);

@@ -1,6 +1,6 @@
 import type { Api } from "./client";
 import { requestProject, SCOPE_HEADER } from "./scope";
-import type { MySettings, MySettingsChange, PendingRunnerLogin, User } from "./types";
+import type { MySettings, MySettingsChange, PendingRunnerLogin, User, WebErrorReport } from "./types";
 
 /** Query string from the set fields; booleans as 1 / 0. */
 function qs(f: object): string {
@@ -95,6 +95,18 @@ export function createHttpApi(): Api {
     }),
     repos: () => get("/api/repos"),
     repoOwners: () => get("/api/repos/owners"),
+    // Outside `call`: a report must not send the page to sign-in or refresh the views.
+    reportError: async (report: WebErrorReport) => {
+      if (!csrf) return;
+      await fetch("/api/web-errors", {
+        method: "POST",
+        headers: { "content-type": "application/json", [CSRF_HEADER]: csrf },
+        body: JSON.stringify(report),
+        credentials: "same-origin",
+        cache: "no-store",
+        keepalive: true,
+      }).catch(() => {});
+    },
     health: () => get("/api/health"),
     search: (q) => (q.trim() ? get(`/api/search?${new URLSearchParams({ q })}`) : Promise.resolve([])),
     progress: () => get("/api/progress"),
@@ -112,7 +124,11 @@ export function createHttpApi(): Api {
       github: (repo, number) => get(`/api/v2/items/${encodeURIComponent(repo)}/${number}/github`),
       events: (repo, number, before) => get(`/api/v2/items/${encodeURIComponent(repo)}/${number}/events${qs({ before })}`),
       notesRead: (repo, number) => post(`/api/v2/items/${encodeURIComponent(repo)}/${number}/notes/read`, {}),
+      withdraw: (repo, number, key) => post(`/api/v2/items/${encodeURIComponent(repo)}/${number}/withdraw`, { key }),
       stats: () => get("/api/v2/stats"),
+      statsHeadline: (days) => get(`/api/v2/stats/headline${qs({ days })}`),
+      statsCost: (days) => get(`/api/v2/stats/cost${qs({ days })}`),
+      statsRates: (window) => get(`/api/v2/stats/rates${qs({ window })}`),
       request: (body) => post("/api/v2/request", body),
     },
     mainCi: () => get("/api/main-ci"),
@@ -156,6 +172,7 @@ export function createHttpApi(): Api {
       revoke: (id) => post("/api/runners/revoke", { id }),
       setScopes: (id, scopes) => post("/api/runners/scopes", { id, ...scopes }),
       rename: (id, label) => post("/api/runners/rename", { id, label }),
+      setMaxCalls: (id, maxCalls) => post("/api/runners/settings", { id, maxCalls }),
     },
     access: {
       overview: () => get("/api/access"),

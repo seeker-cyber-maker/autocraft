@@ -4,6 +4,9 @@ import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
 import { readMessage, request, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
 import type { Request } from "../src/commands/contract.ts";
 import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
+import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
+import { conflictKind } from "../src/task/kinds/conflict.ts";
+import { applyIntent } from "../src/item/reduce.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -14,7 +17,7 @@ function rowOf(o: Partial<ItemRow> = {}): ItemRow {
   return {
     item: ITEM, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
-    parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: AT, ...o,
+    parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 1, updatedAt: AT, ...o,
   };
 }
 
@@ -25,19 +28,20 @@ function recommendation(): Question {
   };
 }
 
-const factsOf = (row: ItemRow, question: Question | null): Facts =>
-  ({ item: ITEM, kind: "pr", row, question, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" } }) as unknown as Facts;
+const factsOf = (row: ItemRow, question: Question | null, asker: Task | null = null): Facts =>
+  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
 
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
-function world(row: ItemRow, question: Question | null, o: { asked?: Question } = {}) {
+function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task } = {}) {
   const events: ItemEvent[] = [];
+  const tasks: TaskSpec[] = [];
   const notes: string[][] = [];
   const queued: { item: { repo: string; number: number }; key: string }[] = [];
   let state = { row, question };
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
-    facts: async () => factsOf(state.row, state.question),
+    facts: async () => factsOf(state.row, state.question, o.asker),
     question: async (_db, id) => (o.asked?.id === id ? o.asked : null),
     questions: async () => (o.asked ? [o.asked] : []),
     quiet: async () => new Set(),
@@ -46,7 +50,9 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
       events.push(e);
       if ((e.kind === "command" || e.kind === "answer") && e.commands) {
         const q = e.kind === "answer" ? state.question : null;
-        state = { row: applyCommands(state.row, e.commands, e.by, { question: q, head: "h1", seenHead: seenHeadOf(e), live: { pushing: null, readOnly: [] } }).row, question: e.kind === "answer" ? null : state.question };
+        const applied = applyCommands(state.row, e.commands, e.by, { question: q, head: "h1", seenHead: seenHeadOf(e), live: { pushing: null, readOnly: [] }, asker: o.asker ?? null });
+        tasks.push(...applied.tasks);
+        state = { row: applied.row, question: e.kind === "answer" ? null : state.question };
       }
       return {} as Reduced;
     },
@@ -62,11 +68,11 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
     write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
-  return { store, events, notes, queued, now: () => state };
+  return { store, events, notes, queued, tasks, now: () => state };
 }
 
 /** The dashboard's options (src/dash/api/v2/request.ts). */
-const DASHBOARD: RequestOptions = { replyLater: true, notes: true, chatItem: true, refuseWithoutRunner: true };
+const DASHBOARD: RequestOptions = { replyLater: true, notes: true, refuseWithoutRunner: true };
 
 const send = (text: string, w: ReturnType<typeof world>, extra: Partial<Request> = {}, o: RequestOptions = {}) =>
   request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text, via: "github", ...extra }, { store: w.store, readers: false, now: () => AT, ...o });
@@ -147,7 +153,7 @@ test("close on several items makes one effect per item", () => {
 test("a question from the dashboard with no Task Runner of the sender's own is refused at once; commands still run", async () => {
   const offline = (w: ReturnType<typeof world>) => { w.store.ownRunner = async () => ({ first: "mira", ready: false, why: "offline" }); return w; };
   const q = offline(world(rowOf(), null));
-  const r = await send("why does the export drop the alpha channel?", q, { via: "dashboard" }, DASHBOARD);
+  const r = await send("ask why does the export drop the alpha channel?", q, { via: "dashboard" }, DASHBOARD);
   assert.equal(r.kind, "refused");
   assert.equal(r.kind === "refused" && r.code, "no-runner");
   assert.equal(q.events.length, 0);
@@ -163,7 +169,7 @@ test("a question from the dashboard with no Task Runner of the sender's own is r
 test("on a surface that takes a late reply, text the parser cannot read is recorded at once and its read job answers it once", async () => {
   const w = world(rowOf(), null);
   w.store.talk = async () => ({ state: "busy", ahead: 2, changes: false });
-  const readers = { choose: async () => null, translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.97 };
+  const readers = { choose: async () => null, translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   const r = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "get this in", via: "dashboard" }, { ...DASHBOARD, store: w.store, now: () => AT, readers });
   assert.equal(r.kind, "waiting");
   assert.deepEqual(w.events.map((e) => e.kind), ["message"]);
@@ -180,17 +186,77 @@ test("on a surface that takes a late reply, text the parser cannot read is recor
   // A job that stopped after it applied the reading, before it replied, answers with what ran and reads nothing again.
   w.events.pop();
   let reads = 0;
-  await readMessage(null as never, w.queued[0]!, { store: w.store, now: () => AT, readers: { ...readers, translate: async () => (reads++, { command: "merge", confidence: 0.9 }) } });
+  await readMessage(null as never, w.queued[0]!, { store: w.store, now: () => AT, readers: { ...readers, translate: async () => (reads++, { plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }) } });
   assert.equal(reads, 0);
   assert.deepEqual(w.events.map((e) => e.kind), ["message", "command", "reply"]);
   assert.equal(w.events[2]!.kind === "reply" && w.events[2]!.text, "Approved for merge by mira.");
+});
+
+test("prose goes to the router whatever command words it holds: instructions become the fix's words as written, and a natural command reads as that command", async () => {
+  const paragraph = "The loader drops rows when two ids match.\nKeep both, merge them into one entry with a counter, and do not touch the export path.";
+  const instructions = world(rowOf(), null);
+  const asFix = { choose: async () => ({ "fix as written": 0.95, merge: 0.02 }), translate: async () => null, score: async () => null };
+  const r = await send(paragraph, instructions, {}, { readers: asFix });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual(r.kind === "applied" && r.reading.commands, [{ word: "do", instructions: paragraph, form: "push" }], "the paragraph, line break included, is the instructions; its merge approves nothing");
+
+  // Jev choosing none of the commands is not the end: Haiku reads the text, and Jev's score of that reading decides.
+  const natural = world(rowOf(), null);
+  const viaHaiku = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
+  await send("could you get this one in for me", natural, {}, { readers: viaHaiku });
+  assert.equal(natural.now().row.goal, "merge");
+  const polite = world(rowOf(), null);
+  await send("go ahead and merge this one", polite, {}, { readers: { choose: async () => ({ merge: 0.97, "fix as written": 0.01 }), translate: async () => null, score: async () => 0.97 } });
+  assert.equal(polite.now().row.goal, "merge", "a command in polite words is the router's: Jev's clear choice runs it, with Jev's score of merge against the text alone");
+  // Without that text-only score a merge Jev chose does not run: the choice question shows model-written recommendation text.
+  const unscored = world(rowOf(), null);
+  await send("go ahead and merge this one", unscored, {}, { readers: { choose: async () => ({ merge: 0.97, "fix as written": 0.01 }), translate: async () => null, score: async () => null } });
+  assert.equal(unscored.now().row.goal, null);
+
+  // Neither reader reads it: nothing runs, and the reply quotes no command word picked out of the prose.
+  const unread = world(rowOf(), null);
+  const none = await send(paragraph, unread, {}, { readers: { choose: async () => ({ "none of these": 0.8 }), translate: async () => null, score: async () => null } });
+  assert.equal(none.kind, "ambiguous");
+  assert.doesNotMatch(none.kind === "ambiguous" ? none.line : "", /I read “/);
+  assert.equal(unread.now().row.goal, null);
+});
+
+test("on an item approved for merge, a reading that runs a fix merges after it: hedges, later times and process clauses stay proposals, and a merge Haiku reads needs Jev's clear lead", async () => {
+  const approved = { goal: "merge" as const, state: "working" as const, approved: { login: "ola", at: AT, via: "discord" as const } };
+  const asFix = { choose: async () => ({ "fix as written": 0.95, merge: 0.02 }), translate: async () => null, score: async () => null };
+  const hedged = world(rowOf(approved), null);
+  const r = await send("maybe rename the helper later?", hedged, {}, { readers: asFix });
+  assert.equal(r.kind, "ambiguous");
+  assert.equal(hedged.now().row.requests.length + hedged.events.filter((e) => e.kind === "command").length, 0, "nothing runs");
+
+  // The not and when of instructions doubt nothing on an item with no approval; on an approved one the fix would merge, so it is proposed.
+  const words = "When the file is empty, do not write the header.";
+  const free = await send(words, world(rowOf(), null), {}, { readers: asFix });
+  assert.equal(free.kind, "applied");
+  assert.equal((await send(words, world(rowOf(approved), null), {}, { readers: asFix })).kind, "ambiguous");
+
+  // Instructions after a colon that put the merge off run the fix and take the item off the merge until a person approves again.
+  const waits = world(rowOf(approved), null);
+  assert.equal((await send("fix-up: rename the helper, let me look before it goes in", waits)).kind, "applied");
+  assert.equal(waits.now().row.approved, null);
+
+  // Jev chose none and Haiku reads a merge that Jev scores low: proposed, not run.
+  const low = world(rowOf(), null);
+  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.75 };
+  assert.equal((await send("could you get this one in for me", low, {}, { readers: lowMerge })).kind, "ambiguous");
+  assert.equal(low.now().row.goal, null);
+  // A high score with Jev's own choice close behind is proposed too.
+  const close = world(rowOf(), null);
+  const rivalled = { choose: async () => ({ "fix as written": 0.7, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
+  assert.equal((await send("could you get this one in for me", close, {}, { readers: rivalled })).kind, "ambiguous");
+  assert.equal(close.now().row.goal, null);
 });
 
 test("a replayed surface message is recorded and read once, and its reply goes to the surface once, from the first item", async () => {
   const w = world(rowOf(), null);
   w.store.facts = async (_db, item) => factsOf({ ...w.now().row, item }, null);
   w.store.tracked = async () => new Set(["photocraft"]);
-  const readers = { choose: async () => null, translate: async () => ({ command: "hold", confidence: 0.9 }), score: async () => 0.97 };
+  const readers = { choose: async () => null, translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "hold" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   const items = [ITEM, { repo: "photocraft", number: 13 }];
   const sent = () => request(null as never, { actor: { login: "mira", githubId: 1 }, on: null, items, text: "pause these two", via: "discord", replyTo: "discord:1/2/3" },
     { store: w.store, now: () => AT, readers, replyLater: true });
@@ -257,4 +323,101 @@ test("ignore drops a link to a pull request the item waits on, and is refused fo
   const other = await send("ignore lib#213", a);
   assert.notEqual(other.kind, "applied", "a pull request the item does not wait on is refused");
   assert.equal(a.events.length, 1);
+});
+
+test("review and implement on an issue reviews it first, and implement: words become the implementation's instructions", async () => {
+  const issue = () => world(rowOf({ kind: "issue" }), null);
+  const a = issue();
+  await send("review and implement", a);
+  assert.deepEqual([a.now().row.goal, a.now().row.afterReview], ["review", "implement"]);
+  const later = issue();
+  await send("implement and review", later);
+  assert.equal(later.now().row.goal, "implement", "a review named after implement is not a review first");
+
+  const b = issue();
+  await send("implement: store the setting per document", b);
+  const e = b.events[0]!;
+  assert.ok(e.kind === "command" && !e.commands?.some((c) => c.word === "do"), "no change is pushed to an issue");
+  assert.equal(b.now().row.goal, "implement");
+  assert.ok(b.now().row.parts.some((p) => p.source === "person" && p.state === "planned" && p.title.includes("per document")));
+});
+
+test("autorepin off ends the autorepins people asked for, and says when there is none", () => {
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const repin = (id: number, requestedBy: typeof by | null) => ({
+    id, item: ITEM, kind: "do" as const, scope: "push" as const, pushes: true, instruction: "lib#4", trigger: { preset: "autorepin" as const }, requestedBy, headAtStart: "h1",
+    state: "queued" as const, outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: AT, endedAt: null,
+  });
+  const { id: _id, state: _s, outcome: _o, result: _r, pushedHead: _p, tries: _t, infraFailures: _i, notBefore: _n, sessionId: _x, createdAt: _c, endedAt: _e, ...queued } = repin(0, by);
+  const off = [{ word: "autorepin" as const, target: "off" }];
+  const on = applyCommands(rowOf({ goal: "merge", requests: [queued] }), off, by, { question: null, head: "h1", live: { pushing: { task: repin(5, by), claimed: true }, readOnly: [] } });
+  assert.deepEqual([on.tasks.length, on.cancel, on.row.requests.length], [0, [5], 0]);
+
+  const none = applyCommands(rowOf({ goal: "merge" }), off, by, { question: null, head: "h1", live: { pushing: { task: repin(6, null), claimed: true }, readOnly: [] } });
+  assert.deepEqual([none.tasks.length, none.cancel], [0, []], "AutoCraft's own repin of a merged pin is not a person's to turn off");
+  assert.notEqual(none.line, on.line);
+});
+
+test("steps asked for in order run as the sequence they make, keep how they were read on the event, and never in another order", async () => {
+  const text = "review it, fix what you find, leave the merge to me";
+  const readers = (skills: { skill: "review" | "fix-up" | "merge" }[], dist: Record<string, number> = { "fix-up": 0.5, "none of these": 0.3, review: 0.1 }) => ({
+    choose: async () => dist,
+    translate: async () => ({ plan: { kind: "skills" as const, skills, weight: null }, confidence: 0.9 }),
+    score: async () => 0.95,
+  });
+  // Review, then fix-up: the fix-up's full review finds what to fix, and it comes back with no merge approval.
+  const w = world(rowOf(), null);
+  await send(text, w, {}, { readers: readers([{ skill: "review" }, { skill: "fix-up" }]) });
+  assert.deepEqual([w.now().row.goal, w.now().row.afterReview, w.now().row.approved], ["review", "fix-up", null]);
+  const e = w.events.find((x) => x.kind === "command");
+  assert.ok(e?.kind === "command" && e.read?.reader === "haiku" && e.read.score! >= e.read.bar! && e.read.haikuConfidence !== undefined, "the event says Haiku read it, with its score and bar");
+  // On an item approved for merge the fix-up would merge after it, against the words about the merge: it is only proposed.
+  const approved = world(rowOf({ goal: "merge", approved: { login: "mira", at: AT, via: "github" } }), null);
+  assert.equal((await send(text, approved, {}, { readers: readers([{ skill: "review" }, { skill: "fix-up" }]) })).kind, "ambiguous");
+  // A merge before a review is no sequence the workflow has: it does not run as review and merge.
+  const reordered = world(rowOf(), null);
+  assert.equal((await send("merge it, then review it", reordered, {}, { readers: readers([{ skill: "merge" }, { skill: "review" }], { "none of these": 0.9 }) })).kind, "ambiguous");
+  assert.equal(reordered.now().row.goal, null);
+});
+
+test("an answer in words to the question a task asked runs that task again with the words; a bare yes runs its recommended option", async () => {
+  const mira = { login: "mira", at: AT, via: "github" as const };
+  const asker: Task = {
+    id: 40, item: ITEM, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { update: "github:mira:1", replyTo: { via: "github" } }, requestedBy: mira,
+    headAtStart: "h1", state: "done", outcome: "needs-decision", result: null, pushedHead: null, tries: 1, infraFailures: 0, notBefore: null, sessionId: null, createdAt: AT, endedAt: AT,
+  };
+  // The conflict session's options are prose: each becomes the task run again with it, the first the recommendation.
+  const report: SessionReport = { outcome: "needs-decision", summary: "main deleted test/mcp.test.ts, which this PR changes.", question: { kind: "decision",
+    text: "How should this merge handle test/mcp.test.ts?", recommendation: [], options: [
+      { label: "Allow the deletion and move the new test into an existing file", commands: [] }, { label: "Keep the file", commands: [] },
+    ] } };
+  const end = conflictKind.end(asker, report);
+  assert.ok(end.end === "outcome" && end.outcome === "needs-decision" && end.result.question);
+  const asked = end.result.question;
+  assert.deepEqual(asked.recommendation, [{ word: "answer", instructions: "Allow the deletion and move the new test into an existing file" }]);
+  const question: Question = { id: 21, item: ITEM, ...asked, cause: { kind: "decision", head: "h1", taskId: 40 }, taskId: 40, askedAt: AT, inbox: ["mira"], state: "open" };
+
+  // The maintainer's own words: the router's answer choice, which runs the conflict task again with them as written.
+  const words = "A: allow the deletion of test/mcp.test.ts, since main removed it; move the pull request's 1 MiB request body test into an existing test file that covers MCP request handling.";
+  const w = world(rowOf({ goal: "merge", state: "asking" }), question, { asker });
+  const readers = { choose: async () => ({ "answer as written": 0.93, "none of these": 0.04 }), translate: async () => null, score: async () => null };
+  const r = await send(words, w, {}, { readers });
+  assert.equal(r.kind, "applied");
+  assert.equal(w.events[0]!.kind === "answer" && w.events[0]!.questionId, 21, "the words answer the question, which closes");
+  const [again] = w.tasks;
+  assert.equal(again?.kind, "conflict");
+  assert.ok(again.instruction?.includes(words), "the answer reaches the task as written");
+  assert.ok(!again.instruction?.includes(question.text), "the model's question is no part of the instruction the gate reads");
+  assert.equal(again.trigger.asked, question.text);
+  assert.equal(again.trigger.update, "github:mira:1", "the run again is the same update, which the work asked for after it waits on");
+  assert.equal(again.requestedBy?.login, "mira");
+
+  // A bare yes, through the reducer: the recommended option runs the same task again, and the answer is not refused.
+  const facts = factsOf(rowOf({ goal: "merge", state: "asking" }), question, asker);
+  const yes = applyIntent(facts.row, { item: ITEM, at: AT, kind: "answer", by: mira, questionId: 21, text: "yes", commands: [{ word: "yes" }] }, { facts });
+  assert.equal(yes.refused, null);
+  const run = [...yes.tasks, ...yes.row.requests][0];
+  assert.equal(run?.kind, "conflict");
+  assert.ok(!run.instruction?.includes("Allow the deletion"), "the option's words are the model's: never the instruction the gate reads");
+  assert.equal(run.trigger.chose, "Allow the deletion and move the new test into an existing file");
 });

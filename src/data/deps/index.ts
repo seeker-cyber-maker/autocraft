@@ -4,6 +4,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { itemDomain } from "../../db/domains.ts";
 import type { DepPin } from "../../deps/reader.ts";
 
 type Key = { repo: string; number: number };
@@ -144,6 +145,8 @@ export async function replaceLinks(db: Db, item: Key, sources: readonly StoredSo
   const sig = (l: { on: Key; source: string; head: string | null; pin: string | null }): string => `${refOf(l.on.repo, l.on.number)}\n${l.source}\n${l.head ?? ""}\n${l.pin ?? ""}`;
   const before = new Set(was.map(sig)), after = new Set(links.map(sig));
   if (before.size === after.size && [...after].every((s) => before.has(s))) return [];
+  // The links are the item's rows: a mirror write under other items' domains that finds them changed runs under the writer lock.
+  db.requireWriter("another item's dependency links", [itemDomain(item)]);
   await db.write(async () => {
     await q.run(q.k.deleteFrom("main.item_links").where("repo", "=", item.repo).where("number", "=", item.number).where(kx.inList(db, "source", sources)));
     const values = [...new Map(links.map((l) => [`${refOf(l.on.repo, l.on.number)}\n${l.source}`, l])).values()].map((l) => ({
@@ -295,7 +298,7 @@ export async function loadWaitGraph(db: Db): Promise<WaitEdge[]> {
 }
 
 /** A person's `ignore` as the item row stores it (ItemRow.ignored). */
-type Ignore = { item: Key; head: string | null };
+type Ignore = { item?: Key; head: string | null };
 
 /**
  * Whether a person's `ignore` drops a link: a text link to that item for good, a manifest link while it was read at the head
@@ -303,7 +306,7 @@ type Ignore = { item: Key; head: string | null };
  */
 export function linkIgnored(ignored: readonly Ignore[], l: { on: Key; source: LinkSource; head: string | null }): boolean {
   if (l.source === "command") return false;
-  return ignored.some((x) => x.item.repo === l.on.repo && x.item.number === l.on.number && (l.source === "body" || x.head === l.head));
+  return ignored.some((x) => !!x.item && x.item.repo === l.on.repo && x.item.number === l.on.number && (l.source === "body" || x.head === l.head));
 }
 
 /**

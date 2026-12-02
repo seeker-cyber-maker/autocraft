@@ -22,7 +22,7 @@ export type Reading = { kind: "note"; to: string[] } | { kind: "plain"; line: st
 
 export function readingOf(text: string, question: QuestionShape | null, o: { slug?: string; repo: string }): Reading {
   if (!text.trim()) return { kind: "free" };
-  const c = classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), repo: o.repo, chat: true, notes: true });
+  const c = classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), repo: o.repo, notes: true });
   if (c.kind === "note") return { kind: "note", to: c.to };
   if (c.kind === "parsed") {
     if (c.parsed.kind === "yes") return { kind: "plain", line: question ? question.yesLine : t("yes") };

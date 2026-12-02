@@ -9,7 +9,7 @@ import { reduceItem, recheckItem, REDUCE_DEPS, type ReduceDeps } from "../src/it
 import { T0, T1, world } from "./world-db.ts";
 
 const w = await (await world()).repo();
-installFactsDeps({ freshness: async () => ({ fresh: true }), sensitive: async () => [] });
+installFactsDeps({ sensitive: async () => [] });
 for (const n of [1, 2, 3]) {
   await w.pr(n);
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);

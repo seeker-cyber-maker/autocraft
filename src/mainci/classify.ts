@@ -11,9 +11,11 @@ export const GATE = /gate/i;
 /**
  * red: a gate check failed (a repo without gate-named checks: any failed check not on the optional list).
  * running: something is pending and nothing blocks. optional: only non-blocking checks failed.
- * green: every check passed or was skipped. none: no checks.
+ * green: every check passed or was skipped. none: no checks. `expected`: checks the head will get (AutoCraft CI in a repo whose CI
+ * AutoCraft runs); one not posted yet counts as pending, so the head is running, never none or green, until it reports.
  */
-export function classify(checks: MainCheck[], optional: string[] = []): MainCiState {
+export function classify(given: MainCheck[], optional: string[] = [], expected: readonly string[] = []): MainCiState {
+  const checks = [...given, ...expected.filter((n) => !given.some((c) => c.name === n)).map((name): MainCheck => ({ name, state: "pending", url: null }))];
   if (!checks.length) return "none";
   const failed = checks.filter((c) => c.state === "failure");
   const hasGate = checks.some((c) => GATE.test(c.name));

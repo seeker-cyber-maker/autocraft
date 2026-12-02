@@ -18,27 +18,6 @@ export const autoEligible = (p: { label: string | null; size: string; tier: stri
   !p.duplicates && !!p.label && RULE_LABELS.includes(p.label) && RULE_SIZES.includes(p.size) && (RULE_TIERS as string[]).includes(p.tier) && !p.labelUnsure && !p.needsDecisionFlag;
 
 /**
- * The merge step's refusal of a PR that GitHub reports behind its base on a default branch that requires up-to-date branches. The conflict
- * step then merges the base into the branch (an update of ours, which keeps the approval), and the PR merges once CI is green on the new head.
- */
-export const BEHIND_REFUSAL = "behind the default branch, which requires branches to be up to date before merging";
-/**
- * The merge step's refusal of a PR whose green CI ran on a default branch that has changed since in what the PR touches (src/merge/fresh.ts).
- * The conflict step then merges the base into the branch, as for BEHIND_REFUSAL, and the PR merges once CI is green on the new head.
- */
-export const STALE_CI_REFUSAL = "CI ran on an older default branch";
-/** GitHub's refusal of a merge because the head is not up to date with its base (gh's and the API's wording). */
-export const UP_TO_DATE_REFUSAL = /not up to date with the base branch|head branch is out of date|branch is not up to date|base branch was modified/i;
-/** Why a batch whose PR is behind a default branch that requires up-to-date branches is closed and rebuilt on it (the start of its summary). */
-export const BEHIND_REBUILT = "the batch PR is behind";
-/** Rebuilds of a batch lineage in a row for being behind after which the default branch counts as outrunning its CI (src/merge/batch.ts). */
-export const BEHIND_REBUILDS = 3;
-/**
- * The summary of an active batch that the default branch outran BEHIND_REBUILDS times in a row: it waits to be rebuilt, and the repo's
- * direct merges and branch updates no longer wait for it. Only that note starts an active batch's summary with BEHIND_REBUILT.
- */
-export const batchOutrun = (summary: string | null | undefined): boolean => !!summary?.startsWith(BEHIND_REBUILT);
-/**
  * CI lets a head merge only once it passed, also where a person approved the merge. A failing check excused as no new failures
  * reads as passed (src/merge/ci-state.ts ciAt). Only in a repo with no CI (`noCi`, src/merge/no-ci.ts) does a head with no check
  * merge: next() reads AutoCraft's build and test as its check there (design Q5), or the repo's checks are all optional.

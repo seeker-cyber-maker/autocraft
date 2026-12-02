@@ -3,7 +3,6 @@
 import type { AgentRun, AgentRunDetail, AgentRunFilter, AgentRunPage, AgentRunTool, ItemRef, ItemShown, RateBucket, Rates, RefusalBreakdown, RefusalGroup, RefusalWindow } from "../../web/src/api/types.ts";
 import * as inference from "../data/inference/index.ts";
 import type { HiddenRepos, RunEnd as ModuleRunEnd, RunRow, RunStart as ModuleRunStart } from "../data/inference/index.ts";
-import { loadItemsByBucket } from "../data/jobs/index.ts";
 import { loadShown } from "../data/mirror/index.ts";
 import { loadRunnerNames, loadRunnersByLabel } from "../data/runners/index.ts";
 import { runnerLabelFor } from "../remote/runner-label.ts";
@@ -190,7 +189,7 @@ export async function runTools(db: Db, runId: number): Promise<AgentRunTool[]> {
 
 // ---- rates ---------------------------------------------------------------------
 
-/** Items moved per stage in hourly (24h) or daily (7d) buckets ending now (UTC). */
+/** Model calls per step in hourly (24h) or daily (7d) buckets ending now (UTC): calls, the items they covered, and failed calls. Steps with no call are left out. */
 export async function rates(db: Db, window: unknown, nowMs: number = Date.now(), hidden: HiddenRepos = []): Promise<Rates> {
   if (window !== "24h" && window !== "7d") throw new RunQueryError(400, "window must be 24h or 7d");
   const hourly = window === "24h", step = hourly ? 3600_000 : 86_400_000, n = hourly ? 24 : 7;
@@ -202,20 +201,15 @@ export async function rates(db: Db, window: unknown, nowMs: number = Date.now(),
   const bucketKey = (b: string) => hourly ? `${b}:00:00.000Z` : `${b}T00:00:00.000Z`;
   const keys = Array.from({ length: n }, (_, i) => new Date(start + i * step).toISOString());
 
-  const empty = () => new Map<string, RateBucket>(keys.map((t) => [t, { t, items: 0, runs: 0, failed: 0 }]));
   const byStep = new Map<string, Map<string, RateBucket>>();
-  const bucketsOf = (s: string) => byStep.get(s) ?? (byStep.set(s, empty()), byStep.get(s)!);
-
-  const [items, runs] = await db.together(() => Promise.all([
-    loadItemsByBucket(db, from, to, hourly ? "hour" : "day", hidden),
-    inference.loadRunBuckets(db, { from, to, prefixLen: prefix, vis: { hidden, staff: false } }),
-  ]));
-  for (const r of items) { const b = bucketsOf(r.step).get(bucketKey(r.bucket)); if (b) b.items = r.items; }
-  for (const r of runs) { const b = bucketsOf(r.step).get(bucketKey(r.bucket)); if (b) { b.runs = r.runs; b.failed = r.failed; } }
+  const bucketsOf = (s: string) => byStep.get(s) ?? (byStep.set(s, new Map(keys.map((t) => [t, { t, items: 0, runs: 0, failed: 0 }]))), byStep.get(s)!);
+  for (const r of await inference.loadRunBuckets(db, { from, to, prefixLen: prefix, vis: { hidden, staff: false } })) {
+    const b = bucketsOf(r.step).get(bucketKey(r.bucket));
+    if (b) { b.runs = r.runs; b.items = r.items; b.failed = r.failed; }
+  }
   // Loaded here: steps.ts imports modules that import the model-call code, which imports this file.
   const steps = await (await import("../runner/steps.ts")).loadSteps();
-  const names = [...new Set([...steps.keys(), ...byStep.keys()])];
-  const stages = names.map((s) => ({ step: s, title: steps.get(s)?.title ?? s, buckets: [...bucketsOf(s).values()] }))
+  const stages = [...byStep.keys()].map((s) => ({ step: s, title: steps.get(s)?.title ?? s, buckets: [...bucketsOf(s).values()] }))
     .sort((a, b) => (steps.get(a.step)?.stage ?? 99) - (steps.get(b.step)?.stage ?? 99) || a.step.localeCompare(b.step));
   return { window, bucket: hourly ? "hour" : "day", stages };
 }

@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { routeTasks, runnerRoute, talkOf, type RouteView } from "../src/runner/core-route.ts";
-import { AUTO_RULE, type ItemRow } from "../src/item/contract.ts";
+import { aheadOf, ownRunner, type AheadView, passRouter, pendingOf, routeRunnable, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { waitLine } from "../src/item/line.ts";
+import { takesEverything } from "../src/remote/interactive-slots.ts";
+import { rng, type Rng } from "./sim/generate.ts";
+import { AUTO_RULE, itemId, type ItemRow } from "../src/item/contract.ts";
+import { taskRoute } from "../src/item/next.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { RunnerRow, UserSettings } from "../src/data/runners/types.ts";
 
@@ -13,10 +17,10 @@ const runner = (login: string, o: Partial<RunnerRow> = {}): RunnerRow => ({
   tokenId: login.length * 100 + (o.tokenId ?? 0), login, role: "maintainer", label: null, machine: null, helperVersion: null, createdAt: T, expiresAt: "2027-01-01T00:00:00Z",
   canAgent: true, canAnswer: true, readiness: "ready", until: null, reason: null, harness: "claude", models: { top: "claude-opus-4", mid: "claude-sonnet-4", small: "claude-haiku-4" },
   reserve: null, usage: null, reportedAt: NOW - 10_000, slots: 4, busy: 0, lastError: null, idleClaimAt: NOW - 5_000, idleTiers: null, idleRepos: null, loginRenewsAt: null,
-  leased: 0, ownLaneLeased: 0, beatAt: null, ...o,
+  interactiveLane: true, maxCalls: 64, leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null, ...o,
 });
 const settings = (o: Partial<UserSettings> = {}): UserSettings => ({
-  reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false,
+  reserve: { fiveHour: 20, weekly: 20 }, repos: [], interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false,
   fixRedMain: false, fixRedMainRepos: [], ...o,
 });
 const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> = {}, pending: Record<string, number> = {}): RouteView => ({
@@ -29,7 +33,7 @@ const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> =
 const row = (n: number, o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: n }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: by("mira"), approved: by("mira"),
   acceptedHead: "h", seenHead: "h", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null,
-  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: T, ...o,
+  triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 1, updatedAt: T, ...o,
 });
 const auto = { started: by(AUTO_RULE), approved: by(AUTO_RULE) };
 const task = (id: number, kind: TaskKind, o: Partial<Task> = {}): Task => ({
@@ -67,15 +71,49 @@ test("slots count every lease and every task bound to the login that has no leas
   const v = view([runner("mira", { leased: 1 })], {}, { mira: 1 });
   assert.deepEqual(routed(v, { task: task(1, "review"), row: row(1) }, { task: task(2, "review"), row: row(2) }), { 1: "mira" });
   // Max calls at once caps it too.
-  const capped = view([runner("mira")], { mira: { maxCalls: 1 } }, { mira: 1 });
+  const capped = view([runner("mira", { maxCalls: 1 })], {}, { mira: 1 });
   assert.deepEqual(routed(capped, { task: task(1, "review"), row: row(1) }), {});
 });
 
-test("a maintainer's own work takes their runner before heavier work nobody asked them for", () => {
+test("a person's task goes past background calls on a runner's slots; automatic work waits for a free slot", () => {
+  // One slot beside the fast lane, held by a background call (a self-eval, a duplicate check), and a small call in the fast lane.
+  const v = () => view([runner("mira", { slots: 2, leased: 2, yielding: 2 })]);
+  const theirs = { task: task(1, "review"), row: row(1) };
+  const automatic = { task: task(2, "review"), row: row(2, auto) };
+  assert.deepEqual(routed(v(), theirs, automatic), { 1: "mira" });
+  assert.equal(runnerRoute(v(), { row: theirs.row, repo: "app", kind: "review" }).ready, true);
+  assert.deepEqual(routed(v(), automatic), {});
+  // Only the background calls give way: a slot held by a task's bound call does not.
+  assert.deepEqual(routed(view([runner("mira", { slots: 2, leased: 2, yielding: 1 })]), theirs), {});
+});
+
+test("approved work takes a shared runner before heavier automatic work", () => {
   const v = view([runner("mira", { slots: 2 })]);
   const theirs = { task: task(1, "review"), row: row(1, { weight: 2 }) };
   const automatic = { task: task(2, "review"), row: row(2, { ...auto, weight: 10 }) };
   assert.deepEqual(routed(v, automatic, theirs), { 1: "mira" });
+});
+
+test("approved work binds to a shared runner first and to the approver's runner only when no shared runner has room", () => {
+  const review = { task: task(1, "review"), row: row(1) };
+  const set = { mira: { manualOnly: true } };
+  const v = (lee: Partial<RunnerRow> = {}, mira: Partial<RunnerRow> = {}) => view([runner("mira", mira), runner("lee", lee)], set);
+  assert.deepEqual(routed(v(), review), { 1: "lee" });
+  assert.deepEqual(runnerRoute(v(), { row: review.row, repo: "app", kind: "review" }), { first: null, ready: true });
+  // Lee's slots are all taken: the approver's runner takes it at once.
+  assert.deepEqual(routed(v({ slots: 2, leased: 1 }), review), { 1: "mira" });
+  // Both busy: the wait names the approver's runner and says the shared ones are busy too.
+  const both = runnerRoute(v({ slots: 2, leased: 1 }, { slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review" });
+  assert.deepEqual([both.ready, both.first, both.shared], [false, "mira", true]);
+  // A shared runner takes a review of its own user's PR first, like any other review.
+  assert.deepEqual(routed(v(), review), { 1: "lee" });
+  // A self-approved PR whose only runner is its author's takes the review there; when its slots are taken the wait names that runner as busy.
+  const solo = (o: Partial<RunnerRow> = {}) => view([runner("mira", o)], set);
+  assert.deepEqual(routed(solo(), review), { 1: "mira" });
+  const waits = runnerRoute(solo({ slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review" });
+  assert.deepEqual([waits.ready, waits.first, waits.why], [false, "mira", "busy"]);
+  // A task a person asked for goes to the shared runner first as well.
+  assert.deepEqual(routed(v(), { task: task(2, "fix", { requestedBy: by("mira") }), row: row(2, auto) }), { 2: "lee" });
 });
 
 test("opted-in runners go by My tasks per kind, the item choice and Manual only; Fix red main covers every task of the red-main PR", () => {
@@ -95,21 +133,285 @@ test("opted-in runners go by My tasks per kind, the item choice and Manual only;
   assert.deepEqual(routed(view(lee, fixer), auto3("review")), {});
 });
 
-test("a question the sender's runner cannot take goes to another user's Interactive slots; a change, a quiet item or no opt-in never does", () => {
+test("a person's do goes to shared runners first: a question to another user's free Interactive slot, a change to a runner that takes fix-ups, in one of its slots", () => {
   const ask = (scope: "read-only" | "push", quiet = false) => ({ task: task(1, "do", { scope, pushes: scope === "push", requestedBy: by("mira") }), row: row(1), quiet });
   const offline = runner("mira", { reportedAt: NOW - 60 * 60_000 });
   const v = () => view([offline, runner("lee"), runner("ola")], { lee: { interactiveSlots: 1 } });
   const r = routeTasks(v(), [ask("read-only")]).get(1);
   assert.deepEqual([r?.login, r?.interactive], ["lee", true]);
-  assert.equal(routeTasks(v(), [ask("push")]).get(1), undefined);
+  assert.deepEqual(routeTasks(v(), [ask("push")]).get(1), { login: "lee", ownLane: false });
+  // Two changes do not both go to one shared runner with one free slot: the second waits for room.
+  const two = [1, 2].map((n) => ({ task: task(n, "do", { scope: "push", pushes: true, requestedBy: by("mira") }), row: row(n) }));
+  assert.deepEqual(routed(view([offline, runner("lee", { slots: 2 })]), ...two), { 1: "lee" });
+  // A runner that cannot lease the turns, or does not run the lane, is no room for a question; nor one whose settings leave the item out.
+  for (const [o, set] of [[{ harness: "codex" }, {}], [{ interactiveLane: false }, {}], [{}, { manualOnly: true }], [{}, { repos: ["other"] }]] as [Partial<RunnerRow>, Partial<UserSettings>][])
+    assert.equal(routeTasks(view([offline, runner("lee", o)], { lee: { interactiveSlots: 1, ...set } }), [ask("read-only")]).get(1), undefined, JSON.stringify([o, set]));
+  // A change needs Fix-up work among the runner's tasks; the Fix red main opt-in does not bring it.
+  assert.equal(routeTasks(view([offline, runner("lee")], { lee: { skipTasks: ["fixup"] } }), [ask("push")]).get(1), undefined);
+  const red = { ...ask("push"), row: row(1, { redMain: [] }) };
+  assert.equal(routeTasks(view([offline, runner("lee")], { lee: { manualOnly: true, fixRedMain: true } }), [red]).get(1), undefined);
+  // Ready or not, the sender's own runner comes second.
+  const ready = routeTasks(view([runner("mira"), runner("lee")], { lee: { interactiveSlots: 1 } }), [ask("read-only")]).get(1);
+  assert.deepEqual([ready?.login, ready?.interactive], ["lee", true]);
+  assert.deepEqual(routeTasks(view([runner("mira"), runner("lee")], { lee: { manualOnly: true } }), [ask("push")]).get(1), { login: "mira", ownLane: true });
   assert.equal(routeTasks(v(), [ask("read-only", true)]).get(1), undefined);
-  assert.equal(routeTasks(view([offline, runner("ola")]), [ask("read-only")]).get(1), undefined);
-  assert.equal(routeTasks(view([offline, runner("ola", { role: "operator" })]), [ask("read-only")]).get(1), undefined, "an operator's default slot serves Discord calls only");
+  // Unset Interactive slots take questions on a shared runner (its settings take everything), not on one that takes only some repos.
+  const shared = routeTasks(view([offline, runner("ola")]), [ask("read-only")]).get(1);
+  assert.deepEqual([shared?.login, shared?.interactive], ["ola", true]);
+  assert.equal(routeTasks(view([offline, runner("ola")], { ola: { repos: ["app"] } }), [ask("read-only")]).get(1), undefined);
+  assert.equal(routeTasks(view([offline, runner("ola", { role: "operator" })], { ola: { repos: ["app"] } }), [ask("read-only")]).get(1), undefined, "an operator's default slot serves Discord calls only");
   // The composer's state says the same, and a full Interactive lane reads busy.
   assert.equal(talkOf(v(), "mira", "app", { quiet: false, ahead: 0 }).state, "opted-in");
-  assert.equal(talkOf(view([offline, runner("ola")]), "mira", "app", { quiet: false, ahead: 0 }).state, "none");
+  assert.equal(talkOf(view([offline, runner("ola")]), "mira", "app", { quiet: false, ahead: 0 }).state, "opted-in");
+  assert.equal(talkOf(view([offline, runner("ola")], { ola: { repos: ["app"] } }), "mira", "app", { quiet: false, ahead: 0 }).state, "none");
   const full = v();
   full.interactivePending.set("lee", 1);
-  assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: false });
+  full.interactivePending.set("ola", 1);
+  assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: true });
   assert.equal(routeTasks(full, [ask("read-only")]).get(1), undefined);
 });
+
+test("one review's passes spread over the opted-in runners with room, and fall back to the review's runner on a tier it offers", () => {
+  const review = task(1, "review");
+  const route = passRouter(view([runner("ana"), runner("ben")]), review, row(1, auto), "ana");
+  const logins = Array.from({ length: 6 }, () => route("small")?.login);
+  assert.deepEqual(new Set(logins), new Set(["ana", "ben"]), "each pass counts against the room of the next");
+
+  // No opted-in runner has room: the pass queues for the review's own runner, on the smallest tier above its own it offers.
+  const busy = passRouter(view([runner("ana", { models: { top: "claude-opus-4", mid: "claude-sonnet-4" }, slots: 1, leased: 1 }), runner("cy")], { cy: { manualOnly: true } }), review, row(1, auto), "ana");
+  assert.deepEqual(busy("small"), { login: "ana", tier: "mid" });
+});
+
+// ---- the routing invariant over generated worlds -----------------------------------------------------------------------------
+
+/** A copy of a view whose claims can be counted without touching the original. */
+const copyView = (v: RouteView): RouteView => ({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) });
+
+/**
+ * One pass's invariant: no task held by anything but the runner wait is bound, and no task that waits for a runner stays unbound
+ * while a runner that may take it has room once the pass's claims of claimable tasks are counted (routing it alone would bind it).
+ */
+function routingBreaks(v0: RouteView, cands: RouteCand[], runnable: ReadonlySet<number>, routes: ReadonlyMap<number, { login: string; ownLane: boolean; interactive?: true }>): string[] {
+  const out: string[] = [];
+  const after = copyView(v0);
+  for (const [id, r] of routes) {
+    const key = r.login.toLowerCase();
+    if (!runnable.has(id)) out.push(`task ${id} is bound to ${r.login} though its hold is not the runner wait`);
+    else if (r.interactive) after.interactivePending.set(key, (after.interactivePending.get(key) ?? 0) + 1);
+    else if (!r.ownLane) after.pending.set(key, (after.pending.get(key) ?? 0) + 1);
+  }
+  for (const c of cands) {
+    if (!runnable.has(c.task.id) || routes.has(c.task.id)) continue;
+    const alone = routeTasks(explicitSlots(copyView(after)), [c]);
+    if (alone.size) out.push(`task ${c.task.id} (${c.task.kind}/${c.task.scope ?? "-"}, ${c.task.requestedBy?.login ?? c.row.approved?.login ?? "nobody"}'s) stays unbound while ${alone.get(c.task.id)!.login}'s runner has room`);
+  }
+  return out;
+}
+
+/**
+ * The view with every user's Interactive slots for questions written out as the spec reads them (docs/dashboard-spec.md: set above
+ * 0, or unset on a runner whose settings take everything), so an unset number the routing reads otherwise shows as a break.
+ */
+function explicitSlots(v: RouteView): RouteView {
+  const set = new Map(v.snapshot.settings);
+  for (const login of new Set(v.snapshot.runners.map((r) => r.login.toLowerCase()))) {
+    const st = set.get(login) ?? settings();
+    set.set(login, { ...st, interactiveSlots: st.interactiveSlots ?? (takesEverything(st) ? 1 : 0) });
+  }
+  return { ...v, snapshot: { ...v.snapshot, settings: set } };
+}
+
+/** The composer's state for each asker of a question: never "none" while a shared runner's Interactive slot or their own runner could take it. */
+function talkBreaks(v: RouteView, cands: RouteCand[]): string[] {
+  const out: string[] = [];
+  for (const { task, row, quiet } of cands) {
+    if (task.kind !== "do" || !task.requestedBy) continue;
+    const o = { quiet: quiet ?? false, ahead: 0, row };
+    const shown = talkOf(v, task.requestedBy.login, task.item.repo, o).state, spec = talkOf(explicitSlots(v), task.requestedBy.login, task.item.repo, o).state;
+    if (shown !== spec) out.push(`${task.requestedBy.login} on ${task.item.repo}#${task.item.number} reads "${shown}" while a runner reads "${spec}"`);
+  }
+  return out;
+}
+
+const LOGINS = ["mira", "lee", "dylan", "ben"] as const;
+const REPOS = ["app", "lib"] as const;
+const KINDS: { kind: TaskKind; scope: Task["scope"] }[] = [
+  { kind: "review", scope: "full" }, { kind: "review", scope: "final" }, { kind: "review", scope: "delta" }, { kind: "review", scope: "issue" },
+  { kind: "review", scope: "post-merge" }, { kind: "fix", scope: null }, { kind: "ci-fix", scope: null }, { kind: "conflict", scope: null },
+  { kind: "implement", scope: null }, { kind: "plan", scope: null },
+];
+const some = <T,>(r: Rng, xs: readonly T[], p: number): T[] => xs.filter(() => r.chance(p));
+/** Askers of a `do`: the runners' users, and one with no Task Runner. */
+const ASKERS = [...LOGINS, "jem"] as const;
+
+/**
+ * A random world: runners with their own Max calls at once and their users' settings (Manual only, My repos, My tasks, the item choice,
+ * Interactive slots set or not), roles, readiness, models, leases, cached write permissions and bound runs; queued tasks of every
+ * kind, approved, started, asked for or automatic, and people's `do` tasks (changes and questions, some on quiet pull requests,
+ * some by a person with no Task Runner), with weights, of which some wait for something other than a runner.
+ */
+function randomWorld(seed: number): { v: RouteView; callless: RouteView; cands: RouteCand[]; runnable: Set<number> } {
+  const r = rng(seed);
+  const runners: RunnerRow[] = [];
+  const set: Record<string, Partial<UserSettings>> = {}, runs: LiveRunLane[] = [];
+  for (const login of some(r, LOGINS, 0.7)) {
+    const n = r.int(1, 2);
+    for (let i = 0; i < n; i++) {
+      const slots = r.pick([1, 2, 4, 21]), leased = r.int(0, slots), yielding = r.int(0, leased);
+      runners.push(runner(login, {
+        tokenId: i, slots, leased, yielding, maxCalls: r.pick([1, 4, 16, 20, 64]), role: r.chance(0.9) ? r.pick(["maintainer", "operator"] as const) : "viewer",
+        readiness: r.chance(0.85) ? "ready" : r.pick(["quota-held", "paused"] as const), idleClaimAt: r.chance(0.9) ? NOW - 5_000 : NOW - 10 * 60_000,
+        models: r.chance(0.85) ? { top: "claude-opus-4", mid: "claude-sonnet-4", small: "claude-haiku-4" } : { mid: "claude-sonnet-4", small: "claude-haiku-4" },
+        loginRenewsAt: r.chance(0.1) ? NOW + 60_000 : null,
+      }));
+    }
+    set[login] = {
+      manualOnly: r.chance(0.25), repos: r.chance(0.3) ? some(r, REPOS, 0.5) : [],
+      skipTasks: r.chance(0.3) ? some(r, ["review", "fixup", "fix", "postmerge"], 0.4) : [], taskItems: r.pick(["all", "all", "started", "mine"] as const),
+      interactiveSlots: r.chance(0.6) ? null : r.int(0, 2),
+    };
+    // Runs about to make a call, and many that wait for a pod or work between calls (a build, a push).
+    const run = (calling: boolean): LiveRunLane => ({ login, kind: r.pick(KINDS).kind, pushes: r.chance(0.5), requestedBy: null, calling });
+    for (let n = r.int(0, 3); n > 0; n--) runs.push(run(true));
+    for (let n = r.int(0, 30); n > 0; n--) runs.push(run(false));
+  }
+  const asking = Object.keys(set).filter(() => r.chance(0.2));
+  const base = view(runners, set);
+  const viewOf = (counted: readonly LiveRunLane[]): RouteView => {
+    const v = { ...base, ...pendingOf(counted) };
+    for (const login of asking) v.interactivePending.set(login, 1);
+    return v;
+  };
+  const v = viewOf(runs), callless = viewOf(runs.filter((x) => x.calling));
+  for (const login of new Set(runners.map((x) => x.login))) {
+    v.snapshot.leasedByLogin.set(login, { leased: runners.filter((x) => x.login === login).reduce((n, x) => n + x.leased, 0), interactive: 0, bound: 0, asks: 0 });
+    if (r.chance(0.1)) (v.snapshot.denied as Set<string>).add(`${login}\n${r.pick(REPOS)}`);
+  }
+  const cands: RouteCand[] = [], runnable = new Set<number>();
+  const count = r.int(1, 40);
+  for (let id = 1; id <= count; id++) {
+    if (r.chance(0.25)) {
+      const asker = r.pick(ASKERS), repo = r.pick(REPOS), pushes = r.chance(0.5), who = r.pick([asker, ...LOGINS, AUTO_RULE, null]);
+      const t = task(id, "do", { scope: pushes ? "push" : "read-only", pushes, item: { repo, number: id }, requestedBy: by(asker) });
+      cands.push({ task: t, row: row(id, { item: { repo, number: id }, weight: r.int(1, 10), started: who ? by(who) : null, approved: who && r.chance(0.5) ? by(who) : null }), quiet: !pushes && r.chance(0.2) });
+      if (r.chance(0.8)) runnable.add(id);
+      continue;
+    }
+    const { kind, scope } = r.pick(KINDS);
+    const who = r.pick([...LOGINS, AUTO_RULE, null]);
+    const asker = r.chance(0.2) ? r.pick(LOGINS) : null;
+    const repo = r.pick(REPOS);
+    const t = task(id, kind, { scope, pushes: kind !== "review", item: { repo, number: id }, requestedBy: asker ? by(asker) : null });
+    const isIssue = scope === "issue" || kind === "implement" || kind === "plan";
+    cands.push({ task: t, row: row(id, { item: { repo, number: id }, kind: isIssue ? "issue" : "pr", weight: r.int(1, 10), started: who ? by(who) : null, approved: who && r.chance(0.7) ? by(who) : null }) });
+    if (r.chance(0.7)) runnable.add(id);
+  }
+  cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
+  return { v, callless, cands, runnable };
+}
+
+/**
+ * The wait each queued task's facts give (src/item/facts.ts: the view after the pass binds the tasks ahead, less the item's own;
+ * src/item/next.ts taskRoute): a task the pass binds reads ready, and one it leaves out reads the hold, never ready.
+ */
+function lineBreaks(v0: RouteView, cands: RouteCand[], runnable: ReadonlySet<number>): string[] {
+  const ahead = cands.filter(({ task }) => runnable.has(task.id)).map((c) => ({ ...c, row: { ...c.row, wait: { kind: "runner" as const } } }));
+  return linesOf(aheadOf(v0, ahead), ahead, routeTasks(copyView(v0), ahead));
+}
+
+/** Each task's line over an AheadView against whether the pass bound it. */
+function linesOf(a: AheadView, cands: readonly RouteCand[], bound: ReadonlyMap<number, unknown>): string[] {
+  const out: string[] = [];
+  for (const { task, row, quiet } of cands) {
+    const vf = viewFor(a, itemId(task.item), row), repo = task.item.repo;
+    const asker = task.requestedBy?.login;
+    const ownRunners = asker ? { [asker]: ownRunner(vf, asker, repo, task.kind, task.scope, { quiet: quiet ?? false, row }) } : {};
+    const route = taskRoute(task, { ownRunners, runner: { [task.kind]: runnerRoute(vf, { row, repo, kind: task.kind, scope: task.scope, asker }) } }).route;
+    if (bound.has(task.id) !== (route?.ready === true)) out.push(`task ${task.id} (${task.kind}/${task.scope ?? "-"}) is ${bound.has(task.id) ? "bound" : "left out"} but its line reads ${route?.ready ? "ready" : route?.why}`);
+  }
+  return out;
+}
+
+const passOf = (v: RouteView, cands: RouteCand[], runnable: ReadonlySet<number>) =>
+  routeRunnable(v, cands, async (batch) => new Set(batch.flatMap(({ task }) => (runnable.has(task.id) ? [task.id] : []))));
+
+test("after one routing pass no task waits for a runner while one that may take it has room, and no held task takes room", async () => {
+  const breaks: string[] = [];
+  for (let seed = 1; seed <= 400; seed++) {
+    const { v, callless, cands, runnable } = randomWorld(seed);
+    const v0 = copyView(v);
+    let kept: AheadView | null = null;
+    const routes = await routeRunnable(v, cands, async (batch) => new Set(batch.flatMap(({ task }) => (runnable.has(task.id) ? [task.id] : []))), (a) => { kept = a; });
+    // The routing pass's own AheadView, which the facts reuse, gives each runnable task the same line.
+    for (const b of linesOf(kept!, cands.filter(({ task }) => runnable.has(task.id)), routes)) breaks.push(`seed ${seed} (kept): ${b}`);
+    // Runs that wait for a pod or work between calls take no room: the pass binds as if they were not there.
+    const without = await passOf(callless, cands, runnable);
+    if (JSON.stringify([...routes]) !== JSON.stringify([...without])) breaks.push(`seed ${seed}: runs without a call change the routes`);
+    for (const b of [...routingBreaks(v0, cands, runnable, routes), ...talkBreaks(v0, cands), ...lineBreaks(v0, cands, runnable)]) breaks.push(`seed ${seed}: ${b}`);
+  }
+  assert.deepEqual(breaks.slice(0, 5), []);
+});
+
+test("a question in an item's chat goes to a shared runner's default Interactive slot, and the composer says a runner reads it", () => {
+  // A maintainer whose runner is offline asks on an item; one user's runners take everything (Interactive slots never set), the
+  // operator's is Manual only on other repos, and the private one takes only its user's repos.
+  const runners = [runner("dylan", { tokenId: 8, slots: 21, leased: 1, maxCalls: 10 }), runner("dylan", { tokenId: 9, slots: 21, maxCalls: 10 }), runner("aiden", { role: "operator", slots: 17 }),
+    runner("ben", { slots: 17 }), runner("dave", { slots: 2, reportedAt: NOW - 10 * 60_000 })];
+  const set = { aiden: { manualOnly: true, repos: ["deck"] }, ben: { repos: ["words"] }, dave: { manualOnly: true, repos: ["photo"] } };
+  const item = { repo: "photo", number: 7 };
+  const question = { task: task(1, "do", { scope: "read-only", pushes: false, item, requestedBy: by("dave") }), row: row(7, { item, started: by("dave"), approved: null }) };
+  const r = routeTasks(view(runners, set, { dylan: 12 }), [question]).get(1);
+  assert.deepEqual([r?.login, r?.interactive], ["dylan", true]);
+  assert.deepEqual(talkOf(view(runners, set, { dylan: 12 }), "dave", "photo", { quiet: false, ahead: 0, row: question.row }), { state: "opted-in", changes: true });
+});
+
+test("automatic reviews behind people's work read the shared runner's Max calls at once, not a ready queue", () => {
+  // One shared runner with free slots and Max calls at once 3: three people's reviews take it; the automatic ones wait.
+  const v = view([runner("dylan", { slots: 21, maxCalls: 3 })]);
+  const waits = { state: "waiting" as const, wait: { kind: "runner" as const, ref: "repo:words" as const, since: T, detail: { task: "review" as const } } };
+  const cand = (id: number, o: Partial<ItemRow>): RouteCand => ({ task: task(id, "review", { scope: "final", item: { repo: "words", number: id } }), row: row(id, { item: { repo: "words", number: id }, ...waits, ...o }) });
+  const people = [1, 2, 3].map((id) => cand(id, { weight: 5 })), automatic = [4, 5].map((id) => cand(id, { ...auto, weight: 2 }));
+  const a = aheadOf(v, [...people, ...automatic]);
+  const routeOf = (c: RouteCand) => runnerRoute(viewFor(a, itemId(c.task.item), c.row), { row: c.row, repo: "words", kind: "review", scope: "final" });
+  assert.equal(routeOf(people[2]!).ready, true);
+  const held = routeOf(automatic[0]!);
+  assert.deepEqual([held.ready, held.why], [false, "at-limit"]);
+  assert.match(waitLine({ kind: "runner", ref: "repo:words", since: T, detail: { task: "review", why: held.why } }), /Max calls at once/);
+  // A new automatic item that is not in the pass yet reads the same hold.
+  assert.equal(runnerRoute(viewFor(a, "words#9", row(9, { ...auto, weight: 2 })), { row: row(9, auto), repo: "words", kind: "review", scope: "final" }).why, "at-limit");
+});
+
+test("issue reviews a maintainer approved go to a shared runner with room past held work ahead; the wait names the real limit", async () => {
+  // One user's two runners take every repo and task, 21 slots and Max calls at once 10 each, 3 leased on one and 12 runs bound
+  // without a call; the approver's runner is Manual only. Heavier tasks ahead wait for a pod or a pause.
+  const runners = [runner("dylan", { tokenId: 8, slots: 21, maxCalls: 10 }), runner("dylan", { tokenId: 9, slots: 21, leased: 3, maxCalls: 10 }), runner("aiden", { slots: 17, leased: 1, maxCalls: 16 })];
+  const set = { aiden: { manualOnly: true, repos: ["deckcraft"] } };
+  const view0 = (pending: Record<string, number>) => {
+    const v = view(runners, set, pending);
+    v.snapshot.leasedByLogin.set("dylan", { leased: 3, interactive: 0, bound: 3, asks: 0 });
+    return v;
+  };
+  const approved = { started: by("aiden"), approved: by("aiden") };
+  const issue = (id: number, weight: number): RouteCand => ({
+    task: task(id, "review", { scope: "issue", item: { repo: "autocraft", number: id } }),
+    row: row(id, { ...approved, item: { repo: "autocraft", number: id }, kind: "issue", weight }),
+  });
+  const cands = [1, 2, 3, 4, 5, 6].map((id) => issue(id, 10)).concat([issue(7, 5), issue(8, 5), issue(9, 2)]);
+  const runnable = new Set([7, 8, 9]);
+  const routes = await passOf(view0({ dylan: 12, aiden: 1 }), cands, runnable);
+  assert.deepEqual(routingBreaks(view0({ dylan: 12, aiden: 1 }), cands, runnable, routes), []);
+  assert.deepEqual([...routes.values()].map((r) => r.login), ["dylan", "dylan", "dylan"]);
+
+  // Max calls at once used up while the runners have free slots: the wait says so, not "all slots busy".
+  const route = runnerRoute(view0({ dylan: 17, aiden: 16 }), { row: issue(7, 5).row, repo: "autocraft", kind: "review", scope: "issue" });
+  assert.deepEqual([route.ready, route.first, route.shared, route.sharedAtLimit, route.why], [false, "aiden", true, true, "busy"]);
+  const line = waitLine({ kind: "runner", ref: "login:aiden", since: T, detail: { task: "review", login: "aiden", why: route.why, shared: true, sharedAtLimit: true } });
+  assert.match(line, /Max calls at once/);
+  assert.doesNotMatch(line, /all slots busy/);
+  // The approver's runner has room: the task is queued for it, and the line does not say it waits on that person.
+  const ready = runnerRoute(view0({ dylan: 17, aiden: 1 }), { row: issue(7, 5).row, repo: "autocraft", kind: "review", scope: "issue" });
+  assert.deepEqual([ready.ready, ready.first, ready.shared, ready.sharedAtLimit], [true, "aiden", true, true]);
+  const queued = waitLine({ kind: "runner", ref: "login:aiden", since: T, detail: { task: "review", login: "aiden", shared: true, sharedAtLimit: true } });
+  assert.doesNotMatch(queued, /^Waiting for/);
+});
+

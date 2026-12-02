@@ -5,6 +5,7 @@
 //                        directory so a reader sees the journal of an interrupted refresh and fails
 //                        instead of reading a half-written page
 //   /data/diffs/<repo>   the cached PR diffs of each repository in the snapshot (the public ones), when they exist
+import { reviewBots } from "../github/bots.ts";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +34,7 @@ export function itemTools(): { mounts: Mount[]; mcpServers: Record<string, McpSe
     { host: fileURLToPath(new URL("./server", import.meta.url)), path: APP_PATH },
     { host: dirname(snapshot), path: `${DATA_PATH}/snapshot` },
   ];
-  const env: Record<string, string> = { ITEM_TOOLS_DB: `${DATA_PATH}/snapshot/items.db` };
+  const env: Record<string, string> = { ITEM_TOOLS_DB: `${DATA_PATH}/snapshot/items.db`, ITEM_TOOLS_REVIEW_BOTS: reviewBots().join(",") };
   // One mount per repository in the snapshot: the cache also holds the diffs of repositories that are not public.
   const diffs = diffCacheDir();
   const dirs = snapshotRepos(snapshot).filter((r) => existsSync(join(diffs, r)));

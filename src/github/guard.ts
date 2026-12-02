@@ -8,6 +8,7 @@ import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
+import { loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { AUTO_RULE, runsAs, TERMINAL_STATES } from "../item/contract.ts";
@@ -32,8 +33,8 @@ export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix"
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
 
 /**
- * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended),
- * which is cleanup, so no switch holds it; src/github/write.ts lets such a grant make only that close.
+ * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended)
+ * and cancelling that batch's open CI runs, which is cleanup, so no switch holds it; src/github/write.ts lets such a grant make only those.
  */
 export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status" | "close-own";
 
@@ -140,14 +141,20 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promis
 
 /**
  * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
- * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds) and still open there on GitHub. It is
- * made as the approver, or as the app for the automatic merge rule.
+ * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds), the merge train did not eject it
+ * at that head as a culprit (an ejection not found wrong and not set aside, as the item core reads it), and it is still open there
+ * on GitHub. It is made as the approver, or as the app for the automatic merge rule.
  */
 export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
   const name = `${ref.repo}#${ref.number}`;
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
   const queued = await queuedAt(db, ref);
   if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
+  // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or a person sets it aside.
+  const key = `${name}@${head}`;
+  if ((await loadEjectionsAt(db, [{ ...ref, head }])).has(key) && !(await loadReleasedHeads(db, [ref])).has(key)) {
+    return { refused: `${name}: ejected from a merge car at ${short(head)}` };
+  }
   const moved = await liveAt(ref, head, live);
   return moved ?? make(ref, { kind: "merge" }, head, queued.as);
 }
@@ -159,6 +166,26 @@ export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, me
     if ("refused" in r) return r;
   }
   return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "merge" }, batch.head);
+}
+
+/**
+ * A merge train landing: the default branch moves by fast-forward to a commit that holds `land` (src/github/write.ts ghFastForward).
+ * Only `guardLand` makes one.
+ */
+export type GuardedLand = GuardedRepo & { readonly land: readonly { number: number; head: string }[] };
+
+/**
+ * The item core's grant to land merge train cars (a car with the cars below it, or a car of one): every member passes
+ * guardQueuedMerge at the head it was built with. Made as the app, since one push lands PRs that several people approved. A refusal
+ * names the first member that does not pass (`number`).
+ */
+export async function guardLand(db: Db, repo: string, members: readonly { number: number; head: string }[], live: Live): Promise<GuardedLand | (Refused & { number?: number })> {
+  if (!members.length) return { refused: `${repo}: nothing to land` };
+  for (const m of members) {
+    const r = await guardQueuedMerge(db, { repo, number: m.number }, m.head, live);
+    if ("refused" in r) return { ...r, number: m.number };
+  }
+  return { scope: "repo", need: "merge", repo, as: "app", land: members.map((m) => ({ number: m.number, head: m.head })) } as unknown as GuardedLand;
 }
 
 /**

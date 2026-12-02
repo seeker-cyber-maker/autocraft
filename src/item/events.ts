@@ -6,7 +6,9 @@ import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
+import { REVIEWS_READ } from "../merge/writer-reviews.ts";
 import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 
 /**
@@ -119,7 +121,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
 /** The person or thing that caused an event, for item_events.actor. */
 export function actorOf(event: ItemEvent): string | null {
   switch (event.kind) {
-    case "command": case "answer": case "message": case "note": return event.by.login;
+    case "command": case "answer": case "message": case "note": case "proposal": case "withdraw": return event.by.login;
     case "head-moved": return event.own ? null : event.pusher;
     case "comment": return event.author;
     case "review-submitted": return event.reviewer;
@@ -131,6 +133,17 @@ export function actorOf(event: ItemEvent): string | null {
 }
 
 const short = (sha: string) => sha.slice(0, 7);
+
+/** What the merge train's close rule waits for (CloseWait), as words. */
+export function closeWords(kind: CloseWaitKind): string {
+  switch (kind) {
+    case "quiet": return "a quiet time after the last approval";
+    case "hold": return "the oldest PR's hold limit";
+    case "pace": return "the pace between cars";
+    case "value": return "enough PRs to be worth a car";
+    case "slots": return "a running car to finish";
+  }
+}
 
 const STATE_WORDS: Record<State, string> = {
   idle: "Not started", working: "Working", waiting: "Waiting", asking: "Needs answer", parked: "Parked", merged: "Merged", closed: "Closed",
@@ -146,7 +159,7 @@ function what(event: ItemEvent): string {
     case "base-changed": return `Base changed to ${event.base}`;
     case "mergeable-changed": return event.mergeable === "mergeable" ? "GitHub reports the branch can merge" : event.mergeable === "conflicting" ? "GitHub reports a conflict" : "GitHub has no merge state yet";
     case "comment": return `${event.author} commented`;
-    case "review-submitted": return `${event.reviewer} reviewed (${event.state.toLowerCase().replace(/_/g, " ")})`;
+    case "review-submitted": return event.state === REVIEWS_READ ? "The reviews were read from GitHub again" : `${event.reviewer} reviewed (${event.state.toLowerCase().replace(/_/g, " ")})`;
     case "merged": return event.by ? `Merged by ${event.by}` : "Merged";
     case "closed": return event.by ? `Closed by ${event.by}` : "Closed";
     case "reopened": return "Reopened; goal and approval cleared";
@@ -155,8 +168,13 @@ function what(event: ItemEvent): string {
     case "message": return `${event.by.login}: ${event.text}`;
     case "reply": return event.text;
     case "note": return `${event.by.login}: ${event.text}`;
+    case "proposal": return `${event.by.login}: ${event.text}`;
+    case "withdraw": return `${event.by.login} withdrew ${event.from === event.by.login ? "their" : `${event.from}'s`} message`;
     case "auto-eligible": return "Started by the automatic merge rule";
     case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
+    case "carried": return `Carries ${event.from.repo}#${event.from.number} by ${event.author ?? "its author"}, whose commits it keeps`;
+    case "carry-ended": return `Not carried to a pull request of AutoCraft's own: ${event.why}`;
+    case "carry-back": return `${event.to.repo}#${event.to.number} was closed; the work goes on here`;
     case "links-changed": return event.from.repo === event.item.repo && event.from.number === event.item.number ? "Its dependency links changed" : `${event.from.repo}#${event.from.number} changed its dependency links or its work`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
     case "run-ended": return `Task ${event.taskId} ended`;
@@ -170,10 +188,12 @@ function what(event: ItemEvent): string {
         case "merged": return m.by ? `Merged as ${m.by} (${short(m.sha)})` : `Merged (${short(m.sha)})`;
         case "refused": return `Merge refused: ${m.reason}`;
         case "merge-started": return `Merge started at ${short(m.head)}`;
-        case "joined-batch": return `Joined merge batch ${m.batch}`;
-        case "behind-car": return `In merge batch ${m.batch}, behind batch ${m.ahead}`;
-        case "left-batch": return `Left merge batch ${m.batch}: ${m.reason}`;
-        case "failed-alone": return `Failed alone in merge batch ${m.batch}`;
+        case "dry-run": return `Dry run: ${m.would}`;
+        case "joined-car": return `Joined car ${m.place.index} of the merge train`;
+        case "left-car": return `Left its merge car: ${m.reason}`;
+        case "ejected": return `Ejected from its merge car: ${m.reason}`;
+        case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }
@@ -195,4 +215,4 @@ export function recheckLine(kind: EventKind, before: State | null, after: State,
 }
 
 /** The event kinds that always write a history line, even without a state change. */
-export const LINE_KINDS: readonly EventKind[] = ["command", "answer", "message", "reply", "note", "head-moved", "run-ended", "merge-event", "merged", "closed", "reopened"];
+export const LINE_KINDS: readonly EventKind[] = ["command", "answer", "message", "reply", "note", "proposal", "withdraw", "head-moved", "run-ended", "merge-event", "merged", "closed", "reopened"];

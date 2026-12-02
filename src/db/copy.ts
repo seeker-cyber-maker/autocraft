@@ -418,11 +418,14 @@ async function prepareTarget(target: string, replace: boolean, match: (tables: M
   if (existsSync(target)) {
     const probe = new DatabaseSync(target, { readOnly: true });
     let full: string | undefined;
+    let pdb: QueryDb | undefined;
     try {
-      const pdb = queryDb(await dbFor(probe));
+      pdb = queryDb(await dbFor(probe));
       full = await hasRows(pdb, (await sqliteTables(pdb)).keys());
     } finally {
-      probe.close();
+      // The handle closes its reader connections with the probe.
+      if (pdb) await pdb.close();
+      else probe.close();
     }
     if (full && !replace) throw notEmpty(target, full);
   }

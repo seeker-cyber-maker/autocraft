@@ -5,9 +5,11 @@
 // history ends, each open item gets the generator's moves that should end its state (the exit probe): a state none of them
 // ends is a state with no exit. Run as a script, it runs a shard of seeds and prints one JSON line per history.
 import { DatabaseSync } from "node:sqlite";
-import { STATES, WAIT_KINDS, itemId, type ItemKey, type WaitKind } from "../../src/item/contract.ts";
+import { STATES, WAIT_KINDS, itemId, type ItemKey, type Wait, type WaitKind } from "../../src/item/contract.ts";
+import { mainWaitViolation } from "../../src/item/sweep.ts";
 import { testDatabase } from "../test-db.ts";
 import { coreSimDeps } from "../core-sim.ts";
+import type { TrainPassRunner } from "./merge-real.ts";
 import { applyMove, ENDS, HISTORY_MAINTAINERS, HISTORY_REPO, MOVE_KINDS, randomHistory, type Move, type MoveKind } from "./generate.ts";
 import { realSteps, runScenario } from "./run.ts";
 import type { CoreSteps, SimWorld } from "./contract.ts";
@@ -28,7 +30,9 @@ export type Finding = {
   /**
    * I1–I7, I10, "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an
    * event not applied), "run", "fork-conflict" (a fork's author asked to resolve a conflict AutoCraft had not failed to resolve
-   * twice), and the failure classes G1, G4, G9-G12 (check.ts `classFindings`).
+   * twice), the failure classes G1, G4, G9-G12 (check.ts `classFindings`), and on the merge train "train-a" (the default branch
+   * moved to a commit with no green run there and new failures against its own failing set) and "train-b" (an ejected culprit's head
+   * became reachable from the default branch), both seen by the fake GitHub as the branch moved.
    */
   check: string;
   item?: string;
@@ -72,9 +76,9 @@ const REF_FORMS: Record<WaitKind, RegExp> = {
 type Row = {
   repo: string; number: number; kind: string; state: string; goal: string | null; wait_kind: string | null; wait_ref: string | null;
   wait_since: string | null; wait_until: string | null; wait_detail: string | null; parked_kind: string | null; parked_by: string | null;
-  parked_at: string | null; merge_started_head: string | null; updated_at: string;
+  parked_at: string | null; merge_started_head: string | null; red_main: string | null; updated_at: string;
 };
-const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "updated_at"] as const;
+const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "red_main", "updated_at"] as const;
 
 /** The checks on one committed row: the state set, I3 (the wait's kind and ref form), I5 (parked, idle's goal) and I7. */
 export function rowViolations(r: Row): { invariant: string; detail: string }[] {
@@ -85,7 +89,10 @@ export function rowViolations(r: Row): { invariant: string; detail: string }[] {
   const waitOk = kind !== null && (WAIT_KINDS as readonly string[]).includes(kind) && r.wait_ref !== null && REF_FORMS[kind].test(r.wait_ref) && r.wait_since !== null;
   if ((r.state === "waiting") !== waitOk) v("I3", r.state === "waiting" ? `waiting on ${kind ?? "nothing"} ${r.wait_ref ?? ""}`.trim() : `${r.state} with wait ${kind}`);
   if (r.wait_detail !== null) {
-    try { JSON.parse(r.wait_detail); } catch { v("I3", `wait detail is not JSON: ${r.wait_detail}`); }
+    let detail: unknown = null;
+    try { detail = JSON.parse(r.wait_detail); } catch { v("I3", `wait detail is not JSON: ${r.wait_detail}`); }
+    const main = kind && detail ? mainWaitViolation({ kind, ref: r.wait_ref ?? "", since: r.wait_since ?? "", detail } as Wait, r.red_main !== null) : null;
+    if (main) v("I3", main);
   }
   const parked = r.parked_kind !== null && r.parked_by !== null && r.parked_at !== null;
   if ((r.state === "parked") !== parked) v("I5", `${r.state} with parked ${r.parked_kind ?? "none"}`);
@@ -105,6 +112,8 @@ export function exitMoves(kind: WaitKind, ref: string): MoveKind[] {
   const ours = (login: string) => (HISTORY_MAINTAINERS as readonly string[]).includes(login);
   const base = ENDS[kind].filter((m) => MOVE_KINDS.includes(m));
   switch (kind) {
+    // The merge queue's close rule (quiet, hold, pace) and a car's CI end with time: no move but the clock's.
+    case "ci": return ref.startsWith("queue:") || ref.startsWith("batch:") ? [...base, "wait"] : base;
     case "runner": return ref.startsWith("login:") && ours(ref.slice(6)) ? base : [];
     case "access": return ref.startsWith("login:") && ours(ref.slice(6)) ? base : [];
     case "paused":
@@ -137,13 +146,17 @@ CREATE TRIGGER IF NOT EXISTS prop_log_upd AFTER UPDATE ON item_state BEGIN
   INSERT INTO prop_log (${ROW_COLS.join(", ")}) VALUES (${ROW_COLS.map((c) => `NEW.${c}`).join(", ")}); END;
 `;
 
-/** Runs history `seed` and returns what it found. */
-export async function runHistory(seed: number): Promise<HistoryResult> {
+/**
+ * Runs history `seed` and returns what it found. `train`: merges go through the merge train, and its moves join the history's;
+ * `trainPass` replaces the train's pass.
+ */
+export async function runHistory(seed: number, o: { train?: boolean; trainPass?: TrainPassRunner } = {}): Promise<HistoryResult> {
   const t0 = Date.now();
+  const train = o.train === true;
   // Every other history makes fork branches ones that cannot take the default branch's workflow changes, and half of those
   // open the PR from a fork, conflicting with the default branch and approved for merge, so its conflict is resolved for a batch.
   const forkWorkflows = seed % 2 === 0;
-  const h = randomHistory(seed, forkWorkflows && seed % 4 === 0 ? { fork: true, conflicting: true, approved: true } : {});
+  const h = randomHistory(seed, { ...(forkWorkflows && seed % 4 === 0 ? { fork: true, conflicting: true, approved: true } : {}), train });
   const findings: Finding[] = [];
   const notes: string[] = [];
   const seen = new Set<string>();
@@ -163,7 +176,7 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     raw.exec(TRIGGER_SQL);
     const rdb = raw;
     const world = simWorld(db, START);
-    const real = await coreSimDeps(world, { realMerge: true, forkWorkflows });
+    const real = await coreSimDeps(world, { realMerge: true, forkWorkflows, train, ...(o.trainPass ? { trainPass: o.trainPass } : {}) });
     const s = sim(world);
     const now = () => s.clock.now();
     const add = (f: Omit<Finding, "seed" | "at" | "lastMoves" | "lastLines">): void => {
@@ -177,14 +190,18 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     // with the simulated GitHub, which changes before the mirror writes and emits (an implementation PR the task step opens,
     // an item an act closes), so it is checked only when no other act or step is in flight; a row that stays missing or
     // wrong is still found at the next quiet check.
-    let busy = 0, tasking = 0;
+    // `tasking`: the processes of the task steps in flight; a step of a process a restart stopped never ends and is not counted.
+    let busy = 0;
+    const tasking: number[] = [];
     const crossCheck = (): void => {
-      const quiet = busy + tasking <= 1;
+      const quiet = busy + tasking.filter((p) => p === s.state.process).length <= 1;
       const rows = rdb.prepare(`SELECT ${ROW_COLS.join(", ")} FROM item_state`).all() as Row[];
       const byId = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
       const live = rdb.prepare("SELECT id, repo, number, pushes FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; pushes: number }[];
       const claimed = new Set((rdb.prepare("SELECT task_id FROM task_runs WHERE ended_at IS NULL").all() as { task_id: number }[]).map((r) => r.task_id));
-      const open = rdb.prepare("SELECT repo, number FROM questions WHERE state = 'open'").all() as { repo: string; number: number }[];
+      // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
+      const open = (rdb.prepare("SELECT repo, number, cause FROM questions WHERE state = 'open'").all() as { repo: string; number: number; cause: string }[])
+        .filter((x) => !(JSON.parse(x.cause) as { proposal?: unknown }).proposal);
       const per = <T extends { repo: string; number: number }>(xs: T[], p: (x: T) => boolean = () => true) => {
         const m = new Map<string, number>();
         for (const x of xs) if (p(x)) m.set(`${x.repo}#${x.number}`, (m.get(`${x.repo}#${x.number}`) ?? 0) + 1);
@@ -217,15 +234,16 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     // commit and the reducer's (GitHub closed an item the mirror has not read yet, events.ts emit), so the task step's end is
     // checked only when none is; the act or step checks once it ends.
     const wrap = (k: keyof CoreSteps): CoreSteps[typeof k] => async (...a: Parameters<CoreSteps["item"]>) => {
+      const process = s.state.process;
       if (k !== "task") busy++;
-      else tasking++;
+      else tasking.push(process);
       try {
         const r = await (realSteps[k] as CoreSteps["item"])(...a);
         if (k !== "task" || busy === 0) crossCheck();
         return r;
       } finally {
         if (k !== "task") busy--;
-        else tasking--;
+        else tasking.splice(tasking.indexOf(process), 1);
       }
     };
     const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), effects: wrap("effects"), sweep: wrap("sweep") as CoreSteps["sweep"] };
@@ -395,6 +413,8 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     }
     // The failure classes staging found (G1, G4, G9-G12).
     for (const c of await classFindings(s.state)) add({ check: c.check, item: itemId(c.item), detail: c.detail });
+    // The merge train's invariants (a) and (b), checked by the fake GitHub as the default branch moved.
+    for (const f of s.state.trainFindings) add({ check: `train-${f.check}`, detail: `${f.repo} at ${f.at.slice(11, 16)}: ${f.detail}` });
     if (report) {
       // I8 is outside this test's criteria (I1–I7): the simulator's reading of it is kept as a note for the report.
       for (const w of report.outsideI8) notes.push(`I8: ${w.kind} on ${w.item ? itemId(w.item) : "-"} at ${w.at}${w.head ? ` (${w.head.slice(0, 7)})` : ""}: ${w.why}`);
@@ -416,13 +436,14 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
   return { seed, ms: Date.now() - t0, moves: h.moves.length, ended, seen: [...seen].sort(), probed, findings, notes };
 }
 
-// As a script: `node test/sim/property.ts <seed> [<seed> ...]`, one JSON line per history on stdout.
+// As a script: `node test/sim/property.ts <seed> [<seed> ...]`, one JSON line per history on stdout; PROPERTY_TRAIN=1 runs them
+// on the merge train.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const a of process.argv.slice(2)) {
     const seed = Number(a);
     let line: HistoryResult;
     try {
-      line = await runHistory(seed);
+      line = await runHistory(seed, { train: process.env.PROPERTY_TRAIN === "1" });
     } catch (e) {
       line = { seed, ms: 0, moves: 0, ended: [], seen: [], probed: [], notes: [], findings: [{ seed, check: "run", detail: e instanceof Error ? `${e.message}\n${e.stack ?? ""}`.slice(0, 1500) : String(e), at: "", lastMoves: [], lastLines: [] }] };
     }

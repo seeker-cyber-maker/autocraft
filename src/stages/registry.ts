@@ -1,7 +1,7 @@
 // The pipeline's stages in one place: runner steps, lanes, limits, models and prompts. Plain data with type-only imports,
 // so the dashboard bundle and the runner both load it. No Node imports, no prompt texts. What an item waits for is the
 // item core's (src/item/contract.ts WAIT_TABLE); the support steps here retry on the runner's own failure backoff.
-import { CI_REPORT_MIN_MS, INBOX_LEASE_MS, INFRA_RECHECK_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
+import { CI_REPORT_MIN_MS, INBOX_LEASE_MS, INFRA_RECHECK_MS, OFF_DEFAULT_RECHECK_MS, OWN_CI_BACKOFF_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
 import { RATE_LIMIT_RETRY_MS } from "../effects/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_BACKOFF_MIN } from "../merge/retry.ts";
@@ -11,7 +11,6 @@ export const OFF = {
   security: "security scans and fixes are off until they are rebuilt on the new core",
   nightly: "the nightly checks are off until they are rebuilt on the new core",
   areas: "areas are off until they are rebuilt on the new core",
-  eval: "self-evaluation is off until it is rebuilt on the new core",
 } as const;
 
 export type StageId = "synced" | "classify" | "priority" | "dupes" | "labels" | "core" | "status" | "checks";
@@ -132,7 +131,7 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "status", title: "Status comments", order: 7, runStage: 6, docSection: "Status comments", mode: "steps",
-    description: "Keeps one status comment per pull request up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.",
+    description: "Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.",
     steps: [],
     lanes: [],
     models: [],
@@ -142,14 +141,14 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "checks", title: "Nightly checks and self-evaluation", order: 8, runStage: 8, docSection: "Nightly checks and self-evaluation", mode: "steps",
-    description: "The nightly checks and the hourly self-evaluation are off with the new core; an operator can still request one by hand. They are rebuilt on the new core later.",
+    description: "Runs the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. The nightly checks are off with the new core and are rebuilt on it later.",
     steps: [{ name: "nightly", maxMin: 10, label: "Nightly checks" }, { name: "eval", maxMin: 90 }],
-    lanes: [],
+    lanes: [{ name: "eval", steps: ["eval"], order: 9 }],
     models: [{ model: "opus", use: "Investigates self-evaluation causes", remark: "Reads the eval repo's code; every claim needs path:line" }],
     promptIds: ["eval.investigate"], promptStage: "Self-evaluation",
     writes: [{ what: "Self-evaluation issue or comment on the eval repo (setting eval_repo)" }],
     person: null,
-    off: `${OFF.nightly}; ${OFF.eval}`,
+    off: OFF.nightly,
   },
 ];
 
@@ -208,23 +207,60 @@ export function zeroOnlySteps(): string[] {
  * keeps them equal), and `pnpm docs` prints this table under the wait kinds.
  */
 /**
- * A red batch with no PR traced waits for its CI runs to finish before its one rerun, at most this long from its first red reading (then
- * the runs that finished are rerun and the others left out), and after the rerun at most this long for new results before it splits.
+ * A call whose person's own Task Runner is its fallback (started work, NewCall.fallbackLogin) waits this long for a shared runner
+ * while the shared runners report room; then the person's own runner may take it too (src/remote/calls.ts claimOrder).
  */
-export const BATCH_RERUN_WAIT_MS = 45 * 60_000;
+export const POOL_ROOM_WAIT_MS = 60_000;
+
+// The bounded merge train's timers (src/merge/train). Quiet time and the hold limit are per-repo settings (merge_quiet_minutes,
+// merge_hold_minutes), approved by the owner as timed waits; the values here are their defaults and bounds.
+/** Quiet time when the repo sets none: a burst of approvals closes once none arrived for this long. */
+export const TRAIN_QUIET_DEFAULT_MS = 2 * 60_000;
+/** The automatic hold limit is the repo's CI time C / 6, clamped to these bounds. */
+export const TRAIN_HOLD_AUTO_MS: readonly [min: number, max: number] = [5 * 60_000, 15 * 60_000];
+/** The repo's CI time C while it has no green car run and no CI median of its default branch. */
+export const TRAIN_CI_FALLBACK_MS = 30 * 60_000;
+/** Most CI runs in flight for one repo when the repo sets none (merge_runs, K); the pace between car starts is C / K. */
+export const TRAIN_RUNS_DEFAULT = 4;
+/** The waits before a car whose push or PR creation failed is tried again, one per failure in turn (the last repeats). */
+export const CAR_PUBLISH_RETRY_MIN: readonly number[] = [1, 2, 4, 8, 16, 30];
+/** Push or PR-creation failures after which a car ends and its PRs go back to the queue. */
+export const CAR_PUBLISH_TRIES = 5;
+/** The waits before a repo's next car starts after cars in a row failed to publish, one per failure in turn (the last repeats). */
+export const CAR_PUBLISH_BACKOFF_MIN: readonly number[] = [30, 60, 120, 240];
+/** How long a car in a repo with no CI waits for AutoCraft's build of its tip before the build counts as lost. */
+export const CAR_BUILD_MAX_MS = 3 * 3600_000;
+/** The waits before a car's tip build is queued again after a build-environment error, from the second retry on (the first is at once). */
+export const CAR_BUILD_RETRY_MIN: readonly number[] = [5, 10, 20, 30];
+/** The period at which the planner checks again a PR whose reviews could not be read at the landing (src/merge/changes-requested.ts); it stays held until a read succeeds. */
+export const REVIEW_READ_RETRY_MS = 10 * 60_000;
 
 export type CoreTimer = { name: string; why: string; everyMs: number | readonly number[]; showsAs: string };
 export const CORE_TIMERS: CoreTimer[] = [
   { name: "Merge queue poll", why: "A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
   { name: "CI read", why: "The checks of a PR with a goal change on GitHub; the effects job reads them when none are stored at its head, and at most once a period while the mirror's CI state differs from the stored one, the item waits `ci` on its head, or GitHub has not computed its mergeable state", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
-  { name: "Batch rerun wait", why: "A red batch with no PR traced waits for its CI runs to finish before its one rerun of the failed runs, at most this long from its first red reading; then the finished failed runs are rerun and runs still going are left out. After the rerun it waits at most this long for new results, then splits", everyMs: BATCH_RERUN_WAIT_MS, showsAs: "The batch's summary; the item's `ci` wait on the batch" },
+  { name: "Train quiet time", why: "Approved PRs wait in the repo's merge queue while approvals keep arriving: the next car closes once none arrived for the repo's quiet time (setting merge_quiet_minutes, 0 to 30), so a burst goes into one car. The hold limit bounds it", everyMs: TRAIN_QUIET_DEFAULT_MS, showsAs: "The item's `ci` wait on the queue (quiet, until …)" },
+  { name: "Train hold limit", why: "A car closes once the oldest waiting PR has waited this long, even while approvals keep arriving: the repo's setting merge_hold_minutes (1 to 120), or by default its CI time / 6, between 5 and 15 minutes", everyMs: [...TRAIN_HOLD_AUTO_MS], showsAs: "The item's `ci` wait on the queue (hold, until …)" },
+  { name: "Train pace", why: "With cars in flight, the next car starts at least the repo's CI time / K after the last one started (K: merge_runs, default 4), so stacked runs spread over the CI time. Shown at the fallback CI time of 30 minutes. A car landing or ending re-checks it", everyMs: TRAIN_CI_FALLBACK_MS / TRAIN_RUNS_DEFAULT, showsAs: "The item's `ci` wait on the queue (pace, until …)" },
+  { name: "Train value test", why: "With cars in flight, a closed car stacks on them only when its PRs save more waiting than its CI run costs (`n × L ≥ beta × C × P`, P the chance another approval arrives before the newest run ends). It has no end time: each merge queue poll checks it again, and a new approval or a run ending changes it", everyMs: 60_000, showsAs: "The item's `ci` wait on the queue (value)" },
+  { name: "Car CI report bound", why: "No check reported on a car's tip at twice the repo's CI time (at least 30 minutes) after its PR opened: the car is rebuilt once, which starts its CI again; still silent at the rebuilt car's own bound, it fails as a failure with no culprit", everyMs: CI_REPORT_MIN_MS, showsAs: "The car's summary; the item's `ci` wait on the car" },
+  { name: "Car culprit call", why: "A red car whose log traces to no PR queues one model call that names the culprits or says the failure is a flake, and waits until the call ends; no timer bounds it. Each merge pass looks at the call once until it ends. No sure answer, an unreadable reply or a call that ends failed counts as no culprit", everyMs: 60_000, showsAs: "The car's summary; the item's `ci` wait on the car" },
+  { name: "Car conflict resolution", why: "A PR that does not merge cleanly onto its car's base waits for AutoCraft's conflict task at that base, and joins the last layer of a car once the resolution exists; the task's own limits bound it", everyMs: 60_000, showsAs: "The item's `task` wait (conflict)" },
+  { name: "Red-main tip run", why: "A new failure no PR of a car explains, or the same new failure in two cars with different PRs, reruns CI once on the default branch's tip and waits for that run, under the CI report bound; a run that fails the same way adds the failure to the baseline and starts Fix red main. Merging goes on meanwhile", everyMs: 60_000, showsAs: "The car's summary" },
+  { name: "Car publish retry", why: "A car whose branch push or PR creation failed is tried again after each period in turn; the fifth failure ends the car, and its PRs go back to the queue", everyMs: CAR_PUBLISH_RETRY_MIN.map((m) => m * 60_000), showsAs: "The car's summary (the publish error); the item's `ci` wait on the car" },
+  { name: "Car publish backoff", why: "After cars in a row of a repo failed to publish (a GitHub outage, a refused push), its next car starts only after each period in turn, counted from the last failure of the last 24 hours. Its PRs wait in the queue meanwhile; a car whose PR opens ends the series", everyMs: CAR_PUBLISH_BACKOFF_MIN.map((m) => m * 60_000), showsAs: "Job log of the merge queue (the next car starts after …)" },
+  { name: "Review read retry", why: "A landing reads each PR's reviews live first and skips the pass when a read fails; after three failed reads in a row the PR leaves its car, so the rest lands, and stays out of new cars until a read of its reviews succeeds (the mirror's sync or the next landing read, which ends the wait at once); the planner checks again after each period", everyMs: REVIEW_READ_RETRY_MS, showsAs: "The item's `backoff` wait" },
+  { name: "Car tip build wait", why: "In a repo with no CI, AutoCraft's build and test of a car's tip is its check: a build not finished this long after it was queued counts as lost. A build lost to a build-environment error is queued again at once, then after each further period in turn, up to three tries", everyMs: [CAR_BUILD_MAX_MS, ...CAR_BUILD_RETRY_MIN.map((m) => m * 60_000)], showsAs: "The car's summary; the item's `ci` wait on the car" },
   { name: "Sweep", why: "The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices", everyMs: 10 * 60_000, showsAs: "Health check `core`" },
   { name: "Runner stale check", why: "A Task Runner that stops reporting sends nothing: each minute the runner maintenance finds the runners whose last status went stale since its last pass and re-checks the items waiting on their login", everyMs: 60_000, showsAs: "The item's `runner` wait (offline since …)" },
   { name: "Infra re-check", why: "A task waiting on an unhealthy layer is checked again after each period at the layer's health check", everyMs: INFRA_RECHECK_MS, showsAs: "The item's `infra` wait" },
   { name: "Upstream poll", why: "An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period", everyMs: UPSTREAM_POLL_MS, showsAs: "The item's `github` wait (upstream)" },
+  { name: "Pinned commit re-check", why: "A PR head pins an upstream commit that is on none of the upstream's integration branches (its default branch, or a branch at least 3 of its pull requests merged into in 30 days). The sync checks it again when the default branch moves, and after each period in any case: the commit can reach another integration branch, or a pull request holding it can merge by a squash or rebase (then an autorepin moves the pin to that merge commit), with no event the mirror sees", everyMs: OFF_DEFAULT_RECHECK_MS, showsAs: "The item's `github` wait (dep-default)" },
   { name: "CI report bound", why: "No check reported at a PR's head: at twice the repo's median CI time (at least 30 minutes) after the head was seen the item step restarts the head's workflow runs once, and at the same bound after the restart (or with no run to restart) it asks the approver `cannot` (CI never started); a yes restarts the runs once more", everyMs: CI_REPORT_MIN_MS, showsAs: "The item's `ci` wait; then its `cannot` question (ci-silent)" },
-  { name: "Merge retry", why: "A merge refused for a reason no event on the item clears is tried again after a period: GitHub's state not computed yet, a failed read or no room in the day's limit (the first), a refusal that says nothing yet (the second series, growing at each one in a row; past it the item waits `github` on the refusal), a failure of GitHub or the network (the third series, growing at each one in a row)", everyMs: [SOON_RETRY_MIN, ...UNCLEAR_BACKOFF_MIN, ...TRANSIENT_BACKOFF_MIN].map((m) => m * 60_000), showsAs: "The item's `backoff` wait" },
+  { name: "Merge retry", why: "A merge refused for a reason no event on the item clears is tried again after a period: GitHub's state not computed yet, a failed read or no room in the day's limit (the first), a refusal that says nothing yet (the second series, growing at each one in a row; past it the item waits `github` on the refusal), a failure of GitHub or the network, AutoCraft's own merge check that could not be posted or that GitHub did not see yet (the third series, growing at each one in a row)", everyMs: [SOON_RETRY_MIN, ...UNCLEAR_BACKOFF_MIN, ...TRANSIENT_BACKOFF_MIN].map((m) => m * 60_000), showsAs: "The item's `backoff` wait" },
   { name: "GitHub limit retry", why: "A write GitHub's write budget held back is sent again when the budget frees (the time GitHub's pacing names); one its rate limit refused, after each period. Neither counts as a failed try; the item waits `github` on the limit until a held write goes through", everyMs: RATE_LIMIT_RETRY_MS, showsAs: "The item's `github` wait (rate limit or budget)" },
   { name: "Event inbox", why: "An event a write transaction stored and its commit did not apply (a crash, a failed reduce) is applied by the item step after this period, then on the effect retry series; past the series it waits for new code", everyMs: INBOX_LEASE_MS, showsAs: "Job log of the item step" },
+  { name: "AutoCraft CI retry", why: "AutoCraft CI that ended without a verdict at a head (a lost pod, a failed networked fetch, a cancelled build) never starts a CI fix: after its two reruns there it runs once more after each period from its last end; past the last period a PR waits `infra` on the layer it failed on while that layer's health check fails and runs once more when it passes, and asks a person (`cannot`, ci-unrun) only when it keeps failing so with the layer healthy; the default branch's head stays red. A step that timed out or ran out of memory on its third run reports a failure, which a CI fix takes. A new head ends the wait", everyMs: OWN_CI_BACKOFF_MS, showsAs: "The item's `backoff` wait; then its `infra` wait or `cannot` question (ci-unrun)" },
+  { name: "Shared runner room wait", why: "A call of a person's work goes to a shared Task Runner first and to the person's own when no shared runner has room. When the shared runners report room and none takes the call within this period (its settings, harness or login refresh keep it from claiming), the person's own Task Runner may take it as well", everyMs: POOL_ROOM_WAIT_MS, showsAs: "The model queue's wait text of the call" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];

@@ -23,8 +23,8 @@ import { RunnerGuide } from "./Setup";
 import { Fold } from "./Fold";
 import { SectionTitle, touch } from "./SectionTitle";
 
-/** The command that adds the MCP Connector to Claude Code; other clients take the URL and header the same way. */
-const claudeCommand = (url: string, token: string) => `claude mcp add --transport http autocraft ${url} --header "Authorization: Bearer ${token}"`;
+/** The command that adds the MCP Connector to Claude Code for every project of this user; other clients take the URL and header the same way. */
+const claudeCommand = (url: string, token: string) => `claude mcp add --scope user --transport http autocraft ${url} --header "Authorization: Bearer ${token}"`;
 const jsonConfig = (url: string, token: string) => JSON.stringify({ mcpServers: { autocraft: { type: "http", url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
 /** The Connect page's views, switched with chips as on the merge queue; the setup guide is a view of its own. */
 const TABS = [

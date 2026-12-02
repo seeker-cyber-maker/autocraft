@@ -1,5 +1,5 @@
-// Home: one Task Runner line, then what waits for the reader's answer, what they started,
-// problems, stuck items and the live board.
+// Home: one Task Runner line, then the questions and notes for the reader, delayed waits,
+// the repositories and what runs now.
 import type { FeatureModule } from "../../../registry/types";
 import { lazyView } from "../../../registry/lazyView";
 import { t } from "../../../../../src/i18n/index.ts";

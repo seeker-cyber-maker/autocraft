@@ -1,11 +1,11 @@
 // Leader election on Postgres (src/db/leader.ts): a leader rides out a dropped lease connection, a frozen leader is
-// replaced once its lease expires and its writes are fenced, and a transaction left idle by a client that stopped
-// talking no longer holds the writer lock. Runs only against a server (AUTOCRAFT_TEST_PG_URL; scripts/pg-test.sh).
+// replaced once its lease expires and its writes are fenced, also those that take no writer lock, and a transaction left
+// idle by a client that stopped talking no longer holds the writer lock. Runs only against a server (AUTOCRAFT_TEST_PG_URL; scripts/pg-test.sh).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { elect, type Lease } from "../src/db/leader.ts";
+import { elect, takeLease, type Lease } from "../src/db/leader.ts";
 import { isFenced, setFence } from "../src/db/fence.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
@@ -90,6 +90,44 @@ test("a leader that stops renewing is replaced once its lease expires; its write
     setFence(null);
     stop.abort();
     child.kill("SIGKILL");
+    await t.close();
+  }
+});
+
+// Each takeover records how many writes of the epoch it replaces it saw committed (a trigger, in the takeover's own
+// statement): a fenced write that committed after the epoch moved would make the count fall short.
+const TAKEOVERS = `${SETTINGS}; CREATE TABLE marks (epoch BIGINT NOT NULL); CREATE TABLE takeovers (old_epoch BIGINT NOT NULL, seen BIGINT NOT NULL);
+CREATE FUNCTION note_takeover() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+  INSERT INTO takeovers VALUES (OLD.epoch, (SELECT count(*) FROM marks WHERE epoch = OLD.epoch)); RETURN NULL; END$$;
+CREATE TRIGGER note_takeover AFTER UPDATE ON leader_leases FOR EACH ROW WHEN (OLD.epoch IS DISTINCT FROM NEW.epoch) EXECUTE FUNCTION note_takeover()`;
+
+test("a fenced write that takes no writer lock commits before a takeover moves the epoch or is refused", { skip: needsPg }, async () => {
+  const t = await testDatabase(TAKEOVERS);
+  try {
+    const [db, other] = [await t.open(), await t.open()];
+    let epoch = Number((await takeLease(other, "runner", "a", 60_000))!.epoch);
+    const outcomes = { committed: 0, refused: 0 };
+    for (let i = 0; i < 50; i++) {
+      setFence({ role: "runner", epoch });
+      await other.prepare("UPDATE leader_leases SET expires_ms = 0").run();
+      const write = sleep(Math.random() * 4).then(() => db.write(async () => {
+        await db.prepare("INSERT INTO marks (epoch) VALUES (?)").run(epoch);
+        await sleep(Math.random() * 4);
+      }, { rows: true })).then(() => "committed" as const, (e: unknown) => {
+        if (isFenced(e)) return "refused" as const;
+        throw e;
+      });
+      const [outcome, won] = await Promise.all([write, sleep(Math.random() * 4).then(() => takeLease(other, "runner", `b${i}`, 60_000))]);
+      outcomes[outcome]++;
+      const seen = await other.prepare("SELECT seen FROM takeovers WHERE old_epoch = ?").get(epoch) as { seen: number };
+      const marks = await other.prepare("SELECT count(*) AS n FROM marks WHERE epoch = ?").get(epoch) as { n: number };
+      assert.equal(Number(marks.n), Number(seen.seen), `interleaving ${i}: every committed write of the old epoch came before the takeover`);
+      assert.equal(Number(marks.n), outcome === "committed" ? 1 : 0);
+      epoch = Number(won!.epoch);
+    }
+    assert.ok(outcomes.committed > 0 && outcomes.refused > 0, `both orders happened: ${JSON.stringify(outcomes)}`);
+  } finally {
+    setFence(null);
     await t.close();
   }
 });

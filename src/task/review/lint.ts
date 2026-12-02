@@ -31,10 +31,10 @@ export function reportTexts(report: SessionReport): PublicText[] {
 export type ReviewLintDeps = { dir(repo: string): string | undefined; semantic(db: Db, ref: string, login: string | null): SemanticDeps };
 export const reviewLintDeps: ReviewLintDeps = {
   dir: referenceDir,
-  semantic: (db, ref, login) => defaultSemanticDeps(db, ref, login ? { forLogin: login } : {}),
+  semantic: (db, ref, login) => defaultSemanticDeps(db, ref, login ? { fallbackLogin: login } : {}),
 };
 
-/** The problems of a review report's public texts; the model checks (Jev, Haiku) only for a repo with reference documentation, on its session's runner. */
+/** The problems of a review report's public texts; the model checks (Jev, Haiku) only for a repo with reference documentation; Haiku on a shared Task Runner first, else on the session runner's user's (`login`). */
 export async function lintReview(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null }, d: ReviewLintDeps = reviewLintDeps): Promise<TextProblem[]> {
   const texts = reportTexts(report);
   if (!texts.length) return [];

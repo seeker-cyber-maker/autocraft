@@ -3,7 +3,8 @@
 //
 // Memory, first match wins: an operator's size (as it is); the history size (the median build's peak as request, the highest peak
 // with headroom as limit, from the last AUTO_DAYS days of measured builds in Kubernetes environments); an OOM floor (kept under the
-// history size); else the environment's. Warm target: an operator's choice, or automatic from the size of the repository's last
+// history size); else the environment's. CPU, per plan step: the typical cores its runs in the same builds used (cpuHistory), which
+// pods.ts stepCpu keeps between the environment's request and limit. Warm target: an operator's choice, or automatic from the size of the repository's last
 // published warm version.
 import type { TaskResult } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
@@ -29,6 +30,8 @@ export const AUTO_DAYS = 30;
 export const AUTO_LIMIT_FACTOR = 1.3;
 export const AUTO_LIMIT_ROOM_BYTES = 2 * 1024 ** 3;
 const AUTO_MIN_REQUEST_BYTES = 1024 ** 3;
+/** A step's run shorter than this does not count for its CPU history. */
+export const AUTO_CPU_MIN_MS = 30_000;
 /** The largest memory-backed warm target (warmTmpfsBytes of the version) the automatic choice puts in memory. */
 export const AUTO_TMPFS_MAX_BYTES = 16 * 1024 ** 3;
 /** History sizes are read again after this long; a write to a repo's sizes clears its entry at once. */
@@ -50,7 +53,8 @@ const larger = (a: StepMemory, b: StepMemory): StepMemory => ({ requestBytes: Ma
 export const autoWarmTarget = (bytes: number | null, reflink: boolean): WarmTarget =>
   (!bytes ? "none" : reflink || warmTmpfsBytes(bytes) > AUTO_TMPFS_MAX_BYTES ? "pvc" : "tmpfs");
 
-const historyCache = new WeakMap<Db, Map<string, { at: number; v: RepoSizing["history"] }>>();
+type History = { mem: RepoSizing["history"]; cpu: RepoSizing["cpu"] };
+const historyCache = new WeakMap<Db, Map<string, { at: number; v: History }>>();
 const forget = (db: Db, repos: string[]): void => { for (const r of repos) historyCache.get(db)?.delete(r); };
 
 /**
@@ -71,7 +75,13 @@ function completedPeak(resultsJson: string, planJson: string): number {
   return done ? Math.max(0, ...ran.map((x) => typeof x?.peakMemBytes === "number" && Number.isFinite(x.peakMemBytes) ? x.peakMemBytes : 0)) : 0;
 }
 
-function historyOf(rows: { results: string; plan: string }[]): RepoSizing["history"] {
+const median = (xs: number[]): number => {
+  const p = [...xs].sort((a, b) => a - b);
+  const mid = p.length >> 1;
+  return p.length % 2 ? p[mid]! : (p[mid - 1]! + p[mid]!) / 2;
+};
+
+function memoryHistory(rows: { results: string; plan: string }[]): RepoSizing["history"] {
   // One size serves every step of a task, so a build counts with its largest step.
   const peaks: number[] = [];
   for (const r of rows) {
@@ -80,12 +90,35 @@ function historyOf(rows: { results: string; plan: string }[]): RepoSizing["histo
     if (peaks.length === AUTO_BUILDS) break;
   }
   if (peaks.length < AUTO_MIN_BUILDS) return null;
-  const p = [...peaks].sort((a, b) => a - b);
-  const mid = p.length >> 1;
-  const median = p.length % 2 ? p[mid]! : (p[mid - 1]! + p[mid]!) / 2;
-  const max = p[p.length - 1]!;
+  const max = Math.max(...peaks);
   const limit = roundUp(Math.max(max * AUTO_LIMIT_FACTOR, max + AUTO_LIMIT_ROOM_BYTES));
-  return { requestBytes: Math.min(roundUp(Math.max(median, AUTO_MIN_REQUEST_BYTES)), limit), limitBytes: limit, builds: peaks.length };
+  return { requestBytes: Math.min(roundUp(Math.max(median(peaks), AUTO_MIN_REQUEST_BYTES)), limit), limitBytes: limit, builds: peaks.length };
+}
+
+/**
+ * The typical cores each plan step used, in millicores: per step name with at least AUTO_MIN_BUILDS measured runs, the median of
+ * the newest AUTO_BUILDS runs' average cores (CPU time over run time). A run counts when the step ran to its end (any exit code,
+ * the tests may fail), not when it timed out or was OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates.
+ */
+export function cpuHistory(rows: { results: string }[]): RepoSizing["cpu"] {
+  const byStep = new Map<string, number[]>();
+  for (const r of rows) {
+    let results: TaskResult[];
+    try {
+      results = JSON.parse(r.results) as TaskResult[];
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(results)) continue;
+    for (const x of results) {
+      if (!x || typeof x.step !== "string" || typeof x.cpuMs !== "number" || !(x.cpuMs > 0) || !(x.durationMs >= AUTO_CPU_MIN_MS) || x.timedOut || x.oomKilled || x.exitCode === null) continue;
+      const seen = byStep.get(x.step) ?? byStep.set(x.step, []).get(x.step)!;
+      if (seen.length < AUTO_BUILDS) seen.push(x.cpuMs / x.durationMs);
+    }
+  }
+  const out: Record<string, number> = {};
+  for (const [step, cores] of byStep) if (cores.length >= AUTO_MIN_BUILDS) out[step] = Math.ceil(median(cores) * 10) * 100;
+  return out;
 }
 
 type SizeRow = { repo: string; memory_request_bytes: number; memory_limit_bytes: number; updated_at: string; reason: string; warm_target: string; memory_source: string };
@@ -128,11 +161,11 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
   ]));
   const byRepo = new Map<string, { results: string; plan: string }[]>();
   for (const r of hist) (byRepo.get(r.repo) ?? byRepo.set(r.repo, []).get(r.repo)!).push(r);
-  for (const repo of stale) cache.set(repo, { at: now, v: historyOf(byRepo.get(repo) ?? []) });
+  for (const repo of stale) cache.set(repo, { at: now, v: { mem: memoryHistory(byRepo.get(repo) ?? []), cpu: cpuHistory(byRepo.get(repo) ?? []) } });
   const rowOf = new Map(sizes.map((r) => [r.repo, r]));
   const sizeOf = new Map(bytes.map((r) => [r.key.slice("warm_bytes:".length), Number(r.value)]));
   for (const repo of names) {
-    const row = rowOf.get(repo), history = cache.get(repo)!.v;
+    const row = rowOf.get(repo), { mem: history, cpu } = cache.get(repo)!.v;
     const own = row ? { requestBytes: Number(row.memory_request_bytes), limitBytes: Number(row.memory_limit_bytes) } : null;
     const [memory, memorySource]: [StepMemory | null, MemorySource] =
       own && row!.memory_source === "operator" ? [own, "operator"]
@@ -144,7 +177,7 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
     const auto = autoWarmTarget(b, reflink);
     const set = row?.warm_target;
     out.set(repo, {
-      repo, memory, memorySource, history,
+      repo, memory, memorySource, history, cpu,
       warmTarget: isTarget(set) ? set : auto, warmSource: (isTarget(set) ? "operator" : "auto") satisfies WarmSource, autoWarmTarget: auto, warmBytes: b,
       reflink, updatedAt: row?.updated_at ?? null, reason: row?.reason ?? null,
     });

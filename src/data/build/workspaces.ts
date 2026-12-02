@@ -4,10 +4,12 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { loadCalls } from "../runners/index.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
 import type { CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
 import { LIVE_STATES } from "./types.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 
 /** A refusal with the HTTP status the dashboard and CLI answer it with. */
 export class WorkspaceError extends Error {
@@ -29,7 +31,7 @@ const REPO = /^[A-Za-z0-9._-]{1,100}$/;
 const COLUMNS = [
   "id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits",
   "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id",
-  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit",
+  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "toolchain",
 ] as const;
 
 /** Workspace rows by ids, environment and states, remote call ids or an id subquery; `checkpoint` adds the checkpoint blob (and reads `alone`). 1 statement. */
@@ -77,14 +79,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
       ref: r.ref === null ? null : Number(r.ref), ended: r.ended === null ? null : Number(r.ended) });
   }
   const bound = new Map<number, "queued" | "leased">();
-  const callIds = [...new Set(rows.flatMap((r) => (r.remote_call_id === null ? [] : [Number(r.remote_call_id)])))];
-  if (callIds.length) {
-    const states = await loadCalls(db, callIds);
-    for (const r of rows) {
-      const s = r.remote_call_id === null ? undefined : states.get(Number(r.remote_call_id))?.state;
-      if (s === "queued" || s === "leased") bound.set(Number(r.id), s);
-    }
-  }
+  for (const [ws, live] of await liveBoundCalls(db, rows as WorkspaceRow[])) bound.set(ws, live.some((c) => c.state === "leased") ? "leased" : "queued");
   return { rows: rows as WorkspaceRow[], calls, bound };
 }
 
@@ -118,7 +113,7 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
   }
   const values = rows.map((r) => ({
     repo: r.repo, base_sha: r.baseSha, app: r.app ?? null, env_id: r.envId, state: "requested", state_at: now, limits: JSON.stringify({ deadlineSec: deadline(r) }),
-    owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && sizings.get(r.repo)?.warmTarget !== "none" ? WORKSPACE_LAYOUT_CI : 1,
+    owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && sizings.get(r.repo)?.warmTarget !== "none" ? WORKSPACE_LAYOUT_CI : 1, toolchain: r.toolchain,
   }));
   const ids: number[] = [];
   await db.write(async () => {
@@ -133,10 +128,27 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
  * is absent, so a step that ran in the background never revives a row that ended meanwhile. One statement per distinct patch shape.
  */
 export async function moveWorkspaces(db: Db, moves: WorkspaceMove[], now: string): Promise<Set<number>> {
+  // A move out of the start wakes the jobs parked on the workspace's ready wait (src/task/workspace.ts), in the same transaction.
+  const leaving = new Set(moves.filter((m) => !STARTING.includes(m.to)).map((m) => m.id));
   return await patchRows(db, "workspaces", moves.map((m) => ({
     id: m.id, from: m.from,
     set: { ...m.set, state: m.to, state_at: now, updated_at: now, ...(m.to === "ended" || m.to === "failed" ? { ended_at: now } : {}) },
-  })), NUMERIC);
+  })), NUMERIC, leaving.size ? async (moved) => await wakeJobs(db, [...moved].filter((id) => leaving.has(id)).map((id) => wakeKey.workspace(id))) : undefined);
+}
+
+/** The states a workspace starts in: a ready wait goes on while it is in one. */
+export const STARTING: readonly WorkspaceStateName[] = ["requested", "starting", "seeding"];
+
+/**
+ * Of workspaces `ids`, those still starting (requested, starting or seeding); inside a write on Postgres their rows are locked for
+ * share, so a move out of the start waits for the caller's transaction (a park, src/data/jobs/park.ts).
+ */
+export async function startingWorkspacesOf(db: Db, ids: number[]): Promise<number[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("main.workspaces").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).orderBy("id");
+  const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
+  return rows.filter((r) => (STARTING as readonly string[]).includes(r.state)).map((r) => Number(r.id));
 }
 
 /**
@@ -148,28 +160,61 @@ export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: W
 }
 
 /**
- * Binds a remote call to a live workspace in the caller's transaction (after `runners.enqueueCalls`). Throws a 409 when the workspace is
- * not live, or another call is bound to it and is queued or leased and is not the call's parent. 3 statements.
+ * The calls bound to each workspace that are queued or leased: the one workspaces.remote_call_id names (the session's call, which
+ * holds the workspace alone) and the read-only siblings beside it (remote_calls.workspace_id). Workspaces with none are absent.
+ * 2 statements.
  */
-export async function bindWorkspaceCall(db: Db, workspaceId: number, callId: number, o: { parentId?: number } = {}): Promise<void> {
+export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "id" | "remote_call_id">[]): Promise<Map<number, { id: number; state: "queued" | "leased"; alone: boolean }[]>> {
+  const out = new Map<number, { id: number; state: "queued" | "leased"; alone: boolean }[]>();
+  if (!rows.length) return out;
+  const q = queryDb(db);
+  const siblings = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "workspace_id"]).where(kx.inList(db, "workspace_id", rows.map((r) => Number(r.id)), "bigint"))
+    .where("state", "in", ["queued", "leased"]));
+  const primary = new Map(rows.flatMap((r) => (r.remote_call_id === null ? [] : [[Number(r.remote_call_id), Number(r.id)] as const])));
+  const owner = new Map<number, number>([...siblings.map((c) => [Number(c.id), Number(c.workspace_id)] as const), ...primary]);
+  const states = owner.size ? await loadCalls(db, [...owner.keys()]) : new Map();
+  for (const [id, ws] of owner) {
+    const s = states.get(id)?.state;
+    if (s !== "queued" && s !== "leased") continue;
+    let l = out.get(ws);
+    if (!l) out.set(ws, l = []);
+    l.push({ id, state: s, alone: primary.has(id) });
+  }
+  return out;
+}
+
+/** The workspace whose tools call `callId` uses: its remote_calls.workspace_id, else the workspace whose remote_call_id it is. 1 or 2 statements. */
+export async function callWorkspaceId(db: Db, callId: number): Promise<number | null> {
+  const q = queryDb(db);
+  const own = await q.get(q.k.selectFrom("main.remote_calls").select("workspace_id").where("id", "=", callId));
+  if (own?.workspace_id != null) return Number(own.workspace_id);
+  const ws = await q.get(q.k.selectFrom("main.workspaces").select("id").where("remote_call_id", "=", callId).orderBy("id", "desc"));
+  return ws ? Number(ws.id) : null;
+}
+
+/**
+ * Binds a remote call to a live workspace in the caller's transaction (after `runners.enqueueCalls`). A call that holds the
+ * workspace alone (a session's turn) is refused while another call bound to it is queued or leased and is not the call's
+ * parent, siblings included; a read-only `sibling` (src/build/workspace-call.ts) is refused only while a call holds the workspace
+ * alone, and leaves remote_call_id as it is. Throws a 409 when refused or when the workspace is not live. Up to 4 statements.
+ */
+export async function bindWorkspaceCall(db: Db, workspaceId: number, callId: number, o: { parentId?: number; sibling?: boolean } = {}): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => {
     const ws = await q.get(q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "=", workspaceId).where("state", "in", LIVE_STATES));
     if (!ws) throw new WorkspaceError(409, `workspace ${workspaceId} is not live`);
     // Checked after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.
-    const bound = ws.remote_call_id === null ? null : Number(ws.remote_call_id);
-    if (bound !== null && bound !== callId && bound !== o.parentId) {
-      const other = (await loadCalls(db, [bound])).get(bound);
-      if (other && (other.state === "queued" || other.state === "leased")) throw new WorkspaceError(409, `workspace ${workspaceId} is in use by call ${bound}, which is ${other.state}`);
-    }
-    await q.run(q.k.updateTable("main.workspaces").set({ remote_call_id: callId, updated_at: new Date().toISOString() }).where("id", "=", workspaceId));
+    const others = ((await liveBoundCalls(db, [ws])).get(workspaceId) ?? []).filter((c) => c.id !== callId && c.id !== o.parentId && (!o.sibling || c.alone));
+    const other = others[0];
+    if (other) throw new WorkspaceError(409, `workspace ${workspaceId} is in use by call ${other.id}, which is ${other.state}`);
+    if (!o.sibling) await q.run(q.k.updateTable("main.workspaces").set({ remote_call_id: callId, updated_at: new Date().toISOString() }).where("id", "=", workspaceId));
   });
 }
 
-/** Takes the workspace's next `ws run` call number (`update ... returning`). Throws a 404 for a workspace that does not exist. */
+/** Takes the workspace's next `ws run` call number (`update ... returning`, a row write). Throws a 404 for a workspace that does not exist. */
 export async function takeCallNumber(db: Db, id: number): Promise<number> {
   const q = queryDb(db);
-  const r = await db.write(async () => await q.get(q.k.updateTable("main.workspaces").set((eb) => ({ next_call: eb("next_call", "+", 1) })).where("id", "=", id).returning("next_call")));
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.workspaces").set((eb) => ({ next_call: eb("next_call", "+", 1) })).where("id", "=", id).returning("next_call"))));
   if (!r) throw new WorkspaceError(404, `no workspace ${id}`);
   return Number(r.next_call) - 1;
 }

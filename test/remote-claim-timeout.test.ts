@@ -1,5 +1,5 @@
 // A claim with maxTimeoutSeconds (a Task Runner whose login is refreshed soon): with little room it takes only calls that fit,
-// and passing over a longer call does not make it an idle helper, which other authors' runners would give way to; with enough
+// and passing over a longer call does not make it an idle helper; with enough
 // room it leases a longer call with the lease's time limit cut to the room, and a run that reaches the cut is retried unpenalised.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";

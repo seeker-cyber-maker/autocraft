@@ -15,6 +15,11 @@ export type CheckFailures = {
   run?: CheckRun | null;
   /** The run of its name a comparison reads (the `pull_request` one, else the newest) passed, though another run of the name failed. */
   passed?: true;
+  /**
+   * The step a check whose build stops at its first failed step (AutoCraft CI) stopped at: the steps after it never ran. Its failures
+   * compare only with a default-branch head where the same check stopped at the same step. Absent for other checks.
+   */
+  stoppedAt?: string;
 };
 /**
  * A check's workflow run: its attempt and when GitHub made it, which bound the default-branch head its merge commit holds; `base`,

@@ -1,6 +1,7 @@
 // Task kind `ci-fix` (design 3.3): read the failing logs, find the cause, fix it; say so when the failure is not the PR's.
-// A failure that is not the PR's ends as nothing-to-do, so while CI stays red it counts as a try and the second asks a person
-// instead of the same task starting again. On a red-main PR (design 4.4) the failure is the task, never someone else's.
+// A failure that is not the PR's ends as nothing-to-do, which is no failed try: next() merges the default branch into the PR or
+// reruns the failed jobs, and asks a person only when a further CI fix finds the same (next.ts afterNotOurs). On a red-main PR
+// (design 4.4) the failure is the task, never someone else's.
 // The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top; a failure
@@ -79,9 +80,10 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   let named: string | null;
   const batch = task.trigger.ciAt !== undefined ? task.trigger.failedBatch?.id : undefined;
   if (task.trigger.ciAt !== undefined) {
-    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`.
+    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`. With no
+    // batch, `ciAt` is the default-branch head whose failures the task fixes (a red-main PR whose own CI does not show them).
     const b = batch !== undefined ? (await loadBatches(db, [batch])).get(batch) : undefined;
-    named = b ? b.root_sha ?? b.base_sha : null;
+    named = batch === undefined ? task.trigger.ciAt : b ? b.root_sha ?? b.base_sha : null;
   } else {
     const tested = await (deps.tested ?? readTested)(task.item.repo, task.item.number, head);
     if (!tested.merge) return null;

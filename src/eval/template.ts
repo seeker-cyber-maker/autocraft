@@ -13,7 +13,7 @@ export const EVAL_BODY_MAX = 6000;
 export const RECORDS_SHOWN = 12;
 
 const hhmm = (at: string): string => `${at.slice(0, 10)} ${at.slice(11, 16)} UTC`;
-const KIND: Record<string, string> = { job: "job", call: "model call", wf: "workflow", audit: "audit row", answer: "answer", check: "health check", item: "pull request" };
+const KIND: Record<string, string> = { job: "job", call: "model call", run: "task run", build: "build task", audit: "audit row", check: "health check", item: "pull request" };
 
 /** One record as public text: its kind and id, its time, and the item when its repo is public. */
 function record(e: EvalEvidence, isPublic: (repo: string) => boolean): string {

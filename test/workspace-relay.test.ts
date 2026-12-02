@@ -10,7 +10,8 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, WorkspaceServer, type ToolSession } from "../src/build/workspace-relay.ts";
+import { IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
 import type { Req } from "../src/dash/types.ts";
 import { mcpReply } from "../src/dash/mcp/index.ts";
@@ -19,6 +20,9 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, type TaskBundle } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
+import { loadWorkspacePass } from "../src/data/build/index.ts";
+import { insertSession } from "../src/data/task/index.ts";
+import { endItemSessions } from "../src/task/stop.ts";
 import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -143,15 +147,20 @@ describe("workspace relay", async () => {
     const s = await session();
     const fake: ToolSession = { call: async () => ({ text: "ran" }) };
     const server = (await WorkspaceServer.open(db, s.id, () => fake))!;
-    const write = db.write.bind(db);
+    const all = db.all.bind(db);
     let failed = false;
-    t.mock.method(db, "write", (async (fn: () => Promise<unknown>) => {
-      if (!failed && new Error().stack!.includes("markCalls")) {
+    t.mock.method(db, "all", (async (q: Parameters<typeof db.all>[0], o?: Parameters<typeof db.all>[1]) => {
+      // Enough frames to reach markCalls through the transaction and retry wrappers.
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 50;
+      const stack = new Error().stack!;
+      Error.stackTraceLimit = limit;
+      if (!failed && stack.includes("markCalls")) {
         failed = true;
         throw new Error("the second write failed");
       }
-      return await write(fn);
-    }) as typeof db.write);
+      return await all(q, o);
+    }) as typeof db.all);
     const relayed = relayWorkspaceCall(db, s, "shell", { command: "ls" }, { live: async () => true });
     while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))) await new Promise((r) => setTimeout(r, 5));
     for (let i = 0; i < 100 && !failed; i++) await server.serve().catch(() => new Promise((r) => setTimeout(r, 5)));
@@ -214,6 +223,25 @@ describe("workspace relay", async () => {
     await submitCall(db, s.secret, ok);
   });
 
+  test("a model call whose last tool calls the workspace's infrastructure failed has seen the workspace stop", { timeout: 20_000 }, async () => {
+    const s = await session();
+    let down = false;
+    const fake: ToolSession = { call: async () => { if (down) throw new WorkspaceInfraError(500, "exec in ws-1: HTTP 500 error dialing backend"); return { text: "ran" }; } };
+    const waiting = awaitCall(db, s.id, { workspace: () => fake });
+    const shell = async () => await relayWorkspaceCall(db, s, "shell", { command: "ls" }, { live: async () => true });
+    assert.equal((await shell()).text, "ran");
+    down = true;
+    for (let i = 1; i < STOPPED_STREAK; i++) assert.match((await shell()).text, /dialing backend/);
+    assert.equal(await workspaceStoppedFor(db, s.ws, s.id), null, "fewer failures in a row than the streak");
+    await shell();
+    assert.match((await workspaceStoppedFor(db, s.ws, s.id))!, /dialing backend/);
+    down = false;
+    await shell();
+    assert.equal(await workspaceStoppedFor(db, s.ws, s.id), null, "a call that ran after them");
+    await submitCall(db, s.secret, ok);
+    await waiting;
+  });
+
   test("a tool call still queued when the remote call ends is refused", { timeout: 20_000 }, async () => {
     const s = await session();
     await submitCall(db, s.secret, { ok: false, error: "done", durationMs: 1 });
@@ -225,5 +253,54 @@ describe("workspace relay", async () => {
     const r = await relayed;
     assert.equal(r.isError, true);
     assert.match(r.text, /refused: the model call is over/);
+  });
+  test("read-only passes share a workspace: both relay tools to it, it stays bound until both end, and a stop ends both", { timeout: 20_000 }, async () => {
+    const now = new Date().toISOString();
+    const ready = async (): Promise<number> => Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "siblings", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
+    const pass = async (ws: number): Promise<number> => await queueWorkspaceCall(db, { ...request(ws), tools: ["read", "grep"], sibling: true });
+    const claim = async () => {
+      const r = await claimCall(db, caller, { requestId: `ws-relay-claim-${++claims}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.7", harness: "claude", harnessVersion: "2", tiers: { top: "opus" } }, async () => true);
+      assert.ok(r.lease, JSON.stringify(r));
+      return { id: r.lease.id, secret: r.lease.secret, runId: (await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", r.lease.id)))!.run_id };
+    };
+    const ws = await ready();
+    await pass(ws);
+    await pass(ws);
+    const [a, b] = [await claim(), await claim()];
+    await assert.rejects(queueWorkspaceCall(db, request(ws)), /in use by call/, "the session's own call waits until the passes end");
+    await assert.rejects(queueWorkspaceCall(db, { ...request(ws), sibling: true }), /read-only/, "a pass that could edit the tree is not a sibling");
+
+    const servedIn: number[] = [];
+    const fake: ToolSession = {
+      call: async (name, _args, row) => {
+        const result = { text: `${name} ran` };
+        await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(result), finished_at: new Date().toISOString() }).where("id", "=", row));
+        return result;
+      },
+    };
+    const sessionOf = (_db: unknown, id: number): ToolSession => { servedIn.push(id); return fake; };
+    const waits = [awaitCall(db, a.id, { workspace: sessionOf }), awaitCall(db, b.id, { workspace: sessionOf })];
+    const live = async () => true;
+    const replies = await Promise.all([relayWorkspaceCall(db, a, "read", { path: "/work/src/a.rs" }, { live }), relayWorkspaceCall(db, b, "grep", { pattern: "x" }, { live })]);
+    assert.deepEqual(replies.map((r) => r.text), ["read ran", "grep ran"], "each pass's tool call runs");
+    assert.deepEqual(servedIn, [ws, ws], "both in the one workspace");
+
+    const bound = async (): Promise<boolean> => (await loadWorkspacePass(db, "siblings", Date.now())).bound.has(ws);
+    assert.ok(await bound(), "a workspace with live passes does not park");
+    await submitCall(db, a.secret, ok);
+    await waits[0];
+    assert.ok(await bound(), "nor while one pass still runs");
+    await submitCall(db, b.secret, ok);
+    await waits[1];
+    assert.equal(await bound(), false, "once both ended it may park");
+
+    const other = await ready();
+    const leased = await pass(other);
+    const queued = await pass(other);
+    assert.equal((await claim()).id, leased);
+    await insertSession(db, { item: { repo: "photocraft", number: 7 }, form: "read-only", workspaceId: String(other), head: "a".repeat(40), lastCallId: null, startedAt: now });
+    await endItemSessions(db, { repo: "photocraft", number: 7 }, new Date().toISOString());
+    const states = await db.all(db.k.selectFrom("remote_calls").select("state").where("id", "in", [leased, queued]));
+    assert.deepEqual(states.map((r) => r.state), ["failed", "failed"], "a stop withdraws the leased pass and the queued one");
   });
 });

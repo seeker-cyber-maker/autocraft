@@ -11,12 +11,13 @@ import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
 } from "../contract.ts";
-import { changeContext, gate, gateDeps, lease, mechanical, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
+import { changeContext, gate, gateDeps, isNodeRepo, lease, mechanical, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
-import { branchOf, defaultIdentity, harnessError, landsOwnSide, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, pushTarget, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
+import { branchOf, defaultIdentity, harnessError, landsOwnSide, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, pushTarget, reportEnd, upToDate, type MergeDeps, type MergeSide } from "./update.ts";
 import { addResolution } from "../../data/landing/index.ts";
+import { ownerOf } from "../../owners.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
 /** The most of the PR's changed hunks the push check is shown beside the scope sentence. */
@@ -39,15 +40,20 @@ export const conflictSeedRef = (number: number): string => `refs/item-session/co
 export const resolvedRef = (number: number): string => `refs/item-session/resolved/${number}`;
 
 /** What the conflict prompt names beyond the session's inputs. */
-export type ConflictContext = { number: number; defaultBranch: string; head: string; defaultHead: string; files: string[] };
+export type ConflictContext = {
+  number: number; defaultBranch: string; head: string; defaultHead: string; files: string[];
+  /** `defaultHead` is a merge train car's base: the default branch with the pull requests merged ahead of this one. */
+  car?: true;
+};
 
 /** The turn message of a conflict task (task.conflict); `c` names the merge when the harness made it. */
 export function conflictPrompt(input: SessionInput, c: ConflictContext | null): string {
+  const onto = c && (c.car ? `${c.defaultBranch} with the pull requests merged ahead of this one in the merge queue (${short(c.defaultHead)})` : `${c.defaultBranch} (${short(c.defaultHead)})`);
   const lines = [
     `# Resolve the merge conflicts of pull request ${input.task.item.repo}#${input.task.item.number}: ${input.item.title}`,
     "",
     c
-      ? `/work/src holds the merge of ${c.defaultBranch} (${short(c.defaultHead)}) into the pull request's head (${short(c.head)}). These files have conflict markers:`
+      ? `/work/src holds the merge of ${onto} into the pull request's head (${short(c.head)}). These files have conflict markers:`
       : "/work/src holds the merge of the default branch into the pull request's head, with conflict markers in the conflicted files.",
     ...(c ? c.files.map((f) => `- ${f}`) : []),
     "",
@@ -75,6 +81,16 @@ export type ConflictDeps = MergeDeps & {
   resolutionPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
 };
 
+/**
+ * The merge side with a merge train car's base in place of the default branch head, fetched from the repository when AutoCraft's
+ * clone lost it; null when it is in neither (the car was superseded and its branch deleted).
+ */
+async function carBase(side: MergeSide, repo: string, base: string): Promise<MergeSide | null> {
+  const have = async () => (await side.git.git(["cat-file", "-e", `${base}^{commit}`])).code === 0;
+  if (!await have() && !await side.git.fetchCommit(ownerOf(repo), repo, base)) return null;
+  return { ...side, defaultHead: base };
+}
+
 /** Conflict markers in the merge's conflicted files that the resolved commit still has (more than the head's own file has). */
 export async function markersLeft(side: MergeSide, commit: string, files: string[]): Promise<GateProblem[]> {
   const count = async (rev: string, path: string): Promise<number> => {
@@ -99,6 +115,9 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
  * the item session resolves the markers in a workspace seeded at the merge commit, and its change is pushed as the merge commit
  * through the gate, after the marker and own-diff checks.
  *
+ * A merge train car's conflict (`trigger.base`) is resolved onto that car's base in place of the default branch head, and the
+ * resolution is kept for that base: the car builder (src/merge/train/build.ts) looks it up by head and base.
+ *
  * On AutoCraft's side the gate's last step pushes the resolved merge commit to AutoCraft's own branch beside the batch branches
  * (`pushResolution`); it is kept in AutoCraft's clone (`resolvedRef`) and recorded as the PR's resolution, which a merge batch takes
  * for the head (src/merge/batch.ts), and the task ends `pushed` with no new head of the PR. GitHub refusing that push for good fails
@@ -109,10 +128,16 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   let side: MergeSide, seed: string, files: string[], before: string, own: boolean;
   const now = deps.now ?? (() => new Date().toISOString());
   const head = task.headAtStart;
+  const car = task.trigger.batchResolve ? task.trigger.base : undefined;
   try {
     side = await (deps.source ?? mergeSource)(db, task);
+    if (car) {
+      const at = await carBase(side, task.item.repo, car);
+      if (!at) return { end: "outcome", outcome: "nothing-to-do", result: { summary: `The merge queue's car base ${short(car)} is no longer in AutoCraft's clone or on GitHub: the merge queue asks again onto its current base.` } };
+      side = at;
+    }
     const m = await mergeDefault(side);
-    if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
+    if (m.state === "up-to-date") return upToDate(side);
     const target = await pushTarget(db, task, side, m.tree, deps.branch);
     if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, now);
     own = target.to === "own-side";
@@ -130,7 +155,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     return harnessError(e);
   }
   const s = side;
-  const context: ConflictContext = { number: task.item.number, defaultBranch: s.defaultBranch, head: s.head, defaultHead: s.defaultHead, files };
+  const context: ConflictContext = { number: task.item.number, defaultBranch: s.defaultBranch, head: s.head, defaultHead: s.defaultHead, files, ...(car ? { car: true as const } : {}) };
   const kind: KindModule = { ...conflictKind, seed: () => ({ at: "merge-commit", ref: seed, parents: [s.defaultHead] }), prompt: (input) => conflictPrompt(input, context) };
   const identity = deps.identity ?? defaultIdentity;
   const w: WorkspaceDeps = deps.session.workspace ?? workspaceDeps;
@@ -171,7 +196,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
       const held = await lease(d, input);
-      const ctx = await changeContext(await gd.tree(input), input);
+      const ctx = await changeContext(await gd.tree(input), input, { node: await isNodeRepo(d, input.repo) });
       return { pass: false, step: held.length ? "lease" : "mechanical", problems: [...held, ...mechanical(input, ctx), ...markers] };
     }
     const after = await s.git.diffText(s.defaultHead, input.commit);
@@ -198,7 +223,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
       const detail = (end as { cannot: { detail: string } }).cannot.detail;
       return await landsOwnSide(db, task, { why: rule === "fork-workflows" ? "fork-workflows" : "push-denied", detail: `GitHub refused the resolution on the pull request's branch (${detail})` }, now);
     }
-    return end;
+    return end.end === "outcome" && end.outcome === "pushed" ? { ...end, result: { ...end.result, mergedDefault: s.defaultHead } } : end;
   }
   const at = kept as { remote: string; branch: string } | null;
   if (!at || end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
@@ -209,6 +234,6 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   } catch (e) {
     return harnessError(e);
   }
-  const summary = `${end.result.summary}\n\nThe resolved merge of ${s.defaultBranch} (${short(s.defaultHead)}) is on AutoCraft's branch ${at.branch}: the merge batch merges the head with it, and nothing was pushed to the pull request's branch.`;
+  const summary = `${end.result.summary}\n\nThe resolved merge of ${car ? "the merge queue's car base" : s.defaultBranch} (${short(s.defaultHead)}) is on AutoCraft's branch ${at.branch}: the merge batch merges the head with it, and nothing was pushed to the pull request's branch.`;
   return { end: "outcome", outcome: "pushed", result: { ...end.result, summary, resolution } };
 }

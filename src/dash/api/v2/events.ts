@@ -2,13 +2,14 @@
 // the identity each was made as, and the mirror's comments, reviews and timeline events, merged oldest first. A page holds at
 // most `limit` entries; `before` (the response's `older`) reads the ones before it. GET /api/v2/items/:repo/:n/events?before=&limit=
 import { loadCards } from "../../../data/views/core-items.ts";
+import { loadItemRow } from "../../../data/item/index.ts";
 import { loadItemLog, type ItemLog, type LogEvent, type LogWrite } from "../../../data/views/item-log.ts";
 import { GITHUB_ACTIONS } from "../../../github/actions.ts";
 import { t } from "../../../i18n/index.ts";
 import { ownLoginTest } from "../../../github/identity.ts";
 import type { EventKind, ItemKey } from "../../../item/contract.ts";
 import { KIND_WORDS } from "../../../item/next.ts";
-import type { Outcome, Task } from "../../../task/contract.ts";
+import { askedBy, type Outcome, type Task } from "../../../task/contract.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
@@ -21,14 +22,14 @@ export const EVENTS_LIMIT = 100;
 export const EVENTS_LIMIT_MAX = 200;
 
 const GITHUB_KINDS: ReadonlySet<EventKind> = new Set(["opened", "checks-changed", "draft-changed", "base-changed", "mergeable-changed", "merged", "closed", "reopened"]);
-const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "permissions-granted", "run-lost", "merge-event", "effect-failed"]);
+const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "permissions-granted", "carried", "carry-ended", "carry-back", "run-lost", "merge-event", "effect-failed"]);
 
 /**
  * The group of a history line. A comment or review line, AutoCraft's own push, a run's claim and end and every re-check are
  * bookkeeping: the comment, the push write and the task have entries of their own.
  */
 function groupOf(e: LogEvent): EventGroup {
-  if (e.kind === "command" || e.kind === "answer" || e.kind === "message" || e.kind === "note") return "people";
+  if (e.kind === "command" || e.kind === "answer" || e.kind === "message" || e.kind === "note" || e.kind === "proposal" || e.kind === "withdraw") return "people";
   if (e.kind === "reply") return "autocraft";
   if (e.kind === "head-moved") return (e.data as { own?: unknown }).own === true ? "bookkeeping" : "github";
   if (GITHUB_KINDS.has(e.kind)) return "github";
@@ -49,8 +50,21 @@ const writeWords = (action: string): string => {
 
 const OUTCOME_WORDS: Record<Outcome, string> = { pushed: "pushed", replied: "replied", "nothing-to-do": "nothing to do", "needs-decision": "needs a decision", failed: "failed" };
 
+/** A full review's plan in a few words (src/task/review/plan.ts): its tier, and how many areas and specialist passes ran. */
+function planWords(task: Task): string | null {
+  const p = task.result?.passes;
+  if (!p?.plan) return null;
+  const passes = p.calls.filter((c) => c.step === "specialist").length;
+  if (p.plan.tier === "small") return t("small change, one review");
+  if (p.plan.tier === "normal") return t("{passes} passes", { passes });
+  if (p.plan.capped === "areas") return t("large: {areas} areas past the area size for the pass cap, {passes} passes", { areas: p.plan.areas.length, passes });
+  return t("large: {areas} areas, {passes} passes", { areas: p.plan.areas.length, passes });
+}
+
 function taskLine(task: Task): string {
-  const what = task.scope ? t("{kind} ({scope})", { kind: t(KIND_WORDS[task.kind]), scope: task.scope }) : t(KIND_WORDS[task.kind]);
+  const plan = planWords(task);
+  const scope = task.scope && plan ? t("{scope}, {plan}", { scope: task.scope, plan }) : task.scope;
+  const what = scope ? t("{kind} ({scope})", { kind: t(KIND_WORDS[task.kind]), scope }) : t(KIND_WORDS[task.kind]);
   const how = task.state === "done" ? t(task.outcome ? OUTCOME_WORDS[task.outcome] : "done") : t(task.state);
   return t("{what}: {how}", { what, how });
 }
@@ -94,8 +108,9 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
   if (veiled(r, item)) return { item, entries: [], older: null, cost: 0 };
   // One more row than a page from each source tells whether anything is left before the page.
   const log = await loadItemLog(db, item, { atMost: o.before?.at ?? null, limit: o.limit + 1 });
-  const own = await ownLoginTest(db, item.repo);
-  const all = entriesOf(log, r.staff, own).filter((e) => !o.before || earlier(e, o.before));
+  const [own, row] = await Promise.all([ownLoginTest(db, item.repo), loadItemRow(db, item)]);
+  const withdrawer = { login: req.user.login, operator: req.user.role === "operator", waiting: new Set((row?.requests ?? []).flatMap((x) => (x.trigger.said ? [x.trigger.said] : []))) };
+  const all = entriesOf(log, r.staff, own, withdrawer).filter((e) => !o.before || earlier(e, o.before));
   const shown = all.filter((e) => r.sees(e.line) && (e.kind !== "said" || r.sees(e.text)));
   shown.sort((a, b) => (earlier(a, b) ? 1 : earlier(b, a) ? -1 : 0));
   const page = shown.slice(0, o.limit);
@@ -103,9 +118,25 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
   return { item, entries: page.reverse(), older: more && page.length ? cursorOf(page[0]!) : null, cost: log.cost, ...(log.costUnreported > 0 && { costUnreported: log.costUnreported }) };
 }
 
-/** Every entry the log's rows make for a reader (`staff`: operators and maintainers), unordered. */
-export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | null) => boolean): ItemEntry[] {
+/**
+ * Every entry the log's rows make for a reader (`staff`: operators and maintainers), unordered. `withdrawer`: the reader, and the
+ * keys of the requests waiting on the item's row; a person's entry whose work waits for a Task Runner is withdrawable by its sender or an operator.
+ */
+export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | null) => boolean, withdrawer?: { login: string; operator: boolean; waiting: ReadonlySet<string> }): ItemEntry[] {
   const out: ItemEntry[] = [];
+  const queued = [...log.tasks.filter((x) => x.state === "queued").map((x) => x.trigger), ...[...(withdrawer?.waiting ?? [])].map((said) => ({ said }))];
+  const withdrawn = new Map<string, string>();
+  for (const e of log.events) {
+    const said = (e.data as { said?: unknown } | null)?.said;
+    if (e.kind === "withdraw" && typeof said === "string" && e.actor) withdrawn.set(said, e.actor);
+  }
+  const marks = (key: string | null, actor: string | null): { withdrawable?: true; withdrawnBy?: string } => {
+    if (!key) return {};
+    const by = withdrawn.get(key);
+    if (by) return { withdrawnBy: by };
+    const may = !!withdrawer && (withdrawer.operator || (actor !== null && actor.toLowerCase() === withdrawer.login.toLowerCase()));
+    return may && queued.some((x) => askedBy(x, key)) ? { withdrawable: true } : {};
+  };
   const asked = new Set<string>();
   const events = historyFor(log.events, staff);
   // A message's reply is shown under the message; one whose message is not in this page stands alone.
@@ -119,13 +150,13 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
     const base = { id: `e${e.id}`, at: e.at, group: groupOf(e), actor: e.actor, line: e.line, cost: null };
     const d = (e.data ?? {}) as { text?: unknown; questionId?: unknown; to?: unknown };
     const text = typeof d.text === "string" ? d.text : "";
-    if (e.kind === "command" || e.kind === "answer") {
+    if (e.kind === "command" || e.kind === "answer" || e.kind === "proposal") {
       const gh = /^request:github:comment:(\d+)$/.exec(e.key ?? "");
       if (gh) asked.add(gh[1]!);
-      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null, ...marks(e.key, e.actor) });
     } else if (e.kind === "message") {
       const reply = e.key ? replies.get(e.key) : undefined;
-      out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, key: e.key ?? null, waiting: reply === undefined, to: null });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, key: e.key ?? null, waiting: reply === undefined, to: null, ...marks(e.key, e.actor) });
     } else if (e.kind === "note") {
       out.push({ ...base, kind: "said", via: e.via, text, reply: "", answers: null, key: e.key ?? null, waiting: false, to: Array.isArray(d.to) ? d.to.filter((x): x is string => typeof x === "string") : [] });
     } else if (e.kind === "reply" && typeof d.to === "string" && messages.has(d.to)) continue;
@@ -139,6 +170,8 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
         outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost, ...(run.costUnreported && { costUnreported: run.costUnreported }),
         model: call?.model ?? null, durationMs: run.endedAt ? Math.max(0, Date.parse(run.endedAt) - Date.parse(run.claimedAt)) : null,
         error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null, progress: staff && !run.endedAt ? call?.progress ?? null : null,
+        preparing: run.endedAt ? null : log.preparing.get(run.id) ?? null,
+        ...(!run.endedAt && log.toolCalls.has(run.id) && { toolCalls: log.toolCalls.get(run.id)! }),
       };
     });
     const cost = runs.reduce((s, x) => s + x.cost, 0), unreported = runs.reduce((s, x) => s + (x.costUnreported ?? 0), 0);

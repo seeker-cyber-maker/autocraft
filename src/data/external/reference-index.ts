@@ -11,6 +11,7 @@ import { DEFAULT_MODEL, localEmbedder, type Embedder } from "../../embed/model.t
 import { toBlob } from "../../embed/store.ts";
 import type { ScoreReply, ScoreRequest } from "./score-worker.ts";
 import type { BuildMode, Passage, SearchOptions } from "./types.ts";
+import { outsideJob } from "../../runner/job-scope.ts";
 
 
 export const MAX_RESULTS = 8;
@@ -113,7 +114,7 @@ export function buildReferenceIndex(repo: string, opts: SearchOptions = {}, mode
   const file = opts.indexFile ?? indexPath(repo);
   let p = building.get(file);
   if (!p) {
-    p = buildIndex(repo, file, opts, mode).finally(() => building.delete(file));
+    p = outsideJob(() => buildIndex(repo, file, opts, mode)).finally(() => building.delete(file));
     building.set(file, p);
   }
   return p;

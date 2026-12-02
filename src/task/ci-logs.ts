@@ -1,7 +1,7 @@
 // Reads why a head's CI failed. Read-only, no write wrapper: one `gh` call for the head's check runs, then one per failed run,
 // or, while the run goes on, two per failed check of it (its job's log and step list). The text is the PR's own CI output,
 // so it is untrusted data wherever it goes next (a prompt frames it as such).
-import type { Gh } from "../merge/safe-merge.ts";
+import type { Gh } from "../github/gh.ts";
 import { slugOf } from "../owners.ts";
 
 /** One failed step of a failed check: the tail of its log. The log is untrusted text from the PR's CI run. */
@@ -14,6 +14,13 @@ export type FailedCheck = {
   passed?: true;
   /** A PR head's comparison reading only: the check's workflow run (src/mainci/no-new.ts readHead). */
   run?: { attempt: number; createdAt: string } | null;
+  /**
+   * A comparison's reading of a check whose build stops at its first failed step (AutoCraft CI, CompareRead.ownLog): the step it
+   * stopped at. The steps after it never ran, so the check proves nothing about them.
+   */
+  stoppedAt?: string;
+  /** A comparison's reading only: why the check cannot be compared, when its log says so before any parse. */
+  bad?: string;
 };
 /** What the failed required checks of a head said. */
 export type CiFailure = { head: string; checks: FailedCheck[] };
@@ -32,11 +39,13 @@ const ANSI = /(?:\u001b|\^\[)\[[0-9;?]*[A-Za-z]/g;
 const STAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z ?/;
 const GATE = /gate/i;
 
-type CheckRuns = { check_runs?: { id?: number; name?: string; status?: string; conclusion?: string | null; details_url?: string | null; started_at?: string | null; completed_at?: string | null }[] };
+type CheckRuns = { check_runs?: { id?: number; name?: string; status?: string; conclusion?: string | null; details_url?: string | null; started_at?: string | null; completed_at?: string | null; output?: CheckOutput | null }[] };
+/** A check run's own output: what a check that no workflow runs (AutoCraft CI, src/autoci) says about its failure. */
+type CheckOutput = { title?: string | null; summary?: string | null; text?: string | null };
 type CheckRunRow = NonNullable<CheckRuns["check_runs"]>[number];
 const runIdOf = (c: CheckRunRow): number | null => Number(/\/actions\/runs\/(\d+)/.exec(c.details_url ?? "")?.[1]) || null;
 /** `checkId`: the check run's id, which for a GitHub Actions check is its job's id. */
-type Run = { name: string; conclusion: string; runId: number | null; checkId: number | null; startedAt: string | null; completedAt: string | null };
+type Run = { name: string; conclusion: string; runId: number | null; checkId: number | null; startedAt: string | null; completedAt: string | null; output?: CheckOutput | null };
 
 /**
  * The failed check runs of a head. The repos' CI calls the suite's gate workflow, so its checks carry "gate" in their
@@ -50,7 +59,7 @@ type Run = { name: string; conclusion: string; runId: number | null; checkId: nu
 export function failedRuns(reply: CheckRuns, optional: string[] = [], every = false): { runs: Run[]; gates: "passed" | "running" | "none" } {
   const all = reply.check_runs ?? [];
   const failed = all.filter((c) => c.status === "completed" && FAILED.has(c.conclusion ?? "") && !optional.includes(c.name ?? "?"))
-    .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: runIdOf(c), checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null }));
+    .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: runIdOf(c), checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null, output: c.output ?? null }));
   if (every) return { runs: failed, gates: "none" };
   const gate = failed.filter((c) => GATE.test(c.name));
   const gateChecks = all.filter((c) => GATE.test(c.name ?? ""));
@@ -204,7 +213,16 @@ export type Reading = { kind: "failure"; failure: CiFailure } | { kind: "skip"; 
  * whole up to `cap` characters per step instead of the tails a fix reads; a check whose steps reach it is marked `cut`. A name that
  * several check runs of the head carry is read from one of them (oneRunPerName).
  */
-export type CompareRead = { cap: number };
+export type CompareRead = {
+  cap: number;
+  /**
+   * The whole log of a check that no workflow runs, read where it is kept instead of from the check's output (which holds its tail):
+   * null for a check it does not know by name, which is then read from its output.
+   */
+  ownLog?: (c: { name: string; checkId: number | null }) => Promise<OwnLog | null>;
+};
+/** A check's log read by CompareRead.ownLog: its failed step (none when no step failed), the step its build stopped at, and why it cannot be compared. */
+export type OwnLog = { steps: FailedStep[]; stoppedAt: string | null; cut: boolean; bad?: string };
 
 /**
  * The check run a comparison reads for each check that several check runs of the head carry. A check is its name within one
@@ -257,6 +275,12 @@ async function oneRunPerName(gh: Gh, repo: string, reply: CheckRuns, failed: Run
   }
   return { runs: failed.filter(read), passed, running: [...running] };
 }
+
+/** The end of a check output's text, without the code fence it is posted in. */
+const outputTail = (text: string, cap: number): string => {
+  const body = text.replace(/^```[^\n]*\n/, "").replace(/\n```\s*$/, "").replace(ANSI, "");
+  return body.length > cap ? body.slice(-cap) : body;
+};
 
 /**
  * Reads the failed checks of `head` and the failed steps' log tails. A head with no failed check run (a commit status
@@ -316,9 +340,17 @@ export async function readFailure(gh: Gh, repo: string, head: string, optional: 
         else if (!steps.length) unread ??= `the log of run ${r.runId} has no failed step of ${r.name} yet`;
       }
     }
+    // A check that no workflow runs has no job log: a comparison reads its whole log where it is kept; otherwise its own output's
+    // text is the failed step's log, its title names the step.
+    const own = r.runId === null && compare?.ownLog ? await compare.ownLog({ name: r.name, checkId: r.checkId }) : null;
+    if (own) steps = own.steps;
+    else if (r.runId === null && r.output?.text?.trim()) steps = [{ job: r.name, step: (r.output.title ?? "").trim() || UNKNOWN_STEP, tail: outputTail(r.output.text, cap) }];
     if (compare) {
       const size = steps.reduce((n, x) => n + x.tail.length, 0);
-      checks.push({ name: r.name, conclusion: r.conclusion, runId: r.runId, startedAt: r.startedAt, completedAt: r.completedAt, steps, ...(size >= compare.cap ? { cut: true } : {}) });
+      checks.push({
+        name: r.name, conclusion: r.conclusion, runId: r.runId, startedAt: r.startedAt, completedAt: r.completedAt, steps, ...(size >= compare.cap || own?.cut ? { cut: true } : {}),
+        ...(own?.stoppedAt ? { stoppedAt: own.stoppedAt } : {}), ...(own?.bad ? { bad: own.bad } : {}),
+      });
       continue;
     }
     const kept: FailedStep[] = [];

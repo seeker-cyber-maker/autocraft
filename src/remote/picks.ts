@@ -7,7 +7,7 @@
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { HttpError } from "../dash/server/util.ts";
 import type { Role } from "../dash/types.ts";
-import { judges, roleFits } from "./rules.ts";
+import { roleFits } from "./rules.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { modelsOf, REMOTE_MODELS_KEY } from "./mode.ts";
@@ -49,9 +49,9 @@ export type Picker = { login: string; role: Role; canWrite: (repo: string) => Pr
 /** What the user may pick: `canPick` with the tiers their fresh runners cover, their live picks and the most they may hold. */
 export type PickerState = { canPick: boolean; why: string | null; tiers: ReadonlySet<Tier>; picks: number; pickMax: number };
 
-/** The user's fresh Task Runners together: the tiers their models cover (accepted families) and their slots without the fast lane. */
+/** The user's fresh Task Runners that are not cooling off, together: the tiers their models cover (accepted families) and their slots without the fast lane. */
 function freshRunnersOf(ctx: PickContext, accepted: Record<Tier, string[]>, nowMs: number): { tiers: Set<Tier>; slots: number; count: number } {
-  const rows = ctx.runners.filter((r) => r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
+  const rows = ctx.runners.filter((r) => r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS && !ctx.cooled.has(r.tokenId));
   const tiers = new Set<Tier>();
   let slots = 0;
   for (const r of rows) {
@@ -80,17 +80,17 @@ function pickerStateOf(ctx: PickContext, accepted: Record<Tier, string[]>, user:
   const runners = freshRunnersOf(ctx, accepted, nowMs);
   const picks = ctx.livePicks;
   const pickMax = Math.min(ctx.max, runners.slots);
+  const cooled = [...ctx.cooled.values()][0];
+  if (!runners.count && cooled && ctx.runners.some((r) => r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS)) return { ...none(`your Task Runners are cooled off: ${cooled.reason}`), picks };
   if (!runners.count || !runners.tiers.size) return { ...none("none of your Task Runners is running"), picks };
-  if (ctx.cooled) return { ...none(`your Task Runners are cooled off: ${ctx.cooled.reason}`), picks, pickMax };
   return { canPick: pickMax > 0, why: pickMax > 0 ? null : "your Task Runners have no free slots", tiers: runners.tiers, picks, pickMax };
 }
 
 /** A queued call as picks read it. */
-export type PickCall = { id: number; tier: Tier; promptId: string; parentId: number | null; repos: string[]; authors: ReadonlySet<string>; seenAt: number; pickedBy: string | null; pickUntil: number | null; /** Lowercase login of the user whose own runners alone take it (calls.ts NewCall.forLogin). */ forLogin: string | null };
+export type PickCall = { id: number; tier: Tier; promptId: string; parentId: number | null; repos: string[]; seenAt: number; pickedBy: string | null; pickUntil: number | null; /** Lowercase login of the user whose own runners alone take it (calls.ts NewCall.forLogin). */ forLogin: string | null };
 
 /**
- * Why the user may not pick the call now, or null: only a queued call with a live caller, bound to no user, not a follow-up, not a judging
- * call on the user's own item, not under another user's live pick, of a tier the user's runners cover, that the role rules
+ * Why the user may not pick the call now, or null: only a queued call with a live caller, bound to no user, not a follow-up, not under another user's live pick, of a tier the user's runners cover, that the role rules
  * give the user and on whose every repo the user may write; and only below the user's most picks. `fresh`: whether a login's
  * picks count (pickerLogins).
  */
@@ -106,7 +106,6 @@ export async function pickRefusal(state: PickerState, user: Picker, c: PickCall,
   if (c.seenAt < nowMs - CALLER_STALE_MS) return "its caller stopped waiting";
   if (!state.tiers.has(c.tier)) return `none of your Task Runners runs the ${c.tier} tier`;
   if (!roleFits(user.role, { prompt_id: c.promptId, repos: c.repos })) return "only operators take this call";
-  if (judges(c.promptId) && c.authors.has(login)) return "it judges an item you authored";
   for (const repo of c.repos) if (!(await user.canWrite(repo).catch(() => false))) return `you have no write permission on ${repo}`;
   if (state.picks >= state.pickMax) return `you hold ${state.picks} picks, your most`;
   return null;
@@ -116,7 +115,7 @@ export async function pickRefusal(state: PickerState, user: Picker, c: PickCall,
 function callOf(ctx: PickContext): (PickCall & { state: string; refs: ItemRef[] }) | null {
   const c = ctx.call;
   if (!c || ctx.callState === null) return null;
-  return { id: c.id, state: ctx.callState, tier: c.tier, promptId: c.promptId, parentId: c.parentId, refs: c.refs, repos: c.repos, authors: c.authors, seenAt: c.seenAt, pickedBy: c.pickedBy, pickUntil: c.pickUntil, forLogin: c.forLogin };
+  return { id: c.id, state: ctx.callState, tier: c.tier, promptId: c.promptId, parentId: c.parentId, refs: c.refs, repos: c.repos, seenAt: c.seenAt, pickedBy: c.pickedBy, pickUntil: c.pickUntil, forLogin: c.forLogin };
 }
 
 const targetOf = (refs: ItemRef[]): string | null => (refs.length ? `${refs[0]!.repo}#${refs[0]!.number}` : null);

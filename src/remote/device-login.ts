@@ -121,7 +121,7 @@ export async function pendingLogin(db: Db, code: string, yourIp: string, nowMs: 
 }
 
 /**
- * Approves a waiting login for `login`: inserts its runner credential (at most MCP_TOKENS_PER_LOGIN runners, else 409) and marks
+ * Approves a waiting login for `login`: inserts its runner credential (at most RUNNERS_PER_LOGIN runners, else 409) and marks
  * the login approved with the approver's `scopes`. `rawLabel` replaces the runner's own label when given. A login started from
  * another address than the approver's (`approverIp`, addressKey) is approved only with `otherMachine`, the approver's statement
  * that they started it elsewhere; 409 otherwise. Null when no login waits under the code. The caller checks who may grant `answer`.

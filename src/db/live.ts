@@ -9,7 +9,7 @@ import type { DatabaseSync } from "node:sqlite";
  * these bumps nothing. Every other column of a table is compared (see liveSql).
  */
 export const BOOKKEEPING_COLUMNS: Record<string, string[]> = {
-  workspaces: ["updated_at", "last_call_at", "next_call", "create_tries", "pod_created_at"],
+  workspaces: ["updated_at", "last_call_at", "next_call", "create_tries", "pod_created_at", "served_by", "served_until"],
   repos: ["synced_at", "high_water", "reconciled_at"],
   items: ["embed_hash", "class_hash", "class_scheme", "text_refs"],
   classifications: ["at", "input_hash"],

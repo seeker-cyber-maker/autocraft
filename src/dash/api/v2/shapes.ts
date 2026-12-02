@@ -2,8 +2,10 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
+import type { Rates } from "../../../../web/src/api/types.ts";
+import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
 
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
@@ -58,8 +60,11 @@ export type ItemsResponse = {
 
 export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
-  /** "outcome", "infra", "stopped" (the session was stopped at its progress limits) or "fault" (AutoCraft's own fault) once ended. */
-  end: "outcome" | "infra" | "stopped" | "fault" | null; outcome: Outcome | null; layer: InfraLayer | null;
+  /**
+   * "outcome", "infra", "stopped" (the session was stopped at its progress limits), "fault" (AutoCraft's own fault) or "unread"
+   * (the PR's diff could not be read) once ended.
+   */
+  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | null; outcome: Outcome | null; layer: InfraLayer | null;
   /** `cost`: what its turns reported, in USD; `costUnreported`: its turns that reported no cost (absent: none), shown as not reported, never as $0. */
   turns: number; cost: number; costUnreported?: number;
   /** Staff only: the failure reason or infra error text. */
@@ -90,11 +95,22 @@ export type ItemResponse = ItemFacts & StateFields & {
   question: QuestionShape | null;
   parts: Part[];
   link: ItemKey | null;
+  /** An issue's newest plan (View.plan); null when it has none or is veiled. */
+  plan: ViewPlan | null;
+  /** A started issue whose plan waits for implement or for changes to it (View.planned). */
+  planned: boolean;
   /** The reader may answer and command in this repo. */
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
   talk: Talk | null;
+  /** The items the duplicate check found to be duplicates of this one, the one kept as the main item first; empty when veiled. */
+  duplicates: ItemDuplicate[];
+  /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
+  heldOutside: boolean;
 };
+
+/** A duplicate of an item; `main`: the duplicate check keeps it as the main item of the pair. */
+export type ItemDuplicate = { item: ItemKey; kind: ItemKind; title: string; state: "open" | "closed" | "merged"; draft: boolean; main: boolean };
 
 // ---- Item events and chat log -----------------------------------------------------------------------------------------------
 
@@ -111,6 +127,10 @@ export type EventRunShape = ItemRunShape & {
   agentRun: number | null;
   /** Staff only, while the try runs: the Task Runner's latest progress line of that call. */
   progress: string | null;
+  /** While the try runs: its workspace is installing the dependencies (`packages`, also beside the model call) or being made or seeded (`workspace`). */
+  preparing: "packages" | "workspace" | null;
+  /** While the try runs: the tool calls its session has made in the workspace so far; `turns` counts only finished model turns. */
+  toolCalls?: number;
 };
 
 export type EventTaskShape = {
@@ -137,6 +157,10 @@ export type ItemEntry = { id: string; at: string; group: EventGroup; actor: stri
     waiting: boolean;
     /** A note (`@login …`): the people it names; nothing runs. Null for commands, answers and messages. */
     to: string[] | null;
+    /** Work it asked for waits for a Task Runner, and the reader may withdraw it (the sender, or an operator). */
+    withdrawable?: true;
+    /** Who withdrew it. */
+    withdrawnBy?: string;
   }
   /** Any other history line of the core. */
   | { kind: "event"; event: EventKind; via: Via | null }
@@ -178,8 +202,10 @@ export type HomeResponse = {
   repos: { repo: string; queued: number; working: number; asking: number; waiting: number }[];
   /** Runs now: who runs what. */
   running: { taskId: number; item: ItemKey; kind: TaskKind; runner: string | null; since: string }[];
-  /** Task Runners with a live run, with the number of runs. */
+  /** Logins with runs on their Task Runners now, with the number of runs; read by pages of the release before `runnerCount`, which the next release drops. */
   runners: { login: string; runs: number }[];
+  /** The connected Task Runners (live credentials with a fresh status, each of a person's counted) and the runs on Task Runners now; absent from servers of before it. */
+  runnerCount?: { connected: number; runs: number };
 };
 
 // ---- Queue --------------------------------------------------------------------------------------------------------------------------
@@ -188,18 +214,58 @@ export type QueueEntryShape = ItemFacts & {
   item: ItemKey; place: number;
   /** The login the merge runs as; null: the app identity. */
   approver: string | null;
-  weight: number; head: string; mode: "direct" | "batch" | null;
-  /** CI at the head is fresh: merges at once. */
-  fresh: boolean;
-  /** The batch the entry waits in, when it has one. */
+  weight: number; head: string;
+  /** The car the entry is in, when it is in one. */
   batch: number | null;
   redMain: boolean;
   line: string; label: ViewLabel; delayed: boolean;
   /** Staff only: why the last merge call was refused. */
   refused: string | null;
 };
-/** `GET /api/v2/queue?repo=`: each tracked repo's merge order. */
-export type QueueResponse = { repos: { repo: string; entries: QueueEntryShape[] }[] };
+/**
+ * A car of a repo's merge train, bottom first: car `index` of `of`, its integration PR once open, its members in build order, and
+ * about how many minutes of CI it has left (rounded up to 5; null before its CI started). `phase`: building, running (CI runs),
+ * green (it lands next), failed (`failedJob` failed), culprit (failed, and the train asks which PR caused it). `ciEndsAt`: when its
+ * CI is expected to end; null before its CI started.
+ */
+export type QueueCarShape = {
+  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit";
+  pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; failedJob: string | null;
+  /** When the car was made, and when its CI started (null before). */
+  openedAt: string; ciStartedAt: string | null;
+  /** The checks on its tip, required ones first, then the others, optional ones last. */
+  checks: QueueCheckShape[];
+  /** What it waits on now, from its phase and checks (never a stored note), and the same in English for the CLI and MCP. */
+  wait: CarWait; waitText: string;
+  /** Its timeline, oldest first. A PR the viewer may not see is left out. */
+  feed: CarFeedEntry[];
+};
+/**
+ * A check or status on a car's tip. `state`: pending (not started, or waiting for approval), running, passed, failed (also cancelled
+ * and timed out) or skipped. `role`: the rules require it, the repo marks it optional, or neither. `url`: its log or details; the
+ * train's own CI links to its log page.
+ */
+export type QueueCheckShape = {
+  name: string; role: "required" | "optional" | "other"; state: "pending" | "running" | "passed" | "failed" | "skipped";
+  startedAt: string | null; completedAt: string | null; url: string | null;
+};
+/**
+ * What the queued PRs in no car wait for before the next car starts: `now` (the next pass starts it), `quiet` (approvals still
+ * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
+ * the running cars does not pay yet), `slots` (every CI run in use).
+ */
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots"; until: string | null };
+/** A PR ejected from a car in the last day, with the one-line reason. */
+export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
+/** A car that landed: its integration PR, its members and when the default branch moved to its tip. */
+export type QueueLandedShape = { id: number; pr: number | null; prUrl: string | null; members: { item: ItemKey; title: string }[]; at: string; feed: CarFeedEntry[] };
+/**
+ * `GET /api/v2/queue?repo=`: each tracked repo's merge order, its cars, what the PRs in no car wait for (null: none waits), the PRs
+ * ejected in the last day and the last landed cars. A repo with nothing queued comes with every list empty.
+ */
+export type QueueResponse = {
+  repos: { repo: string; entries: QueueEntryShape[]; cars: QueueCarShape[]; wait: QueueWaitShape | null; ejected: QueueEjectedShape[]; landed: QueueLandedShape[] }[];
+};
 
 // ---- Agents (the Work queue) ---------------------------------------------------------------------------------------------------
 
@@ -223,6 +289,12 @@ export type AgentsResponse = { queued: AgentTask[]; running: AgentTask[]; recent
 export type RequestBody = { items: ItemKey[]; text: string; head?: string; questionId?: number };
 export type RequestReply = { result: RequestResult; /** The item's view after the request, when the request named one item. */ item: ItemResponse | null };
 
+/**
+ * `POST /api/v2/items/:repo/:n/withdraw` with `{ key }`, the `said` entry's key: the sender (or an operator) withdraws a message
+ * whose work waits for a Task Runner. `line` says what was cancelled; a refusal (work already running) is a 409 with its reason.
+ */
+export type WithdrawReply = { line: string; item: ItemResponse | null };
+
 /** `GET /api/v2/enabled`: whether the new core is on (setting core_v2); the web shows the v2 pages only then. */
 export type V2Enabled = { on: boolean };
 
@@ -235,8 +307,34 @@ export type StatsTaskKind = { kind: TaskKind; done: number; pushed: number; repl
 /** `GET /api/v2/stats`: the work of the last 7 days over the repos the reader sees. The item numbers of the Stats page are in `GET /api/progress`. */
 export type StatsResponse = { now: string; days: number; kinds: StatsTaskKind[]; queued: number; running: number; /** Staff only: the reported cost of the runs; null for other readers. */ cost: number | null; /** Staff only: their turns that reported no cost (absent: none). */ costUnreported?: number };
 
+/**
+ * `GET /api/v2/stats/headline?days=7|30`: the period's UTC days from `from`, today last, over the repos the reader sees. `perDay`: PRs
+ * merged each day, by AutoCraft (a person started or approved it) and by others. `reviewed`: PRs with a review task that ended in the
+ * period; `implemented`: issues whose implement task pushed in the period; `backlog`: open items now; `backlogChange`: items created
+ * minus items closed in the period.
+ */
+export type HeadlineResponse = {
+  now: string; days: number; from: string; perDay: { day: string; ours: number; others: number }[];
+  merged: number; mergedOurs: number; reviewed: number; implemented: number; backlog: number; backlogChange: number;
+};
+
+/** Calls, tokens and reported spend in USD of a group of model calls; `unpriced` counts the calls that reported no cost. */
+export type SpendTotals = { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; usd: number; unpriced: number };
+/** One UTC day's spend, with each model's share (models with spend only, most first). */
+export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[] };
+/**
+ * `GET /api/v2/stats/cost?days=7|30|90`, operators and maintainers: the model calls that ended since `from` (the start of the UTC day
+ * `days - 1` days ago) over the repos the reader sees, per day, model, step and repo, most spend first. `repo` is null for calls without items.
+ */
+export type CostResponse = {
+  now: string; days: number; from: string; total: SpendTotals; perDay: SpendDay[];
+  models: ({ model: string } & SpendTotals)[]; steps: ({ step: string; title: string } & SpendTotals)[]; repos: ({ repo: string | null } & SpendTotals)[];
+};
+/** `GET /api/v2/stats/rates?window=24h|7d`: model calls per step per UTC hour or day; steps with no call are left out. */
+export type RatesResponse = Rates;
+
 // ---- GitHub side of an item ------------------------------------------------------------------------------------------------------
 
 export type GithubComment = { id: string; kind: string | null; author: string | null; at: string | null; body: string; /** A review's verdict. */ reviewState: string | null };
 /** `GET /api/v2/items/:repo/:n/github`: the item's text and conversation as GitHub shows them, from the mirror. Empty text for a reader who may not see the item's text. */
-export type ItemGithubResponse = { item: ItemKey; url: string | null; author: string | null; body: string; /** The mirror's CI summary of the head; pull requests only. */ ci: string | null; comments: GithubComment[] };
+export type ItemGithubResponse = { item: ItemKey; url: string | null; author: string | null; body: string; /** The mirror's CI summary of the head; pull requests only. */ ci: string | null; /** The path of the head's AutoCraft CI log, in a public repo whose CI AutoCraft runs. */ ciLog: string | null; comments: GithubComment[] };

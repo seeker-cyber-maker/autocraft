@@ -112,7 +112,12 @@ export type StepDef = {
   available?: () => string | null;
   /** Checks a request beyond the schema (null = fine), at request time and again before the run. */
   check?: (db: Db, params: Params) => Promise<Promise<string | null> | string | null>;
-  /** Runs the step in the job's child process and returns a one-line summary. */
+  /**
+   * Runs in a process of its own also while `runner_pool_steps` pools it (src/runner/pool.ts): for a step that holds process-wide
+   * state no job scope covers, or whose memory or synchronous work would hold up the other jobs of a worker.
+   */
+  isolate?: boolean;
+  /** Runs the step (in a worker process of the runner's pool, or a process of its own) and returns a one-line summary. */
   run: (ctx: StepContext) => Promise<string>;
 };
 
@@ -153,6 +158,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "classify-all",
+    // Reads and labels every open item, up to 30000 in one job.
+    isolate: true,
     title: "Classification pass",
     description: "Jev labels every open item of the tracked repos into the given run, then Haiku the ones Jev is unsure of. A stopped pass continues where it left off when started again with the same run id; once complete, the run becomes the current one.",
     stage: runStage("classify-all"),
@@ -172,6 +179,8 @@ export const STEPS: StepDef[] = [
     stage: runStage("embed"),
     requires: "operator",
     exclusive: "embed",
+    // The model and its threads hold gigabytes for the whole run.
+    isolate: true,
     params: [
       { name: "all", label: "Every item", kind: "enum", options: ["no", "yes"], default: "no", help: "yes embeds all items again, not only new and changed ones" },
       { name: "threads", label: "Threads", kind: "int", min: 1, max: 8, default: 4 },
@@ -184,6 +193,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "labels-ensure",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Create the pipeline labels on GitHub",
     description: "Creates the labels of the set that the repo is missing, on an operator's request.",
     stage: runStage("labels-ensure"),
@@ -200,6 +211,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "labels-apply",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Apply labels on GitHub",
     description: "Puts the settled type label and flags of the current classification run onto the open items of one repo on GitHub, in a repo approved for labelling.",
     stage: runStage("labels-apply"),
@@ -241,6 +254,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "prioritize",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Prioritize open items",
     description: "Jev rates the priority level (P0 to P4, P4 = backlog) of open items whose text has no priority yet; Haiku decides where Jev is under 90 % sure. Then every item's reach (the tie-breaker inside a level) is recomputed from comments, linked PRs, duplicates, age and the security flag.",
     stage: runStage("prioritize"),
@@ -255,6 +270,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "dupes",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Find duplicates",
     description: "Looks up the nearest neighbours of new and changed open items in the same repo, among open items and items closed in the last year. Jev checks each pair; Haiku gives a second opinion where Jev is under 90 % sure either way. A confirmed duplicate is a signal on both items; it closes nothing and holds back only a pull request nobody started. Writes nothing to GitHub.",
     stage: runStage("dupes"),
@@ -356,6 +373,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "rank",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Rank open items",
     description: "Computes the work rank of every open item: priority level (raised by one for the security flag), type label, size (changed lines of a PR; an issue has none), then reach. Task Runners take the calls of items nobody started in this order, after started work. Calls no model and writes nothing to GitHub.",
     stage: runStage("rank"),
@@ -372,6 +391,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "dupes-compare",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Compare duplicate groups",
     description: "Compares each group of duplicates in one pass: Opus, with read-only tools on the base checkout, for the pull requests of a group (diffs, titles, bodies and linked issues; CI and review state as background), Sonnet for its issues. It picks the best item to keep, and lists what the others do better or add. A closed or merged member wins without a call; a failed call falls back to the older-wins rule. A group is compared again only when a member's state, head or text changes. Writes nothing to GitHub.",
     stage: runStage("dupes-compare"),
@@ -409,6 +430,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "areas-rescan",
+    // Reads every open item of a repo without an area, up to 30000 in one job.
+    isolate: true,
     title: "Re-scan areas",
     description: "Asks again for the open items of a repo that have no area (never asked, none of these, or unassigned by a removed area) against the repo's current area list: Jev first, Haiku where Jev is under 90 % sure or unavailable.",
     stage: runStage("areas-rescan"),
@@ -440,8 +463,21 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     models: ["opus"],
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true, help: "the eval repo (setting eval_repo)" }],
-    check: async () => OFF.eval,
-    run: async () => { throw new Error(OFF.eval); },
+    check: async (db, p) => {
+      const { evalRepo } = await import("../eval/schedule.ts");
+      return await evalRepo(db) === String(p.repo) ? null : `${p.repo} is not the eval repo (autocraft-server eval repo <name>)`;
+    },
+    run: async (ctx) => {
+      const { runEval } = await import("../eval/run.ts");
+      const r = await runEval(ctx.db, { repo: String(ctx.params.repo), by: byOfJob(ctx.job.requestedBy), onHandled: ctx.handled, stopping: ctx.stopping }, ctx.log);
+      if (r.note) throw new Error(r.note);
+      ctx.usageRun(r.runId);
+      const f = r.filing;
+      ctx.acted(r.added + (f ? f.filed.length + f.commented.length + f.declined : 0));
+      const line = `${r.groups} candidate groups, ${r.added} new pieces of evidence, ${r.investigated} investigated (${r.defects} real defects), ${r.waiting} waiting; ${f ? `${f.filed.length} issues filed, ${f.commented.length} comments${f.note ? ` (${f.note})` : ""}` : "nothing filed"}`;
+      if (f?.later) throw new Error(`${f.later}; ${line}`);
+      return line;
+    },
   },
   // The item core (core v2). Each step does nothing while the core_v2 setting is off; src/runner/core-schedule.ts queues them.
   {

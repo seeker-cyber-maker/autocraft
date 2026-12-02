@@ -4,6 +4,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { onSettingsWrite } from "../../db/handle.ts";
+import { parseDomainClasses } from "../../db/domains.ts";
+import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
@@ -13,7 +15,9 @@ import { loadTrips } from "./trips.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
+import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
+import { outsideJob } from "../../runner/job-scope.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
 
@@ -62,10 +66,46 @@ export const SETTINGS = {
    * stored. Not on the settings page: the cut-over runbook sets it by CLI.
    */
   coreV2: reg("core_v2", "bool", false, { live: true, owner: "core", shown: false }, (r) => r === "1"),
+  /**
+   * Whether writes that take only their row locks (WriteOptions.rows) skip the writer lock: "off" makes them take it again,
+   * read at each such transaction's BEGIN (src/db/postgres.ts), so a change applies to the next write of every process. It
+   * does not reach lone statements on the dashboard's rowWrites handle (the Task Runner routes), which take no writer lock either way.
+   */
+  rowWrites: reg("row_writes", "bool", true, { live: true, owner: "control", shown: false }, (r) => r !== "off"),
+  /**
+   * The writer-lock domain classes in effect (src/db/domains.ts), as a comma list such as `item`, or `none`. Each process reads
+   * it at a declared write's BEGIN, at most DOMAINS_TTL_MS old (src/db/postgres.ts), so `none` takes every write back to the
+   * writer lock exclusive within seconds.
+   */
+  /**
+   * The steps whose jobs run in the runner's worker pool (src/runner/pool-steps.ts): `none`, `core`, `task`, `all` or step names.
+   * Read by the runner at each job start, so `none` sends the next jobs back to processes of their own; running jobs finish where they are.
+   */
+  runnerPoolSteps: reg("runner_pool_steps", "text", "none", { live: true, owner: "jobs", shown: false }, (r) => poolStepsText(parsePoolSteps(r))),
+  /**
+   * Who serves a leased model call's workspace tool calls (src/build/workspace-host.ts): `job`, the job waiting for the call, or
+   * `pool`, the process that holds the workspace's serve lease (a worker of the pool, else the runner). Read when a call's wait
+   * starts and by the hosts every few seconds.
+   */
+  workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
+  writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
+  /**
+   * Whether a task run that only waits (a model call no Task Runner took yet, a workspace pod starting) parks its job: the job
+   * gives up its process as `waiting` and an event or the runner tick wakes it (src/runner/park.ts). Read when a job starts;
+   * "1" parks, anything else keeps every wait in the job's process. `autocraft-server runner unpark` wakes the parked jobs.
+   */
+  runnerPark: reg("runner_park", "bool", false, { live: true, owner: "jobs", shown: false }, (r) => r === "1"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
   coreHealth: reg<string | null>("core_health", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
+
+  /** When status comments on unstarted items began (written at the first pass; items opened after it get one). */
+  statusUnstartedSince: reg<string | null>("status_unstarted_since", "text", null, { owner: "github", shown: false }, (r) => r ?? null),
+  /** The unstarted items (as `repo#number` pairs, JSON) that were the most recently updated at that time and get a comment too. */
+  statusBackfillItems: reg<string | null>("status_backfill_items", "text", null, { owner: "github", shown: false }, (r) => r ?? null),
+  /** How many of each repo's most recently updated unstarted items get a status comment at the first pass only; a later change does not add items. */
+  statusBackfill: reg("status_backfill", "int", 20, { owner: "github" }, (r) => intIn(r, 0, 1000, 20)),
 
   pipelineLogin: reg<string | null>("pipeline_login", "text", null, { owner: "github" }, (r) => r ?? null),
   githubIdentity: reg<"app" | "box">("github_identity", "text", "box", { owner: "github" }, (r) => (r === "app" ? "app" : "box")),
@@ -96,6 +136,10 @@ export const SETTINGS = {
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   /** The most automatic regression fixes one merged item starts (src/effects/followups.ts onRegression); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
+  /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
+  flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),
+  /** Days a known flake counts after it last flaked; then it is forgotten and a failure of it counts as real again. */
+  flakeForgetDays: reg("flake_forget_days", "int", 14, { owner: "merge" }, (r) => intIn(r, 1, 365, 14)),
   discordIssueDailyUsd: reg("discord_issue_daily_usd", "float", 2, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 2; }),
   discordSignalDailyUsd: reg("discord_signal_daily_usd", "float", 1, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 1; }),
   /** The raw reaction emoji; the Discord module checks it and applies its default. */
@@ -109,6 +153,11 @@ export const SETTINGS = {
   sessionIdleMinutes: reg("session_idle_minutes", "int", SESSION_LIMIT_DEFAULTS.idleMinutes, { owner: "core" }, (r) => intIn(r, 1, 24 * 60, SESSION_LIMIT_DEFAULTS.idleMinutes)),
   /** The hard cap of an item session's turn, however it progresses. */
   sessionCapMinutes: reg("session_cap_minutes", "int", SESSION_LIMIT_DEFAULTS.capMinutes, { owner: "core" }, (r) => intIn(r, 5, 12 * 60, SESSION_LIMIT_DEFAULTS.capMinutes)),
+  /**
+   * The full review's variant (src/task/review/variant.ts): `auto` (a plan by the diff's size, src/task/review/plan.ts), `baseline`
+   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval.
+   */
+  reviewVariant: reg("review_variant", "text", "auto", { owner: "core" }, (r) => r?.trim() || "auto"),
   jevEnabled: reg("jev_enabled", "bool", true, { owner: "inference" }, (r) => r !== "no"),
   /** Where model-call transcripts are stored (src/transcripts): JSON with the bucket's secret sealed; read through src/transcripts only. */
   transcriptStore: reg<string | null>("transcript_store", "json", null, { owner: "inference", shown: false }, (r) => r ?? null),
@@ -122,16 +171,33 @@ export const SETTINGS = {
 export const REPO_SETTINGS = {
   optionalChecks: reg<string[]>("optional_checks", "json", [...DEFAULT_OPTIONAL_CHECKS], { owner: "review", scope: "repo" }, (r) => strings(jsonOf(r)).filter((x) => x !== "")),
   prBuildsScope: reg<"all" | "outside">("pr_builds_scope", "text", "outside", { owner: "build", scope: "repo", shown: false }, (r) => (r === "all" ? "all" : "outside")),
-  batchSize: reg("batch_size", "int", 20, { owner: "merge", scope: "repo" }, (r) => intIn(r, 1, 50, 20)),
+  /** Merge train quiet time: a burst of approvals closes once none arrived for this many minutes (src/merge/train/close.ts). */
+  mergeQuietMinutes: reg("merge_quiet_minutes", "int", 2, { owner: "merge", scope: "repo" }, (r) => intIn(r, 0, 30, 2)),
+  /** Merge train hold limit in minutes: the oldest waiting PR waits at most this long; null (`auto`): the repo's CI time / 6, 5 to 15. */
+  mergeHoldMinutes: reg<number | null>("merge_hold_minutes", "int", null, { owner: "merge", scope: "repo" }, (r) => (r === undefined || r === "auto" ? null : intIn(r, 1, 120, 0) || null)),
+  /** Merge train K: the most car CI runs in flight for the repo. */
+  mergeRuns: reg("merge_runs", "int", 4, { owner: "merge", scope: "repo" }, (r) => intIn(r, 1, 8, 4)),
+  /** Merge train value-test threshold beta: a car stacks on a running one when `n × L ≥ beta × C × P`. */
+  mergeBeta: reg("merge_beta", "float", 1, { owner: "merge", scope: "repo" }, (r) => { const v = Number(r); return r !== undefined && r.trim() !== "" && Number.isFinite(v) && v >= 0 && v <= 10 ? v : 1; }),
+  /** The repo's whole merge queue runs dry: direct merges and the train say what they would do and push, open and merge nothing. */
+  mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
+  /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
+  mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
+  /** The toolchain image the repo's builds and workspaces use, overriding the one detected at the default branch (src/build/toolchain-choice.ts). */
+  toolchain: reg<string | null>("toolchain", "text", null, { owner: "build", scope: "repo" }, (r) => (r !== undefined && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/.test(r) ? r : null)),
+  /** Who runs the repo's CI: "autocraft" runs it in AutoCraft's build pods and reports the "AutoCraft CI" check (src/autoci); null: the repo's own CI. */
+  ci: reg<"autocraft" | null>("ci", "text", null, { owner: "build", scope: "repo" }, (r) => (r === "autocraft" ? "autocraft" : null)),
+  /** Extra package.json scripts AutoCraft CI runs after a Node repo's gate steps, as `name` or `name@postgres` in a comma list (src/autoci/scripts.ts). */
+  ciScripts: reg<ExtraScript[]>("ci_scripts", "text", [], { owner: "build", scope: "repo" }, (r) => { const v = parseExtraScripts(r ?? ""); return Array.isArray(v) ? v : []; }),
 };
 
 /** Every declared key: instance keys by property, repo keys by property. */
 export const REGISTRY: readonly Reg<unknown>[] = [...Object.values(SETTINGS), ...Object.values(REPO_SETTINGS)];
 
 /** Keys the code still reads or writes in `settings` that the registry does not carry. They end with the build: state keys move to their module's tables (conventions 4.3), retired keys are deleted. */
-export const RETIRED_SETTINGS = ["usage_pause", "inference", "judgement_model", "maintainer_writes", "pilot_items", "flow_summary_marks", "outside_admitted_backfill", "fixissue_not_rust"] as const;
+export const RETIRED_SETTINGS = ["usage_pause", "inference", "judgement_model", "maintainer_writes", "pilot_items", "flow_summary_marks", "outside_admitted_backfill", "fixissue_not_rust", "batch_size"] as const;
 export const STATE_SETTINGS = [
   "limit_reset_at", "merge_approved", "push_approved", "comment_approved", "fixissue_approved", "labels_approved", "mainfix_approved", "prstatus_approved", "ci_approved",
   "warm_report", "warm_bytes", "warm_gc_at", "warm_trimmed_publish", "warm_rebuild", "worker_update_pending", "worker_update_failures", "worker_update_attempts", "org_high_water", "full_sync_cursor", "classify_run",
@@ -169,8 +235,16 @@ function repoConfig(get: Get, repo: string): RepoConfig {
   return {
     get optionalChecks() { return at(REPO_SETTINGS.optionalChecks) as string[]; },
     get prBuildsScope() { return at(REPO_SETTINGS.prBuildsScope) as "all" | "outside"; },
-    get batchSize() { return at(REPO_SETTINGS.batchSize) as number; },
+    get mergeQuietMinutes() { return at(REPO_SETTINGS.mergeQuietMinutes) as number; },
+    get mergeHoldMinutes() { return at(REPO_SETTINGS.mergeHoldMinutes) as number | null; },
+    get mergeRuns() { return at(REPO_SETTINGS.mergeRuns) as number; },
+    get mergeBeta() { return at(REPO_SETTINGS.mergeBeta) as number; },
+    get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
+    get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
+    get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
+    get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },
+    get ciScripts() { return at(REPO_SETTINGS.ciScripts) as ExtraScript[]; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }
@@ -380,7 +454,8 @@ export function loadLiveConfig(db: Db): Promise<LiveConfig> {
   const hit = liveCache.get(db);
   if (hit && Date.now() - hit.at < LIVE_TTL_MS) return hit.value;
   const q = queryDb(db);
-  const value = q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", LIVE_KEYS))).then((rows) => {
+  // Shared by every job of the process for 2 s: read as no job's (src/runner/job-scope.ts).
+  const value = outsideJob(() => q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", LIVE_KEYS)))).then((rows) => {
     const m = new Map(rows.map((r) => [r.key, r.value] as const));
     const c = makeConfig((k) => m.get(k) ?? undefined);
     return { pipelineEnabled: c.pipelineEnabled, drain: c.pipelineDraining, changedBy: c.pipelineChangedBy, changedAt: c.pipelineChangedAt, jevParallel: c.jevParallel, stepParallel: c.stepParallel };
@@ -408,6 +483,19 @@ export async function saveSettings(db: Db, rows: SettingPatch[], by: string, aud
   });
   noteWritten(db, [...keyed]);
   return keyed.size;
+}
+
+/** Stores the rows that do not exist yet, all in one write (an existing row keeps its value, whoever wrote it first wins). */
+export async function saveSettingsIfAbsent(db: Db, rows: { key: string; value: string }[], by: string): Promise<void> {
+  if (!rows.length) return;
+  for (const r of rows) if (!defOf(r.key)) throw new Error(`unknown setting ${r.key}`);
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.insertInto("main.settings").values(rows).onConflict((oc) => oc.column("key").doNothing()));
+    await addAudit(db, [{ login: by, action: "settings-save", target: "settings", details: { setIfAbsent: rows.map((r) => r.key) } }]);
+  });
+  // The stored value may be an earlier writer's: drop any cached read so the next one goes to the table.
+  noteWritten(db, rows.map((r) => [r.key, null] as [string, string | null]));
 }
 
 /** Read model for the admin settings page: every stored row with its registry entry (null for a key the registry does not carry). `shown` keeps the rows the page lists. */

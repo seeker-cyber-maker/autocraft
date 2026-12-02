@@ -1,7 +1,7 @@
 // The item's Events: every entry of its log oldest first with day dividers, filtered to People, AutoCraft or GitHub, with
 // bookkeeping folded behind one toggle. A task unfolds its runs (try, Task Runner, model, turns, time, cost); failure text and the
 // transcript link show only when the read carries them (staff). The header holds the filter and the item's total cost.
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { CaretDownIcon, CaretRightIcon, GearSixIcon, GithubLogoIcon, UserIcon, type Icon as PhosphorIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
@@ -127,17 +127,22 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
             </thead>
             <tbody>
               {runs.map((r) => (
-                <tr key={r.id} className="align-top text-ink/80">
-                  <td className="num">{r.try}</td>
-                  <td>{r.runner ?? "–"}</td>
-                  <td>{r.model ?? "–"}</td>
-                  <td className="num">{r.turns}</td>
-                  <td>
-                    {r.durationMs !== null ? span(r.durationMs) : t("running")}
-                    {r.durationMs === null && r.progress && <span className="block max-w-[10rem] break-words text-ink/65">{r.progress}</span>}
-                  </td>
-                  <td className="num text-right">{costText(r.cost, r.costUnreported)}</td>
-                </tr>
+                <Fragment key={r.id}>
+                  <tr className="align-top text-ink/80">
+                    <td className="num">{r.try}</td>
+                    <td>{r.runner ?? "–"}</td>
+                    <td>{r.model ?? "–"}</td>
+                    <td className="num">{r.turns}{r.toolCalls !== undefined && r.durationMs === null && t(" · {n} tool calls", { n: r.toolCalls })}</td>
+                    <td>
+                      {r.durationMs !== null ? span(r.durationMs) : t("running")}
+                      {r.durationMs === null && r.progress && <span className="block max-w-[10rem] break-words text-ink/65">{r.progress}</span>}
+                    </td>
+                    <td className="num text-right">{costText(r.cost, r.costUnreported)}</td>
+                  </tr>
+                  {r.durationMs === null && r.preparing && (
+                    <tr><td colSpan={6} className="truncate pb-1 text-ink/65">{r.preparing === "packages" ? t("Preparing workspace: installing packages") : t("Preparing workspace")}</td></tr>
+                  )}
+                </Fragment>
               ))}
               {runs.filter((r) => r.error || r.agentRun).map((r) => (
                 <tr key={`x${r.id}`}>

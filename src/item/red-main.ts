@@ -80,14 +80,24 @@ export async function openRedMainPr(db: Db, repo: string): Promise<ItemKey | nul
   return (await redMainState(db, repo)).pr;
 }
 
-/** The repo's default branch now: its newest head and whether it counts as red (src/mainci/classify.ts `derive` over its stored heads). Null with no head stored. */
-export async function mainNow(db: Db, repo: string, nowMs: number = Date.now()): Promise<{ sha: string; red: boolean } | null> {
+/**
+ * The repo's default branch now (src/mainci/classify.ts `derive` over its stored heads): its newest head `sha` and whether it
+ * counts as red. While red, `at` is the settled red head the state comes from (the newest head's checks may still run) and
+ * `failing` the checks that failed there by name, optional ones included. Null with no head stored.
+ */
+export type MainNow = { sha: string; red: boolean; at?: string; failing?: string[] };
+
+export async function mainNow(db: Db, repo: string, nowMs: number = Date.now()): Promise<MainNow | null> {
   const heads = (await loadMainCi(db, { repos: [repo] })).get(repo) ?? [];
   const d = derive(heads.map((h) => ({
     sha: h.head_sha, state: h.state as MainCiState, settledState: h.settled_state as MainCiState | null, committedAt: h.committed_at,
     headline: h.headline, firstSeenAt: h.first_seen_at, stateChangedAt: h.state_changed_at,
   })), nowMs);
-  return d ? { sha: d.current.sha, red: d.state === "red" } : null;
+  if (!d) return null;
+  if (d.state !== "red") return { sha: d.current.sha, red: false };
+  let failing: string[] = [];
+  try { failing = (JSON.parse(heads.find((h) => h.head_sha === d.settled.sha)?.failing ?? "[]") as { name?: string }[]).map((f) => f.name ?? "").filter(Boolean); } catch { /* malformed: nothing fails by name */ }
+  return { sha: d.current.sha, red: true, at: d.settled.sha, failing };
 }
 
 /** Whether the repo's default branch counts as red now. */
@@ -128,25 +138,27 @@ export function redMainBody(o: { base: string; head: string; failing: readonly F
 /**
  * Opens the repo's red-main PR (as an effect) when the default branch settled red, or closes it when it is green. Runs in
  * the reducer's transaction for each `main-ci` event. While a red-main PR is open, a red event also sends its intent again
- * if it was never applied (the mirror did not have the PR when its writer sent it).
+ * if it was never applied (the mirror did not have the PR when its writer sent it). Returns the open red-main PR: its targets
+ * follow the default branch's failures, so the event re-plans it whatever it waits on.
  */
-export async function onMainCi(db: Db, repo: string, head: string, red: boolean, failing: FailingTest[], at: string): Promise<void> {
+export async function onMainCi(db: Db, repo: string, head: string, red: boolean, failing: FailingTest[], at: string): Promise<ItemKey | null> {
   const s = await redMainState(db, repo);
   if (!red) {
     // Keyed by the green head: a close skipped because main was red again by the time it was sent must not stop a later green head's close.
     if (s.pr && s.branch) await enqueue(db, [{ kind: "close-red-main-pr", item: s.pr, as: null, key: redMainCloseKey(s.pr, head), branch: s.branch }], at);
-    return;
+    return s.pr;
   }
   const approval = (await loadMainFixApprovals(db, [repo])).get(repo);
   if (s.pr) {
     if (approval) await sendRedMainIntent(db, s.pr, approval.by, at);
-    return;
+    return s.pr;
   }
-  if (s.opening || !approval || !SHA.test(head)) return;
+  if (s.opening || !approval || !SHA.test(head)) return null;
   const base = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
-  if (!base) return;
+  if (!base) return null;
   await enqueue(db, [{
     kind: "open-red-main-pr", item: redMainRepoItem(repo), as: null, key: `red-main:open:${repo}@${head}`,
     branch: redMainBranch(repo, head), base, title: redMainTitle(failing), body: redMainBody({ base, head, failing }),
   }], at);
+  return null;
 }

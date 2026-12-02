@@ -206,6 +206,8 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
         }
         const already = new Set(bound.map((r) => r.login));
         const bind = [...ids].filter(([login]) => !unbound.has(login) && !already.has(login)).map(([login, id]) => ({ login, id }));
+        // A binding rests on other items' rows (the id-less history read above): under item domains it runs under the writer lock.
+        if (bind.length) db.requireWriter("author id bindings");
         for (const b of kx.batches(bind)) await q.run(q.k.insertInto("main.author_ids").values(b).onConflict((oc) => oc.doNothing()));
       }
       const full = changed.filter((e) => e.detail === "full");

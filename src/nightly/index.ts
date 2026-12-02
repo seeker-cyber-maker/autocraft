@@ -13,7 +13,7 @@ import type { By } from "../github/guard.ts";
 import { guardRepo } from "../github/guard.ts";
 import { byUs, issueMade, type GhRead } from "../github/made.ts";
 import { createIssue, IssueError, PACE_MAX_WAIT_MS, unclearWrite } from "../github/write.ts";
-import { ghExec } from "../merge/safe-merge.ts";
+import { ghExec } from "../github/gh.ts";
 import { exec } from "../github/git.ts";
 import { cleanLine } from "../task/review/post-format.ts";
 import { scrub } from "../runner/scrub.ts";

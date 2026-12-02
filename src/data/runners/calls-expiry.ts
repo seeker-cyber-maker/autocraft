@@ -1,11 +1,13 @@
 // Lease expiry, liveness and lease state reads (package runners-a).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { inList, least, ref, schemaEb, type Eb } from "../../db/kx.ts";
 import { earlierRunCall } from "../jobs/fragments.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { noteDrops } from "./cooloffs.ts";
 import { deleteOrphanHelpers } from "./cross.ts";
-import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, sha256hex } from "./calls-shared.ts";
+import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_COOLOFF_RESET_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, seenAfterRequeue, sha256hex } from "./calls-shared.ts";
 import { bury, finishCalls } from "./calls-unlease.ts";
 import type { ClaimFacts, ExpiryResult } from "./types.ts";
 
@@ -48,7 +50,7 @@ export async function expireLeases(db: Db, o: { now: number; ids?: number[]; fac
           state: w.case().when(fail).then("failed").else("queued").end(), attempt: w("attempt", "+", w.case().when(fail).then(0).else(1).end()),
           lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null,
           queued_since: w.case().when(fail).then(w.lit(null)).else(now).end(), ended_at: w.case().when(fail).then(now).else(w.lit(null)).end(),
-          error: lostReasonExpr(eb, now), progress: null, picked_by: null, picked_at: null, pick_until: null,
+          seen_at: w.case().when(fail).then(w.ref("seen_at")).else(seenAfterRequeue(db, eb, now)).end(), error: lostReasonExpr(eb, now), progress: null, picked_by: null, picked_at: null, pick_until: null,
         } as any;
       }).where(inList(db, "id", lost, "bigint")).where("state", "=", "leased").where((eb) => lostLeaseExpr(db, eb, now)).returning(["id", "run_id", "state", "error"]));
       const was = new Map(pre.map((r) => [Number(r.id), r]));
@@ -70,6 +72,7 @@ export async function expireLeases(db: Db, o: { now: number; ids?: number[]; fac
     out.withdrawn = ended.map((r) => Number(r.id));
     await finishCalls(db, ended.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reason, summary: "withdrawn" })));
     if (out.requeued.length || out.failed.length || out.withdrawn.length) dropQueueCache(db);
+    await wakeJobs(db, [...out.requeued, ...out.failed, ...out.withdrawn].map((id) => wakeKey.call(id)));
     return out;
   });
 }
@@ -89,7 +92,9 @@ export async function loadLeaseState(db: Db, secret: string): Promise<{ id: numb
 export async function pruneRemote(db: Db, now: number): Promise<void> {
   const old = now - KEEP_MS;
   const q = queryDb(db);
-  await db.write(async () => {
+  // Rows that ended long ago, or that nothing refers to any more: a row write, since no other write needs them to stand still. An
+  // orphan check reads a snapshot in which a call and its items, inserted in one transaction, are both there or both absent.
+  await retryRows(db, () => atomically(db, 8, async () => {
     // Each condition is a range of the (state, ended_at) indexes; a row without ended_at goes by when it began.
     await q.run(q.k.deleteFrom("main.remote_calls").where("state", "in", ["done", "failed"]).where((eb) => eb.or([eb("ended_at", "<", old), eb.and([eb("ended_at", "is", null), eb("since", "<", old)])])));
     await q.run(q.k.deleteFrom("main.remote_call_items").where((eb) => eb.not(eb.exists(q.k.selectFrom("main.remote_calls as c").select(eb.lit(1).as("one")).where("c.id", "=", ref<number>("remote_call_items.call_id"))))));
@@ -97,10 +102,11 @@ export async function pruneRemote(db: Db, now: number): Promise<void> {
     await q.run(q.k.deleteFrom("main.remote_lease_tombstones").where("at", "<", old));
     await q.run(q.k.deleteFrom("main.remote_passages").where("at", "<", old));
     await q.run(q.k.deleteFrom("main.remote_lease_drops").where("at", "<", now - DROP_WINDOW_MS));
-    await q.run(q.k.deleteFrom("main.remote_cooloffs").where((eb) => eb.and([eb(eb.fn.coalesce("until", eb.lit(0)), "<=", now),
-      eb.or([eb("failures", "=", 0), eb("failures_since", "<", now - FAILURE_WINDOW_MS)])])));
+    await q.run(q.k.deleteFrom("main.remote_runner_cooloffs").where((eb) => eb.and([eb(eb.fn.coalesce("until", eb.lit(0)), "<=", now),
+      eb.or([eb("failures", "=", 0), eb("failures_since", "<", now - FAILURE_WINDOW_MS)]),
+      eb.or([eb("drop_cooloff_at", "is", null), eb("drop_cooloff_at", "<", now - DROP_COOLOFF_RESET_MS)])])));
     await deleteOrphanHelpers(db);
-  });
+  }));
 }
 
 /** Stamps `remote_liveness`; one statement usually, a transaction after a gap. */

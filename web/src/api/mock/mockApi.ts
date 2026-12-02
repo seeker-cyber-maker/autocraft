@@ -114,6 +114,7 @@ export function createMockApi(): Api {
     }),
     repos: () => wait(REPOS, 10),
     repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
+    reportError: async () => {},
     discord: {
       setup: () => wait(structuredClone(discord)),
       setChannel(channelId, watched) {

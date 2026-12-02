@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Event } from "../../item/contract.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 
 export type InboxRow = { id: number; event: Event; tries: number; nextAt: string };
 
@@ -22,14 +23,15 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
 
 export async function removeInbox(db: Db, id: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.deleteFrom("main.item_event_inbox").where("id", "=", id)));
+  // One row by id: a row write, so the reducer's applied events never wait for the writer lock.
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where("id", "=", id))));
 }
 
 /** A failed application: tried again at `nextAt`, or failed for good when `nextAt` is null. */
 export async function retryInbox(db: Db, id: number, o: { tries: number; nextAt: string | null; at: string; error: string }): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.updateTable("main.item_event_inbox")
-    .set({ tries: o.tries, error: o.error.slice(0, 500), ...(o.nextAt === null ? { failed_at: o.at } : { next_at: o.nextAt }) }).where("id", "=", id)));
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.item_event_inbox")
+    .set({ tries: o.tries, error: o.error.slice(0, 500), ...(o.nextAt === null ? { failed_at: o.at } : { next_at: o.nextAt }) }).where("id", "=", id))));
 }
 
 /** Rows due by `now`, oldest first, each claimed until `leaseUntil` so two item steps apply a row once. */

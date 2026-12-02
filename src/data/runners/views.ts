@@ -13,18 +13,17 @@ import type { LowerLogin, Machine, QueuedCall, ReadyRunner, RunnerHealth, Runner
 /**
  * The runners that may take calls now, one per credential, from a snapshot: live, fresh, ready, their login not cooling off. `tiersOf` gives
  * the tiers a credential's models offer (accepted model families are the caller's policy). `free` is the slots left after the lane kept for
- * Interactive work and the login's "Max calls at once". Pure.
+ * Interactive work, within the runner's Max calls at once. Pure.
  */
 export function readyRunnersOf(s: RunnerSnapshot, tiersOf: (models: RunnerRow["models"]) => ReadonlySet<Tier>): ReadyRunner[] {
   const out: ReadyRunner[] = [];
   for (const r of s.runners) {
     const login = r.login.toLowerCase();
-    if (r.role === null || r.readiness !== "ready" || r.reportedAt === null || r.reportedAt < s.at - STATUS_FRESH_MS || s.cooled.has(login)) continue;
+    if (r.role === null || r.readiness !== "ready" || r.reportedAt === null || r.reportedAt < s.at - STATUS_FRESH_MS || s.cooled.has(r.tokenId)) continue;
     const set = s.settings.get(login);
-    const slots = (r.slots ?? 1) - ((r.slots ?? 1) >= 2 ? 1 : 0);
-    const left = set?.maxCalls == null ? Infinity : Math.max(0, set.maxCalls - (s.leasedByLogin.get(login)?.leased ?? 0));
+    const slots = Math.min((r.slots ?? 1) - ((r.slots ?? 1) >= 2 ? 1 : 0), r.maxCalls);
     out.push({
-      login: r.login, role: r.role, manual: set?.manualOnly ?? false, tiers: tiersOf(r.models), free: Math.min(left, Math.max(0, slots - r.leased)),
+      tokenId: r.tokenId, login: r.login, role: r.role, manual: set?.manualOnly ?? false, tiers: tiersOf(r.models), free: Math.max(0, slots - r.leased),
       repos: set?.repos.length ? new Set(set.repos) : null, skip: new Set(set?.skipTasks ?? []),
     });
   }

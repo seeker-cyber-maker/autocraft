@@ -74,7 +74,7 @@ function inputOf(c: EvalCause, mask: ReturnType<typeof masker>, scrub: Scrub, re
 async function detectCauses(db: Db, d: EvalDeps, nowMs: number, log: (l: string) => void): Promise<{ groups: number; added: number; merged: EvalCause[] }> {
   const nowIso = new Date(nowMs).toISOString();
   const [facts, checks] = await Promise.all([
-    loadEvalFacts(db, { sinceMs: nowMs - 24 * HOUR, mergedSinceMs: nowMs - 7 * 24 * HOUR }),
+    loadEvalFacts(db, { sinceMs: nowMs - 24 * HOUR, mergedSinceMs: nowMs - 7 * 24 * HOUR, buildsSinceMs: nowMs - 7 * 24 * HOUR }),
     d.checks(db, nowMs).catch((e: unknown) => { log(`eval: health checks not read: ${String((e as Error).message ?? e).slice(0, 200)}`); return [] as HealthCheck[]; }),
   ]);
   const groups = detect({ facts, checks, nowMs, runnerFreshMs: d.runnerFreshMs });

@@ -4,21 +4,36 @@
 import type { Db } from "../db/index.ts";
 import { IDLE_FRESH_MS, LIVE_LEASE_MS, loadRunnerSnapshot, type RunnerRow, type RunnerSnapshot, type UserSettings } from "../data/runners/index.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
-import { acceptedModels, familyOf, isTier } from "./mode.ts";
-import type { Tier } from "./protocol.ts";
+import { acceptedAndFloors, familyOf, isTier } from "./mode.ts";
+import type { Effort, Tier } from "./protocol.ts";
 import { claimReposOf } from "./my-repos.ts";
 import { skipsIn } from "./my-tasks.ts";
 import { itemFilterOf, type ItemFilter } from "./task-items.ts";
 
-export type RemoteView = { now: number; snapshot: RunnerSnapshot; accepted: Record<Tier, string[]> };
+/**
+ * A claim names the room left on its harness login before the login's refresh (Claim.maxTimeoutSeconds). Calls carry worst-case
+ * timeouts far above their usual run time, so with at least this much room a longer call is leased anyway, with the lease's time
+ * limit cut to the room; one that runs into the cut goes back to the queue without using an attempt (src/remote/calls.ts submitCall)
+ * and runs again after the refresh. With less room a longer call is left for the refresh, and the runner shows when its login
+ * renews (calls.ts noteLoginRoom), whether or not such a call is queued: no core task is routed to it until then (src/runner/core-route.ts).
+ */
+export const LOGIN_CUT_MIN_MS = 20 * 60_000;
+/**
+ * What a Task Runner keeps back from the login room it claims with, beyond the call's timeout (the helper's LOGIN_CALL_SLACK_S and
+ * LOGIN_PREPARE_S): the login renews this long after the room ends.
+ */
+export const LOGIN_ROOM_SLACK_MS = 120_000;
 
-/** The snapshot and the accepted model families, in one wave. */
+/** `floors`: the lowest effort each tier accepts (mode.ts minEfforts); absent where it was not read, as none. */
+export type RemoteView = { now: number; snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; floors?: Partial<Record<Tier, Effort>> };
+
+/** The snapshot, the accepted model families and the effort floors, in one wave. */
 export async function loadView(db: Db, now: number = Date.now()): Promise<RemoteView> {
-  const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, now), acceptedModels(db)]));
-  return { now, snapshot, accepted };
+  const [snapshot, models] = await db.together(() => Promise.all([loadRunnerSnapshot(db, now), acceptedAndFloors(db)]));
+  return { now, snapshot, ...models };
 }
 
-const DEFAULTS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
+const DEFAULTS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
 
 /** A runner user's settings (the defaults for a login the snapshot does not hold). */
 export const settingsOf = (s: RunnerSnapshot, login: string): UserSettings => s.settings.get(login.toLowerCase()) ?? DEFAULTS;
@@ -33,9 +48,9 @@ export const canWriteOf = (s: RunnerSnapshot) => (login: string, repo: string): 
 export const tiersOf = (models: RunnerRow["models"], accepted: Record<Tier, string[]>): Set<Tier> =>
   new Set(Object.entries(models).flatMap(([t, m]) => (isTier(t) && typeof m === "string" && familyOf(m, accepted[t]) !== null ? [t] : [])));
 
-/** A runner whose last status is fresh and ready, of a login not cooling off. */
+/** A runner whose last status is fresh and ready, not cooling off. */
 export const freshReady = (s: RunnerSnapshot, r: RunnerRow, now: number): boolean =>
-  r.readiness === "ready" && r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS && !s.cooled.has(r.login.toLowerCase());
+  r.readiness === "ready" && r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS && !s.cooled.has(r.tokenId);
 
 /** The roles whose Task Runners take calls (rules.ts roleFits): maintainers and operators. */
 export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || r.role === "operator";
@@ -47,16 +62,19 @@ export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || 
 export const isActive = (r: RunnerRow, now: number): boolean =>
   (r.beatAt ?? -Infinity) >= now - LIVE_LEASE_MS || (r.idleClaimAt ?? -Infinity) >= now - IDLE_FRESH_MS;
 
-/** A runner's slots that are free now: its slots less the fast lane (with two or more slots) less its leases outside the own lane. */
-export const freeSlotsOf = (r: RunnerRow): number => {
-  const all = r.slots ?? 1;
-  return Math.max(0, all - (all >= 2 ? 1 : 0) - r.leased);
-};
+/**
+ * A runner's slots that are free now: its slots less the fast lane (with two or more slots), at most its Max calls at once, less
+ * its leases outside the own lane. `past`: for a person's core task, less only the leases that are not background calls
+ * (RunnerRow.yielding): the task's bound call takes the next slot that frees, ahead of the background queue. `max: false`: its slots
+ * alone, without its Max calls at once.
+ */
+export const freeSlotsOf = (r: RunnerRow, o: { past?: boolean; max?: boolean } = {}): number =>
+  Math.max(0, slotsLimitOf(r, o.max ?? true) - r.leased + (o.past ? r.yielding : 0));
 
-/** The calls the login may still start under its Max calls at once (Infinity without a limit). */
-export const callsLeftOf = (s: RunnerSnapshot, login: string): number => {
-  const max = settingsOf(s, login).maxCalls;
-  return max === null ? Infinity : Math.max(0, max - (s.leasedByLogin.get(login.toLowerCase())?.leased ?? 0));
+/** The calls a runner runs at once in its slots: the slots it reported (the fast lane not counted) up to its Max calls at once (`max`). */
+export const slotsLimitOf = (r: Pick<RunnerRow, "slots" | "maxCalls">, max = true): number => {
+  const all = r.slots ?? 1, slots = all - (all >= 2 ? 1 : 0);
+  return max ? Math.min(slots, r.maxCalls) : slots;
 };
 
 /**

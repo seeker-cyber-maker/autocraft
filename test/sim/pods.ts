@@ -107,6 +107,9 @@ export function fakePods(state: SimState): SimPods {
       async licences(_input, crates) {
         return new Map(crates.map((c) => [c, "MIT"]));
       },
+      async npmLicences(_input, packages) {
+        return new Map(packages.map((p) => [p.name, "MIT"]));
+      },
     },
     change(item) {
       changes.add(itemId(item));

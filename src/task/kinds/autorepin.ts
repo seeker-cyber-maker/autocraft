@@ -12,7 +12,10 @@ import { exec, fixupDir, Git } from "../../github/git.ts";
 import { t } from "../../i18n/index.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";
-import { repinSteps, trackedDep, type PrRef, type RepinTarget } from "./repin-manifest.ts";
+import { firstHolding } from "../../deps/history.ts";
+import { integrationBranches, MERGED_PRS_FIELD, mergedOf } from "../../deps/on-default.ts";
+import { repinSteps, type PrRef, type RepinTarget } from "./repin-manifest.ts";
+import { trackedDep } from "../../owners.ts";
 
 export { repinTarget, type RepinTarget } from "./repin-manifest.ts";
 
@@ -28,7 +31,11 @@ export type RepinPin =
   | { state: "wait"; on: ItemKey; why: string }
   | { state: "ended"; why: string };
 
-export type MergeRead = { defaultBranch: string | null; state: string; base: string; mergedAt: string | null; mergeCommit: string | null; /** The head branch, when it lives in the repo itself. */ headRef?: string | null } | null;
+export type MergeRead = {
+  defaultBranch: string | null; state: string; base: string; mergedAt: string | null; mergeCommit: string | null;
+  /** The head branch, when it lives in the repo itself. */ headRef?: string | null;
+  /** The repo's integration branches other than its default branch (src/deps/on-default.ts integrationBranches). */ integration?: string[];
+} | null;
 /** GitHub and git, so tests can replace them. */
 export type RepinDeps = {
   /** The tracked repositories by name. */
@@ -47,33 +54,10 @@ const MERGE_QUERY = `query($owner: String!, $name: String!, $n: Int!) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
     pullRequest(number: $n) { state baseRefName headRefName isCrossRepository mergedAt mergeCommit { oid } }
+    ${MERGED_PRS_FIELD}
   }
 }`;
-type MergeJson = { data?: { repository?: { defaultBranchRef?: { name: string } | null; pullRequest?: { state: string; baseRefName: string; headRefName?: string; isCrossRepository?: boolean; mergedAt?: string | null; mergeCommit?: { oid: string } | null } | null } | null } };
-
-/**
- * The oldest commit of `tip`'s first-parent history that holds `sha` (an ancestor of `tip`): `sha` itself when that history
- * passes through it, else the merge that brought it in. Once a commit of that history holds it every later one does, so the
- * history is searched by halves.
- */
-async function firstHolding(git: Git, sha: string, tip: string): Promise<string> {
-  const chain = (await git.must(["rev-list", "--first-parent", tip, `^${sha}`])).split("\n").map((x) => x.trim()).filter(Boolean);
-  if (!chain.length) return sha;
-  const holds = async (c: string): Promise<boolean> => {
-    const r = await git.git(["merge-base", "--is-ancestor", sha, c]);
-    if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-base failed: ${r.stderr.trim()}`);
-    return r.code === 0;
-  };
-  let lo = 0, hi = chain.length - 1;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (await holds(chain[mid]!)) lo = mid;
-    else hi = mid - 1;
-  }
-  const first = chain[lo]!;
-  const parent = (await git.git(["rev-parse", "--verify", "--quiet", `${first}^1`])).stdout.trim();
-  return parent === sha ? sha : first;
-}
+type MergeJson = { data?: { repository?: { defaultBranchRef?: { name: string } | null; pullRequests?: Parameters<typeof mergedOf>[0]; pullRequest?: { state: string; baseRefName: string; headRefName?: string; isCrossRepository?: boolean; mergedAt?: string | null; mergeCommit?: { oid: string } | null } | null } | null } };
 
 export const repinDeps: RepinDeps = {
   tracked: async (db) => [...(await loadTrackedRepos(db)).keys()],
@@ -86,6 +70,7 @@ export const repinDeps: RepinDeps = {
     return {
       defaultBranch: pr?.defaultBranchRef?.name ?? null, state: p.state, base: p.baseRefName, mergedAt: p.mergedAt ?? null, mergeCommit: p.mergeCommit?.oid ?? null,
       headRef: p.isCrossRepository === false ? p.headRefName ?? null : null,
+      integration: integrationBranches(mergedOf(pr?.pullRequests), pr?.defaultBranchRef?.name ?? null, Date.now()),
     };
   },
   async onBranch(dep, branch, sha) {
@@ -112,7 +97,8 @@ async function depOf(db: Db, ref: PrRef, deps: RepinDeps): Promise<ItemKey | nul
 
 /**
  * The commit an autorepin pins to, read from GitHub now: the upstream pull request's merge commit, which must be on the
- * default branch (or, with `via`, on the default branch or the named one); with `via`, the first commit of that branch's
+ * integration branch it merged into (the default branch, or one the repo's pull requests merge into), or, with `via`, on the
+ * named branch; with `via`, the first commit of that branch's
  * first-parent history that holds it. Not merged yet, or not on `via` yet within VIA_MAX_MS of the merge: a wait on the upstream
  * pull request. Closed unmerged, merged elsewhere, or no longer on its branch: ended, with the reason. A GitHub read that fails
  * is an InfraError (layer github).
@@ -129,16 +115,20 @@ export async function repinPin(db: Db, target: RepinTarget, deps: RepinDeps = re
   const main = m.defaultBranch;
   const via = target.via;
   if (!main) throw new InfraError("github", `GitHub returned no default branch for ${slugOf(dep.repo)}`);
-  if (m.base !== main && m.base !== via) {
-    return { state: "ended", why: t("{ref} was merged into {base}, not into the default branch {main}.", { ref, base: m.base, main }) };
+  const integration = m.base !== main && (m.integration ?? []).includes(m.base);
+  if (m.base !== main && !integration && m.base !== via) {
+    return { state: "ended", why: t("{ref} was merged into {base}, not into the default branch {main} or a branch the repository merges its pull requests into.", { ref, base: m.base, main }) };
   }
   const sha = m.mergeCommit ?? "";
   if (!SHA.test(sha)) throw new InfraError("github", `GitHub returned no merge commit for ${ref}`);
   if (m.base === main && !(await deps.onBranch(dep, main, sha)).on) {
     return { state: "ended", why: t("The merge commit of {ref} is no longer on the default branch {main}.", { ref, main }) };
   }
-  const branch = m.headRef && m.headRef !== main && m.headRef !== via ? { branch: m.headRef } : {};
-  if (!via) return { state: "ready", dep, commit: sha, what: t("the merge commit of {ref}", { ref }), ...branch };
+  if (integration && m.base !== via && !(await deps.onBranch(dep, m.base, sha)).on) {
+    return { state: "ended", why: t("The merge commit of {ref} is no longer on {base}.", { ref, base: m.base }) };
+  }
+  const branch = m.headRef && m.headRef !== main && m.headRef !== via && m.headRef !== m.base ? { branch: m.headRef } : {};
+  if (!via) return { state: "ready", dep, commit: sha, what: integration ? t("the merge commit of {ref}, on {base}", { ref, base: m.base }) : t("the merge commit of {ref}", { ref }), ...branch };
   const b = await deps.onBranch(dep, via, sha);
   if (!b.on) {
     if (m.base === via) return { state: "ended", why: t("The merge commit of {ref} is no longer on {via}.", { ref, via }) };

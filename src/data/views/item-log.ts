@@ -1,4 +1,4 @@
-// reads: item_events, tasks, task_runs, questions, remote_calls, audit, mirror.comments, mirror.item_activity
+// reads: item_events, tasks, task_runs, questions, remote_calls, audit, mirror.comments, mirror.item_activity, item_sessions, workspaces, workspace_calls
 // The rows of one item's Events and chat log (the item page): the core's history lines, tasks with their runs and questions,
 // AutoCraft's GitHub writes (audit rows that carry the identity they were made as), and the mirror's comments, reviews and
 // timeline events. Each source is read newest first, at most `limit` rows at or before `atMost`, so a page never reads an
@@ -10,6 +10,7 @@ import type { EventKind, EventLine, ItemKey, Question, State, Via } from "../../
 import type { Task, TaskRun } from "../../task/contract.ts";
 import { questionsOf } from "../item/index.ts";
 import { itemRunCost, runsOfTasks, tasksOf } from "../task/index.ts";
+import { loadRunningSeeds, loadWorkspaces } from "../build/index.ts";
 
 export type LogComment = { id: string; kind: "comment" | "review"; author: string | null; at: string; body: string; reviewState: string | null; url: string | null };
 /** A history line with its event key: a GitHub comment's request carries `request:github:comment:<the comment's database id>`. */
@@ -19,6 +20,8 @@ export type LogActivity = { id: string; kind: string; at: string; actor: string 
 export type LogWrite = { rowid: number; at: string; action: string; identity: string; state: string; url: string | null; commit: string | null; writeKey: string | null; error: string | null };
 /** The model call a run's last turn went to: the model the Task Runner declared, else the one asked for, and its agent run. */
 export type LogCall = { model: string | null; agentRun: number | null; progress: string | null };
+/** What a running try's workspace is doing before or beside its model call: installing its dependencies, or being made or seeded. */
+export type LogPreparing = "packages" | "workspace";
 
 export type ItemLog = {
   events: LogEvent[];
@@ -30,6 +33,10 @@ export type ItemLog = {
   activity: LogActivity[];
   /** By the run's `callId`. */
   calls: Map<string, LogCall>;
+  /** By the run's id: the running tries whose workspace is being prepared. */
+  preparing: Map<number, LogPreparing>;
+  /** By the id of a run that has not ended: the session's tool calls in its workspace since the claim (seeding excluded). */
+  toolCalls: Map<number, number>;
   /** What the runs of every task of the item cost, not only the page's: the reported costs, and the turns that reported none. */
   cost: number;
   costUnreported: number;
@@ -76,6 +83,15 @@ export async function loadItemLog(db: Db, item: ItemKey, o: { atMost: string | n
     const rows = await q.all(q.k.selectFrom("remote_calls").select(["id", "model", "asked_model", "run_id", "state", "progress"]).where(kx.inList(db, "id", callIds.map(Number), "bigint")));
     for (const r of rows) calls.set(String(r.id), { model: r.model ?? r.asked_model ?? null, agentRun: r.run_id === null ? null : Number(r.run_id), progress: r.state === "leased" ? r.progress ?? null : null });
   }
+  const preparing = await preparingRuns(db, tasks, runs);
+  // A run's `turns` counts finished model turns; a turn can hold many tool calls, so a running run also shows its workspace's calls.
+  const toolCalls = new Map<number, number>();
+  for (const r of [...runs.values()].flat()) {
+    if (r.endedAt !== null || r.workspaceId === null || !/^\d{1,15}$/.test(r.workspaceId)) continue;
+    const row = await q.get(q.k.selectFrom("main.workspace_calls").select((eb) => eb.fn.countAll().as("n"))
+      .where("workspace_id", "=", Number(r.workspaceId)).where("created_at", ">=", r.claimedAt).where("tool", "!=", "seed"));
+    toolCalls.set(r.id, Number(row?.n ?? 0));
+  }
   return {
     events: events.map((r) => ({
       id: Number(r.id), key: r.event_key, item, at: r.at, kind: r.kind as EventKind, actor: r.actor, via: r.via as Via | null, data: parse(r.data),
@@ -92,6 +108,37 @@ export async function loadItemLog(db: Db, item: ItemKey, o: { atMost: string | n
     }),
     comments: comments.map((r) => ({ id: r.id, kind: r.kind === "review" ? "review" : "comment", author: r.author, at: r.created_at!, body: r.body ?? "", reviewState: r.review_state, url: r.url })),
     activity: activity.map((r) => ({ id: r.id, kind: r.kind, at: r.at, actor: r.actor, label: r.label, afterOid: r.after_oid })),
-    calls, cost: cost.cost, costUnreported: cost.costUnreported,
+    calls, preparing, toolCalls, cost: cost.cost, costUnreported: cost.costUnreported,
   };
+}
+
+/**
+ * The running tries whose workspace is being prepared: a dependency fetch of a seed runs (`packages`, also beside the model call),
+ * or the workspace is being made, or another seed step runs (`workspace`). A try's workspace is its own once noted, else its
+ * session's. 3 statements, only while a try runs.
+ */
+async function preparingRuns(db: Db, tasks: Task[], runs: Map<number, TaskRun[]>): Promise<Map<number, LogPreparing>> {
+  const out = new Map<number, LogPreparing>();
+  const live = tasks.flatMap((t) => (runs.get(t.id) ?? []).filter((r) => r.endedAt === null).map((r) => ({ run: r, session: t.sessionId })));
+  if (!live.length) return out;
+  const q = queryDb(db);
+  const sessionIds = [...new Set(live.filter((l) => l.run.workspaceId === null && l.session !== null).map((l) => l.session!))];
+  const sessions = sessionIds.length
+    ? new Map((await q.all(q.k.selectFrom("main.item_sessions").select(["id", "workspace_id"]).where(kx.inList(db, "id", sessionIds, "bigint")))).map((r) => [Number(r.id), r.workspace_id]))
+    : new Map<number, string | null>();
+  const wsOf = new Map<number, number>();
+  for (const l of live) {
+    const ws = l.run.workspaceId ?? (l.session !== null ? sessions.get(l.session) ?? null : null);
+    if (ws !== null && /^\d{1,15}$/.test(ws)) wsOf.set(l.run.id, Number(ws));
+  }
+  const ids = [...new Set(wsOf.values())];
+  if (!ids.length) return out;
+  const [workspaces, seeds] = await db.together(() => Promise.all([loadWorkspaces(db, { ids }), loadRunningSeeds(db, ids)]));
+  for (const [run, ws] of wsOf) {
+    const mine = seeds.filter((r) => r.workspace_id === ws);
+    const state = workspaces.get(ws)?.state;
+    if (mine.some((r) => /"fetch"\s*:/.test(r.args))) out.set(run, "packages");
+    else if (mine.length || state === "requested" || state === "starting" || state === "seeding") out.set(run, "workspace");
+  }
+  return out;
 }

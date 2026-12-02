@@ -4,7 +4,6 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import type { BatchMember, BatchState, BatchView, MergedInfo } from "./types.ts";
-import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, PUBLISH_FAILED } from "./types.ts";
 
 export const refOf = (repo: string, number: number): string => `${repo}#${number}`;
 export const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;
@@ -13,9 +12,6 @@ export const short = (sha: string): string => sha.slice(0, 7);
 /** Wait before a batch whose push or PR creation failed is tried again: 1, 2, 4, 8 minutes, at most 30. */
 export const publishDelayMs = (failures: number): number => (failures === 0 ? 0 : Math.min(60_000 * 2 ** (failures - 1), 30 * 60_000));
 
-/** A failed batch holds its PRs only when it failed for a reason that concerns the PRs. */
-export const holdsMembers = (b: { summary: string | null; members: number }): boolean =>
-  !b.summary?.startsWith(PUBLISH_FAILED) && (b.members === 1 || b.summary === CLOSED_BY_PERSON || b.summary === BLOCKED_BY_REVIEW);
 
 type BatchRaw = Omit<BatchView, "members" | "state"> & { state: string; members: string | null };
 

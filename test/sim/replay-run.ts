@@ -64,7 +64,7 @@ try {
   // Commands are read by the parser alone: the model readers (Jev, then Haiku on a Task Runner) are not simulated, and text
   // the parser cannot read is ambiguous, so nothing runs for it.
   world.state.core = { emit: core.emit, checks: core.checks, request: async (d, req) => {
-    const res = await request(d, req, { readers: false });
+    const res = await request(d, req, { readers: false, now: () => req.at ?? world.clock.now() });
     requests.push({ at: req.at ?? "", item: req.on ? itemId(req.on) : "", login: req.actor.login ?? "", text: req.text, result: res.kind, line: "line" in res ? String(res.line) : "" });
     return res;
   } };

@@ -26,6 +26,10 @@ import { hiddenRepos, visibleRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
 import type { Db } from "../../db/index.ts";
 import { setting } from "../../data/control/index.ts";
+import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type MergeSettingsPatch } from "../../merge/settings.ts";
+import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
+import { setMergeCheck } from "../../merge/check.ts";
+import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
 
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
@@ -34,11 +38,11 @@ const AUDIT_PAGE = 50;
 export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWith("github-app-") || a.startsWith("github-mention-") || a.startsWith("app-") || a.startsWith("account-") || a.startsWith("mcp-token-") || a.startsWith("runner-") || ["session-revoke", "sign-in", "sign-in-refused", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "transcript-store",
     "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key"].includes(a);
 export const AUDIT_ACTIONS = [
-  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role",
+  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces",
   "session-revoke", "mcp-token-create", "mcp-token-revoke", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
-  "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "home-owner", "owners-explicit", "review-post", "review-edit", "batch-again", "reopen", "backlog-bulk", "withdraw",
-  "single-merge-max", "merge-train-depth", "merge-train-note", "merge-train-depth", "merge-train-note", "label-create", "batch-pr-close", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
-  "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "batch-remove", "batch-stop", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "ci-cancel", "ci-restart", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
+  "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "home-owner", "owners-explicit", "review-post", "review-edit", "batch-again", "main-fast-forward", "reopen", "backlog-bulk", "withdraw",
+  "single-merge-max", "merge-train-depth", "merge-train-note", "merge-dry-run", "merge-settings", "flake-forget", "merge-train-depth", "merge-train-note", "merge-check", "merge-check-update", "merge-check-setting", "ci-check", "ci-check-update", "ci-check-end", "ci-setting", "ci-rerun", "label-create", "batch-pr-close", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
+  "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "ci-cancel", "ci-restart", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
   "act-group-applied", "answer-used", "base-changed", "batch-end-too-late", "batch-hold", "batch-blame", "batch-rerun", "batch-merged-after-end", "batch-start", "carry-queued", "classify-run", "compare-again", "conflict-comment", "conflict-comment-edit", "conflict-push", "resolution-push", "conversation-card", "conversation-card-dismiss", "conversation-card-edit", "decision-withdrawn", "duplicate-answer", "duplicate-group-ended", "duplicate-member-released", "duplicate-superseded", "env-change", "env-create", "env-rotate-key", "fix-again", "fixissue-check", "fixissue-claim", "fixissue-unclaim", "fixup-check", "item-gone", "merge-answer-superseded", "merge-freshness", "merge-held-for-discussion", "merge-question-withdrawn", "merge-refused", "preapproval", "github-app-register", "github-app-register-failed", "github-app-remove", "github-app-login-mode", "github-mention-set", "github-mention-clear", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "operator-fixup", "review-again", "scope-answer-lapsed", "task-cancel", "verify-again", "workspace-exclude", "transcript-store",
 ];
 
@@ -486,6 +490,61 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
   });
   if (!changed) throw new HttpError(409, `${check} is ${on ? "already" : "not"} an optional check of ${name}`);
   return await oneRepo(db, req, name);
+}
+
+// ---- the merge train's settings and switches -------------------------------------------------------------------------------
+
+/** A tracked repo the request may run (an operator, or a maintainer with write access to it), from the body's `name`. */
+async function mergeRepo(db: Db, req: Req): Promise<string> {
+  const name = required(body(req).name, "name");
+  await requireRunRepo(req, name);
+  if (!(await loadTrackedRepos(db, [name])).has(name)) throw new HttpError(404, `${name} is not tracked`);
+  return name;
+}
+
+/**
+ * POST /api/repos/merge-settings `{ name, quietMinutes?, holdMinutes? (minutes or "auto"), runs?, beta? }`: an operator, or a maintainer
+ * with write access to the repo, sets its merge train settings; audited as `merge-settings`. Returns them before and after.
+ */
+export async function setMergeSettings(db: Db, req: Req): Promise<{ repo: string; was: MergeRepoSettings; now: MergeRepoSettings }> {
+  const name = await mergeRepo(db, req);
+  const b = body(req);
+  const p: MergeSettingsPatch = {};
+  if (b.quietMinutes !== undefined) p.quietMinutes = b.quietMinutes as number;
+  if (b.holdMinutes !== undefined) p.holdMinutes = b.holdMinutes as number | "auto";
+  if (b.runs !== undefined) p.runs = b.runs as number;
+  if (b.beta !== undefined) p.beta = b.beta as number;
+  const problem = mergeSettingsProblem(p);
+  if (problem) throw new HttpError(400, problem);
+  return { repo: name, ...(await saveMergeSettings(db, name, p, req.user.login)) };
+}
+
+/** POST /api/repos/merge-dry-run `{ name, on }`: the repo's merge queue runs dry (pushes, opens and merges nothing) or live; audited as `merge-dry-run`. */
+export async function setMergeDryRunRoute(db: Db, req: Req): Promise<{ repo: string; dryRun: boolean }> {
+  const name = await mergeRepo(db, req);
+  const on = body(req).on;
+  if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
+  await setMergeDryRun(db, name, on, req.user.login);
+  return { repo: name, dryRun: await mergeDryRun(db, name) };
+}
+
+/** POST /api/repos/merge-check `{ name, on }`: AutoCraft posts its merge check on the repo's PRs, or stops; audited as `merge-check-setting`. */
+export async function setMergeCheckRoute(db: Db, req: Req): Promise<{ repo: string; on: boolean; changed: boolean }> {
+  const name = await mergeRepo(db, req);
+  const on = body(req).on;
+  if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
+  const changed = await setMergeCheck(db, req.user.login, name, on);
+  return { repo: name, on, changed };
+}
+
+/** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report; operators and maintainers who see the repo. */
+export async function mergeReportRoute(db: Db, req: Req, repo: string): Promise<MergeReport> {
+  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the merge report");
+  if (!(await visibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${repo} is not a tracked repository you can see`);
+  const raw = req.query.get("days");
+  const days = raw === null ? 14 : Number(raw);
+  if (!Number.isInteger(days) || days < 1 || days > 90) throw new HttpError(400, "days must be a whole number from 1 to 90");
+  return await loadMergeReport(db, repo, days, new Date());
 }
 
 // An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo (rerun failed jobs,

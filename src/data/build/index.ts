@@ -1,7 +1,10 @@
+export * from "./agent.ts";
 export * from "./artifacts.ts";
 export * from "./build-state.ts";
+export * from "./ci-runs.ts";
 export * from "./claim.ts";
 export * from "./envs.ts";
+export * from "./pod-phases.ts";
 export * from "./sessions.ts";
 export * from "./sizes.ts";
 export * from "./tasks-load.ts";
@@ -14,3 +17,4 @@ export * from "./workspaces.ts";
 export { privateStepExpr } from "./fragments.ts";
 export { warmKeyOfRepo } from "./warm-key.ts";
 export { onTaskEnded, wakeWaiters } from "./ended.ts";
+export * from "./workspace-hosts.ts";

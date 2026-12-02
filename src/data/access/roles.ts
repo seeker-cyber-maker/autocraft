@@ -110,16 +110,16 @@ export async function removeLogin(db: Db, by: string, login: Login, o?: { keepOp
     await q.run(q.k.deleteFrom("main.discord_link_codes").where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     const setupLinks = await endLoginSetupLinks(db, row.login);
     await addAudit(db, [{ login: by, action: "access-remove", target: row.login, details: { role: row.role, sessions, ...(tokens ? { mcpTokens: tokens } : {}), ...(userTokens ? { userTokens } : {}), ...(links ? { discordLinks: links } : {}), ...(setupLinks ? { setupLinks } : {}) } }]);
-    return { role: row.role, sessions, tokens, userTokens, links };
+    return { login: row.login, role: row.role, sessions, tokens, userTokens, links };
   });
 }
 
-/** Changes the role; a change also deletes cached permissions and sessions and drops user tokens, a demotion ends answer tokens, and a role below operator ends setup links; one `db.write`. */
-export async function setRole(db: Db, by: string, login: Login, role: Role, o?: { keepOperator?: boolean }): Promise<boolean> {
+/** Changes the role (returns the stored login's spelling); a change also deletes cached permissions and sessions and drops user tokens, a demotion ends answer tokens, and a role below operator ends setup links; one `db.write`. */
+export async function setRole(db: Db, by: string, login: Login, role: Role, o?: { keepOperator?: boolean }): Promise<{ changed: boolean; login: string }> {
   const q = queryDb(db);
   return await db.write(async () => {
     const row = await rowOf(db, login);
-    if (row.role === role) return false;
+    if (row.role === role) return { changed: false, login: row.login };
     if (o?.keepOperator) await keepAnOperator(db, row);
     await q.run(q.k.updateTable("main.access").set({ role }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     const sessions = await endLoginSessions(db, row.login);
@@ -132,7 +132,19 @@ export async function setRole(db: Db, by: string, login: Login, role: Role, o?: 
     const userTokens = Number(await dropLoginUserTokens(db, row.login));
     const setupLinks = role === "operator" ? 0 : await endLoginSetupLinks(db, row.login);
     await addAudit(db, [{ login: by, action: "access-role", target: row.login, details: { from: row.role, to: role, sessions, ...(answerTokens ? { answerTokens } : {}), ...(userTokens ? { userTokens } : {}), ...(setupLinks ? { setupLinks } : {}) } }]);
-    return true;
+    return { changed: true, login: row.login };
+  });
+}
+
+/** Grants or takes back the login's workspaces permission, audited; false when it already was so. One `db.write`. */
+export async function setWorkspaces(db: Db, by: string, login: Login, on: boolean): Promise<{ changed: boolean; login: string }> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const row = await rowOf(db, login);
+    if ((row.workspaces === 1) === on) return { changed: false, login: row.login };
+    await q.run(q.k.updateTable("main.access").set({ workspaces: on ? 1 : 0 }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
+    await addAudit(db, [{ login: by, action: "access-workspaces", target: row.login, details: { on } }]);
+    return { changed: true, login: row.login };
   });
 }
 

@@ -146,10 +146,10 @@ const SPECS = {
     },
   },
   fetch_dependencies: {
-    description: "Runs cargo fetch for the workspace through AutoCraft's crate mirror, the one way to add a crate or a newer version of one: edit Cargo.toml first, then call this before you build. It updates Cargo.lock and the cargo cache in the workspace and returns the Cargo.lock changes against the base commit, or cargo's error. Takes up to 10 minutes; one fetch runs at a time. Refused when the repository has no crate mirror.",
+    description: "Fetches the workspace's dependencies, the one way to get packages the workspace does not have. Rust: runs cargo fetch through AutoCraft's crate mirror, the way to add a crate or a newer version of one: edit Cargo.toml first, then call this before you build; it updates Cargo.lock and the cargo cache and returns the Cargo.lock changes against the base commit, or cargo's error (refused when the repository has no crate mirror). Node: the way to add a package or change a version: edit package.json first, then call this before you build; when a package.json differs from the base commit it resolves pnpm-lock.yaml again (written to the tree), then fetches the packages the lockfile lists and installs node_modules from them offline; returns pnpm's output or error. In a session that may not edit files it fetches pnpm-lock.yaml as it is and resolves nothing. Takes up to 10 minutes, more with a Node install; one fetch runs at a time.",
     readOnly: false,
     required: [],
-    fields: { path: path("Directory whose Cargo.toml to fetch for (default /work/src)") },
+    fields: { path: path("Directory whose Cargo.toml or pnpm-lock.yaml to fetch for (default /work/src)") },
   },
 } satisfies Record<string, Spec>;
 

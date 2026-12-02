@@ -252,10 +252,11 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   idle_tiers TEXT, idle_repos TEXT,   -- JSON: the tiers and repos (null: any) that empty claim asked for
   kind TEXT NOT NULL DEFAULT 'connector', -- connector | runner
   machine TEXT,                       -- runner: JSON { hostname, platform, arch } the runner sent at login
-  can_agent INTEGER NOT NULL DEFAULT 0
+  can_agent INTEGER NOT NULL DEFAULT 0,
+  parent_id INTEGER                   -- the token that made this one (create_token); revoking the parent revokes it
 );
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
--- and one per call and login in 2 hours, newest 2 hours kept; counted per login toward its cool-off (src/remote/cooloff.ts).
+-- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).
 CREATE TABLE IF NOT EXISTS remote_lease_drops (
   token_id INTEGER NOT NULL, at INTEGER NOT NULL,
   login TEXT COLLATE NOCASE,
@@ -268,7 +269,16 @@ CREATE TABLE IF NOT EXISTS remote_no_taker (
   repo TEXT PRIMARY KEY,
   since INTEGER NOT NULL              -- ms since epoch
 ) WITHOUT ROWID;
--- The cool-off of a login's helpers in the user-local inference mode (src/remote/cooloff.ts): no calls until `until`.
+-- The cool-off of one Task Runner credential in the user-local inference mode (src/remote/cooloff.ts): no calls until `until`.
+CREATE TABLE IF NOT EXISTS remote_runner_cooloffs (
+  token_id INTEGER PRIMARY KEY,       -- mcp_tokens.id
+  login TEXT NOT NULL COLLATE NOCASE, -- the credential's user: an operator clears all of a login's runners at once
+  until INTEGER,                      -- ms since epoch; null or past when not cooling off
+  reason TEXT,                        -- why, as the claim reply and the Connect page show it
+  failures INTEGER NOT NULL DEFAULT 0, -- failed replies (ok: false) in a row
+  failures_since INTEGER              -- the first of them
+);
+-- Per-login cool-offs, read and written only by the release before remote_runner_cooloffs while a rollout replaces it; the next release drops it.
 CREATE TABLE IF NOT EXISTS remote_cooloffs (
   login TEXT PRIMARY KEY COLLATE NOCASE,
   until INTEGER,                      -- ms since epoch; null or past when not cooling off
@@ -301,7 +311,7 @@ CREATE TABLE IF NOT EXISTS remote_helpers (
   harness TEXT NOT NULL,
   models TEXT NOT NULL, reserve TEXT NOT NULL, usage TEXT,
   reported_at INTEGER NOT NULL,       -- ms since epoch
-  slots INTEGER, busy INTEGER,        -- calls the helper runs at once (its --parallel slots and the fast lane), and how many run now
+  slots INTEGER, busy INTEGER,        -- calls the helper runs at once (its Max calls at once and the fast lane), and how many run now
   last_error TEXT,                    -- JSON { text, at }: the helper's last failure that no success has cleared
   helper_version TEXT                 -- the helper's version from its latest status or claim
 );
@@ -327,7 +337,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS runner_logins_code ON runner_logins(user_code)
 CREATE UNIQUE INDEX IF NOT EXISTS runner_logins_secret ON runner_logins(secret_hash);
 CREATE INDEX IF NOT EXISTS runner_logins_expires ON runner_logins(expires_at);
 -- Each user's own settings, one row per key (src/remote/reserve.ts: reserve_five_hour, reserve_weekly; src/remote/my-repos.ts: repos;
--- src/remote/max-calls.ts: max_calls; manual_only: '1' when the user's runners take only the calls the user picked and
+-- manual_only: '1' when the user's runners take only the calls the user picked and
 -- follow-ups of their own sessions).
 CREATE TABLE IF NOT EXISTS user_settings (
   login TEXT NOT NULL COLLATE NOCASE,
@@ -487,6 +497,27 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 CREATE INDEX IF NOT EXISTS audit_target ON audit(target);
 CREATE INDEX IF NOT EXISTS audit_assign ON audit(target) WHERE action IN ('assign', 'unassign');
+-- Paced GitHub writes that leave no audit row (a check run's live output, src/github/write.ts): they count toward the pacing
+-- budget beside the audited writes until the pacing window has passed, when they are dropped.
+CREATE TABLE IF NOT EXISTS write_pace (
+  at TEXT NOT NULL,
+  identity TEXT NOT NULL,
+  owner TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS write_pace_key ON write_pace(identity, owner, at);
+-- Errors the dashboard's pages hit in the browser (uncaught errors and unhandled rejections), sent by the signed-in
+-- page (POST /api/web-errors) and listed by `autocraft-server web-errors`; rows older than 30 days are dropped.
+CREATE TABLE IF NOT EXISTS web_errors (
+  at TEXT NOT NULL,
+  login TEXT NOT NULL,
+  message TEXT NOT NULL,
+  stack TEXT,
+  path TEXT,
+  build TEXT,
+  user_agent TEXT
+);
+CREATE INDEX IF NOT EXISTS web_errors_at ON web_errors(at);
+CREATE INDEX IF NOT EXISTS web_errors_login ON web_errors(login, at);
 
 -- Dashboard query indexes.
 CREATE INDEX IF NOT EXISTS items_closed ON items(closed_at, state);
@@ -555,7 +586,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   params TEXT NOT NULL,               -- JSON object, validated
   requested_by TEXT NOT NULL,         -- login, 'pipeline' (autopilot), 'cli' (a command-line run) or 'cli-queue' (queued by a command)
   requested_at TEXT NOT NULL,
-  state TEXT NOT NULL,                -- queued | running | done | failed | cancelled
+  state TEXT NOT NULL,                -- queued | running | waiting (parked, holds no process) | done | failed | cancelled
   started_at TEXT, ended_at TEXT,
   progress TEXT,                      -- one line, set while running
   summary TEXT,                       -- one line when done
@@ -693,13 +724,15 @@ CREATE TABLE IF NOT EXISTS sync_repo_errors (
   at TEXT NOT NULL                    -- latest failure
 );
 
--- What the last live read of a PR's formal reviews found (changes-requested.ts); sync never touches it.
+-- The newest reading of a PR's writer reviews (src/merge/changes-requested.ts): the mirror's sync or the landing's live read.
 CREATE TABLE IF NOT EXISTS review_gates (
   repo TEXT NOT NULL, number INTEGER NOT NULL,
   blocked INTEGER,                    -- 1 when a reviewer with write access has changes requested; NULL before any read
   by_login TEXT,                      -- those reviewers, comma separated
   read_at TEXT,                       -- ISO time of the last successful read
-  failures INTEGER NOT NULL DEFAULT 0, -- reads that failed since the last success
+  failures INTEGER NOT NULL DEFAULT 0, -- live reads that failed since the last success
+  reviews TEXT,                       -- JSON: each writer's latest APPROVED or CHANGES_REQUESTED review ({login, state, at})
+  failed_at TEXT,                     -- ISO time of the last failed live read
   PRIMARY KEY (repo, number)
 );
 
@@ -956,8 +989,10 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   own_lane INTEGER NOT NULL DEFAULT 0, -- 1 while leased on the Task Runner's own lane (Claim.ownLane): counts toward no slot or Max calls at once
   bound_slot INTEGER NOT NULL DEFAULT 0, -- 1: a call bound to for_login that runs in one of that user's Task Runner slots (counts toward Max calls at once), never in the own lane
   lane TEXT,                          -- 'interactive': the call runs on its user's Interactive slots (CallLane); NULL: the ordinary slots
-  released_by TEXT COLLATE NOCASE, released_at INTEGER, -- the last helper that gave the lease back: not offered that login again for a while
-  release_wait_ms INTEGER,            -- how long that give-back keeps the call from released_by's runners; NULL: RELEASE_SKIP_MS (src/remote/calls.ts)
+  fallback_login TEXT COLLATE NOCASE, -- an unbound call: this user's own Task Runners take it when no shared runner has room (NewCall.fallbackLogin)
+  released_by TEXT COLLATE NOCASE, released_at INTEGER, -- the last helper that gave the lease back or failed it, and when
+  released_token INTEGER,             -- that helper's runner token: not offered to it again for a while; NULL (rows of before it): not offered to released_by's runners
+  release_wait_ms INTEGER,            -- how long that give-back keeps the call from that runner; NULL: RELEASE_SKIP_MS (src/remote/calls.ts)
   setup_retries INTEGER NOT NULL DEFAULT 0, -- give-backs after a local setup failure that got the short wait (SETUP_RETRY_MS): at most max_attempts
   progress TEXT,                      -- the helper's last progress line
   reply TEXT, usage TEXT, turns INTEGER, session_id TEXT, duration_ms INTEGER,
@@ -965,13 +1000,13 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   ended_at INTEGER,
   reference_repo TEXT,                -- the repo whose reference documentation the call's reference tools search
   root TEXT,                          -- the lease's path root: the claim's directory the sandbox paths are placed below (macOS helpers), or NULL for the fixed paths
-  authors TEXT,                       -- JSON: lowercase logins that authored or co-authored an item of the call, read when it was queued (author preference)
+  authors TEXT,                       -- retired (src/db/retired-names.ts)
   picked_by TEXT COLLATE NOCASE,      -- a user picked the queued call for their own Task Runners ("Run on my Task Runner"); cleared on requeue and unlease
   picked_at INTEGER,
   pick_until INTEGER,                 -- the pick counts until then
   no_taker_since INTEGER,             -- while queued: since when no Task Runner may take it (src/remote/takers.ts); withdrawn after a while
   bundle_hash TEXT,                   -- the reuse key (src/remote/reuse-key.ts): a resumed job adopts its earlier run's call with the same key
-  consumed_at INTEGER,                -- when the caller read the done reply; a done call not yet read can still be adopted
+  consumed_at INTEGER,                -- when the caller read the end (a done reply or a failure); a done call not yet read can still be adopted
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
   refused_token INTEGER               -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
@@ -1182,7 +1217,8 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   reserved_mem_bytes INTEGER,
   disruptions INTEGER NOT NULL DEFAULT 0, -- stage pods the cluster took away (preemption, eviction) and that were recreated
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
-  log_positions TEXT NOT NULL DEFAULT '{}' -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
+  log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
+  image TEXT                          -- the AutoCraft image of every pod of the run, fixed when its first pod is created; null on runs of before it
 );
 
 -- What an operator set, or an OOM kill taught, for a repository's build step pods (src/build/sizing.ts); without a row
@@ -1233,9 +1269,26 @@ CREATE TABLE IF NOT EXISTS workspaces (
   prepared TEXT,                      -- layout 2: JSON WorkspacePrepared, the CI gate's env at the base commit
   warm TEXT,                          -- layout 2: JSON WorkspaceWarm, how the current volume's target started
   warm_commit TEXT,                   -- the warm version the target was copied from; null when it started cold
-  fail_kind TEXT                      -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
+  fail_kind TEXT,                     -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
+  toolchain TEXT NOT NULL DEFAULT 'rust-stable' -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
+
+-- When each pod of a build task's stages and of a workspace reached each phase, as its status showed (src/build/pod-phases.ts):
+-- written once per pod and phase, read by the self-evaluation's slow-start and slow-build detectors. Pruned with the build tasks.
+CREATE TABLE IF NOT EXISTS pod_phases (
+  pod TEXT NOT NULL,
+  pod_created_at TEXT NOT NULL,       -- when the launcher created this pod (a workspace's pod keeps its name across resumes)
+  phase TEXT NOT NULL,                -- created | scheduled | sandbox | initialized | ready | container:<name> | seeded (a workspace's tree is in place)
+  kind TEXT NOT NULL,                 -- build (ref_id: build_tasks.id) | workspace (ref_id: workspaces.id)
+  ref_id INTEGER NOT NULL,
+  stage INTEGER,                      -- build: the run's stage (src/build/pods.ts)
+  started_at TEXT NOT NULL,
+  ended_at TEXT,                      -- a container's end
+  PRIMARY KEY (pod, pod_created_at, phase)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pod_phases_ref ON pod_phases(kind, ref_id);
+CREATE INDEX IF NOT EXISTS pod_phases_started ON pod_phases(started_at);
 
 -- Every exec in a workspace: the session's tool calls and the launcher's own seeding and checkpoints. Text is untrusted.
 CREATE TABLE IF NOT EXISTS workspace_calls (
@@ -1610,7 +1663,8 @@ CREATE INDEX IF NOT EXISTS patch_checks_item ON patch_checks(repo, number, id);
 -- Integration batches of the merge queue (src/merge/batch.ts): merge-eligible PRs of one repo landed together through one
 -- integration branch and one PR. state: checking (sandbox task running) | open (batch PR open, upstream CI running) |
 -- merged | failed (a single PR that failed: on hold) | split (failed with several PRs: two child batches retry the halves) |
--- superseded (main moved or a member changed: a new batch took over).
+-- superseded (main moved or a member changed: a new batch took over). The bounded merge train (src/merge/train) calls a batch a car;
+-- it does not write side, topped_up or opened_at, which stay for the processes of the release before it.
 CREATE TABLE IF NOT EXISTS merge_batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
@@ -1634,7 +1688,16 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   topped_up INTEGER NOT NULL DEFAULT 0, -- 1: a top-up or a rebuild of one, so the lineage takes no other
   below_id INTEGER,                   -- merge train: the car this batch is built on (its tip is base_sha); null: built on the default branch
   root_sha TEXT,                      -- the default branch head under the train's bottom car; null: base_sha
-  side INTEGER NOT NULL DEFAULT 0     -- 1: a split half or a traced PR's test, built beside the train; nothing is built on it
+  side INTEGER NOT NULL DEFAULT 0,    -- 1: a split half or a traced PR's test, built beside the train; nothing is built on it
+  culprit_call INTEGER,               -- the merge.culprit model call the red car waits for; null: none asked
+  branch_gone INTEGER NOT NULL DEFAULT 0, -- 1: the integration branch was deleted once the car ended (or was found gone)
+  pr_at TEXT,                         -- when this car's own PR opened: its CI started, and the CI report bound counts from it
+  silent_rebuilt INTEGER NOT NULL DEFAULT 0, -- 1: the one rebuild of a car on which no check reported within the CI report bound
+  first_failed_at TEXT,               -- when the car's first failed job was seen (the run may still be going)
+  failed_job TEXT,                    -- the name of that job
+  run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
+  burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
+  split_of INTEGER                    -- the red car this one is a split part of
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -1644,6 +1707,51 @@ CREATE TABLE IF NOT EXISTS merge_batch_prs (
   PRIMARY KEY (batch_id, number)
 );
 CREATE INDEX IF NOT EXISTS merge_batch_prs_pr ON merge_batch_prs(number, head_oid);
+-- The workflow runs of a merge train car's tip (src/merge/train/ci.ts), for the repo's CI time C, CI minutes and runner queue time
+-- (started_at - created_at). A rerun of a run updates its row.
+CREATE TABLE IF NOT EXISTS merge_car_runs (
+  repo TEXT NOT NULL,
+  batch_id INTEGER NOT NULL,
+  run_id INTEGER NOT NULL,
+  workflow TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  conclusion TEXT,
+  cancelled INTEGER NOT NULL DEFAULT 0, -- 1: the train cancelled it
+  PRIMARY KEY (batch_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS merge_car_runs_repo ON merge_car_runs(repo, created_at);
+-- The checks and commit statuses on a merge train car's tip as the car's last CI read saw them (src/merge/train/ci.ts), for the
+-- queue page's per-check list. A read replaces the car's rows; a row is written only when something about it changed.
+CREATE TABLE IF NOT EXISTS merge_car_checks (
+  repo TEXT NOT NULL,
+  batch_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,                 -- required | optional | other
+  status TEXT NOT NULL,               -- queued | in_progress | completed (a status: pending | completed)
+  conclusion TEXT,                    -- GitHub's conclusion, or the status state; null while it runs
+  started_at TEXT,
+  completed_at TEXT,
+  url TEXT,                           -- its log or details
+  PRIMARY KEY (batch_id, name)
+);
+-- PRs the merge train ejected from a red car as its culprit (src/merge/train/failure.ts), for the repo's ejection share (the layer
+-- target) and the culprit sources' accuracy. outcome: null until the car rebuilt without it reports | held (the failure left with the
+-- PR: it went to its CI fix) | wrong (the failure stayed: the PR went back to the queue).
+CREATE TABLE IF NOT EXISTS merge_ejections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  batch_id INTEGER,                   -- the car it left (for a hold from before the train, its failed batch)
+  at TEXT NOT NULL,
+  source TEXT NOT NULL,               -- trace | model | split
+  reason TEXT,                        -- one line, public-safe
+  outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS merge_ejections_repo ON merge_ejections(repo, at);
+CREATE INDEX IF NOT EXISTS merge_ejections_item ON merge_ejections(repo, number, head);
 -- Tries at combining a PR with the overlapping PRs merged before it in an integration batch (src/merge/overlap.ts): the real
 -- failures at its head. Two of them and the PR lands on its own, after the PRs it overlaps (src/core/decide.ts overlapHolds).
 CREATE TABLE IF NOT EXISTS overlap_tries (
@@ -2153,6 +2261,20 @@ CREATE TABLE IF NOT EXISTS pr_head_failures (
   reason TEXT,                        -- one line: why it is unread
   read_at TEXT NOT NULL,
   PRIMARY KEY (repo, head_sha)
+);
+
+-- A repo's known flakes (src/merge/flakes.ts): failing tests and locations of its CI that failed and then passed on a rerun of
+-- the same commit. A red car or PR whose failure is only known flakes is rerun at once. A row not seen for flake_forget_days
+-- days no longer counts and is pruned.
+CREATE TABLE IF NOT EXISTS ci_flakes (
+  repo TEXT NOT NULL,
+  entry TEXT NOT NULL,                -- the failing test's id, or the failure's file:line
+  check_name TEXT,                    -- the check that last reported it
+  flakes INTEGER NOT NULL,            -- commits it failed and then passed at
+  last_head TEXT NOT NULL,            -- the commit it last flaked at: one commit counts once
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (repo, entry)
 );
 
 -- A PR head's failing required checks compared with the default branch's at its red settled head (main_head), src/mainci/no-new.ts.
@@ -3322,8 +3444,46 @@ CREATE TABLE IF NOT EXISTS merge_repo_state (
   batch_size INTEGER NOT NULL,
   updated_at TEXT NOT NULL,
   train_depth INTEGER,                -- merge train: cars in flight at most (1-4); null: 1
-  train_note TEXT                     -- why the train runs one car at a time whatever its depth (the branch must be up to date); null: it does not
+  train_note TEXT,                    -- why the train runs one car at a time whatever its depth (the branch must be up to date); null: it does not
+  main_sha TEXT,                      -- bounded merge train: the default branch head it last accepted; another head is an outside push
+  main_by TEXT,                       -- train (its own fast-forward) | outside (a push it did not make)
+  main_at TEXT                        -- when main_sha was set
 ) WITHOUT ROWID;
+-- The "AutoCraft merge" check run as last posted on a PR (an item, or a batch PR at its tip), src/merge/check.ts.
+CREATE TABLE IF NOT EXISTS merge_checks (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,                 -- the commit the check run is on
+  check_id TEXT,                      -- GitHub's check run id; null when the create's answer named none
+  status TEXT NOT NULL CHECK (status IN ('in_progress', 'success', 'neutral')),
+  text TEXT NOT NULL,                 -- the summary as posted
+  final INTEGER NOT NULL DEFAULT 0,   -- 1 once the item merged or closed and the check says so: no more writes
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, number)
+) WITHOUT ROWID;
+-- AutoCraft CI (src/autoci): one run of a repo's CI on one head, a PR's (number) or the default branch's (number 0), as a build
+-- task and the "AutoCraft CI" check run at that head. A newer head supersedes a run (src/autoci/index.ts).
+CREATE TABLE IF NOT EXISTS ci_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,            -- the PR; 0 for the default branch
+  head TEXT NOT NULL,
+  task_id INTEGER,                    -- the build task of the latest attempt; null before one was queued
+  attempts INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL CHECK (state IN ('active', 'ended')),
+  conclusion TEXT CHECK (conclusion IN ('success', 'failure', 'cancelled', 'neutral', 'timed_out')),
+  summary TEXT,                       -- the check's summary once ended
+  superseded INTEGER NOT NULL DEFAULT 0, -- 1: ended because its head stopped being the PR's or branch's (or CI was turned off); the head runs again if it comes back
+  check_id TEXT,                      -- GitHub's check run id; null until posted
+  posted TEXT CHECK (posted IN ('in_progress', 'completed', 'skipped')), -- what GitHub shows; skipped: ended before anything was posted
+  posted_bytes INTEGER NOT NULL DEFAULT 0, -- the task's log bytes at the last post
+  posted_title TEXT,                  -- the output's title at the last post: the step that was running
+  posted_at TEXT,
+  created_at TEXT NOT NULL,
+  ended_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ci_runs_head ON ci_runs(repo, number, head);
+CREATE INDEX IF NOT EXISTS ci_runs_open ON ci_runs(state, posted);
 CREATE INDEX IF NOT EXISTS merge_batches_pr ON merge_batches(repo, pr_number);
 -- The recent batches the merge queue's publish backoff reads on every planner pass (src/data/merge/batches.ts loadPublishFailures).
 CREATE INDEX IF NOT EXISTS merge_batches_updated ON merge_batches(updated_at);
@@ -3497,13 +3657,13 @@ CREATE INDEX IF NOT EXISTS item_state_ci ON item_state(repo, number) WHERE kind 
 -- The rows changed since a time (statusCandidates' changedSince).
 CREATE INDEX IF NOT EXISTS item_state_updated ON item_state(updated_at);
 
--- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | do. scope: a review's scope
+-- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | plan | do. scope: a review's scope
 -- (full, delta, final, post-merge, issue) or a do task's form (push, read-only). state: queued | running | done | cancelled.
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'do')),
+  kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'plan', 'do')),
   scope TEXT,
   pushes INTEGER NOT NULL DEFAULT 0,  -- 1: the task may push (or open a PR); one such task is live per item. Fixed by kind (PUSHES)
   instruction TEXT,                   -- a person's words for a do task, or the preset's fixed instruction
@@ -3560,6 +3720,20 @@ CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs(task_id, id);
 CREATE INDEX IF NOT EXISTS task_runs_live ON task_runs(claimed_at) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS task_runs_call ON task_runs(call_id) WHERE call_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS task_runs_runner ON task_runs(runner_login, id) WHERE runner_login IS NOT NULL;
+
+-- A task run's journal (src/task/journal.ts): one row per stage the run began, so its next job (after a park or a restart)
+-- goes on from the stage instead of replaying the step. stage: `gate:<call id>`, the gate pass of the report that call
+-- returned. data: JSON of what the stage began with; result: JSON of how it ended, null while it is open. Deleted with the
+-- run's end.
+CREATE TABLE IF NOT EXISTS task_run_stages (
+  run_id INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  data TEXT NOT NULL,
+  result TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (run_id, stage)
+);
 
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.
@@ -3708,6 +3882,7 @@ CREATE TABLE IF NOT EXISTS effects (
 );
 CREATE INDEX IF NOT EXISTS effects_due ON effects(next_at) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS effects_item ON effects(repo, number, id);
+CREATE INDEX IF NOT EXISTS effects_repo_kind ON effects(repo, kind, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS effects_key ON effects(effect_key) WHERE effect_key IS NOT NULL;
 
 -- Dependencies between tracked repos (src/deps): the pins a repo's default branch holds on each tracked repo it depends on,

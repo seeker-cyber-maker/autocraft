@@ -40,11 +40,12 @@ export async function withdrawIfGone(db: Db, facts: Facts, at: string): Promise<
 }
 
 /** Why a question's cause is gone, as its withdrawal line says. */
-function goneWhy(q: Question, facts: Facts): string {
+export function goneWhy(q: Question, facts: Facts): string {
   const head = facts.kind === "pr" ? facts.github.head : null;
   if (q.cause.head && head && head !== q.cause.head) return t("a new head arrived");
   if (facts.kind === "pr" && facts.github.state !== "open") return facts.github.state === "merged" ? t("the pull request was merged") : t("the pull request was closed");
   if (facts.kind === "issue" && facts.github.state !== "open") return t("the issue was closed");
+  if (facts.row.parked) return facts.row.parked.kind === "backlog" ? t("{login} put the item in the backlog", { login: facts.row.parked.by }) : t("{login} put the item on hold", { login: facts.row.parked.by });
   return t("its cause no longer holds");
 }
 

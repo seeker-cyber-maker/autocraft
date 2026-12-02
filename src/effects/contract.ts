@@ -6,8 +6,8 @@ import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
-  "comment", "comment-edit", "status-comment", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
-  "open-issue", "open-red-main-pr", "close-red-main-pr", "ask-author", "notify", "request-merge", "assignment",
+  "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
+  "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -23,12 +23,17 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   /** The one status comment per started item, edited when the state line changes. */
   | { kind: "status-comment"; line: string; body: string }
   /**
+   * The item's "AutoCraft merge" check run (src/merge/check.ts): in progress while it is queued, neutral once it left. Its writer
+   * writes what the item should show when it is sent.
+   */
+  | { kind: "merge-check"; head: string; status: "in_progress" | "success" | "neutral"; text: string }
+  /**
    * A reply on the surface that asked (a Discord interaction, an agent call), besides the item's conversation. A message's reply
    * (ReplyEvent) also carries every item's line and what a follow records: on Discord its thread follows the items that ran.
    */
   | { kind: "reply"; via: "github" | "discord" | "agent" | "dashboard"; ref: string | null; body: string; items?: ReplyLine[]; follow?: ReplyFollow }
   | { kind: "approve-runs"; head: string }
-  | { kind: "rerun-failed"; head: string; runIds: string[] }
+  | { kind: "rerun-failed"; head: string; runIds: string[]; /** The CI fix task that found the failure not the PR's, whose rerun this is (next.ts check 17). */ afterTask?: number }
   /**
    * CI at the head never reported a check within its bound (design 5.1): cancels the head's workflow runs still queued or in
    * progress and reruns each once. Its result (`RestartResult`) tells next() whether the head had any run at all.
@@ -49,6 +54,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; repo?: string }
   | { kind: "open-red-main-pr"; branch: string; base: string; title: string; body: string }
   | { kind: "close-red-main-pr"; branch: string }
+  /**
+   * Carries a fork's PR (ItemRow.carry, src/item/carry.ts): pushes its `head` to AutoCraft's `branch`, opens a pull request from
+   * it that credits the author, moves the item's work there and closes this one with a comment linking it. `at`: the carry's
+   * start (Carry.at), which tells one carry of the head from a later one.
+   */
+  | { kind: "carry-pr"; head: string; at: string; branch: string }
   | { kind: "ask-author"; author: string; body: string }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }
@@ -56,7 +67,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * Runs a pass of the repo's merge queue now (src/merge/adapter.ts). The queue itself is the rows `queueOf` reads
    * (`ItemRow.mergeQueued`); this effect only wakes the pass, and its outcome never reports a refusal.
    */
-  | { kind: "request-merge"; head: string; mode: "direct" | "batch" }
+  | { kind: "request-merge"; head: string }
   /**
    * The pipeline's account assigned while AutoCraft works the item, unassigned once it stops for a person, so someone else
    * may pick it up (src/effects/assignment.ts). The writer acts only while the item is still that way.
@@ -66,8 +77,8 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
 
 export type EffectState = "pending" | "done" | "failed";
 
-/** What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran. */
-export type RestartResult = { runs: number; cancelled: number[]; rerun: number[] };
+/** What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran; `ciRun`: the AutoCraft CI run it ran again (counted in `runs`). */
+export type RestartResult = { runs: number; cancelled: number[]; rerun: number[]; ciRun?: number };
 
 /** One outbox row. */
 export type EffectRow = {

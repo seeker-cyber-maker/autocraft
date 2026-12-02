@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pollReleases, type GhRelease, type RepoReleases } from "../src/downloads/poll.ts";
+import { imagePulls, pollReleases, type GhRelease, type RepoReleases } from "../src/downloads/poll.ts";
 import { downloadsReport } from "../src/downloads/report.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -137,4 +137,32 @@ test("nightly pre-releases are counted apart from releases and do not rename the
     assert.deepEqual(r.versions.map((b) => b.label), ["PhotoCraft v1.0.0"], range);
     assert.deepEqual(r.releases.map((x) => [x.tag, x.latest]), [["v1.0.0", true]], range);
   }
+});
+
+test("container image pulls count as Linux Flatpak downloads of the newest release and keep their count when a read fails", async () => {
+  const { db, poll, set } = await setup();
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
+  const images = (ghcr: number | null, hub: number | null): RepoReleases["images"] =>
+    [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/storytold/photocraft", pulls: hub }];
+  set({ stars: 1, releases: [r1], images: images(3000, 200) });
+  await poll(T0);
+  assert.equal((await dl(db, "all", T0)).totals.downloads, 3300);
+  set({ stars: 1, releases: [r1], images: images(3010, null) });
+  await poll(T0 + H);
+  for (const range of ["all", "today"] as const) {
+    const r = await dl(db, range, T0 + H);
+    const n = range === "all" ? 3310 : 10;
+    assert.equal(r.totals.downloads, n, range);
+    assert.deepEqual(r.formats.map((b) => b.key), range === "all" ? ["flatpak", "deb"] : ["flatpak"], range);
+    assert.deepEqual(r.platforms.map((b) => [b.key, b.count]), [["linux", n]], range);
+    assert.deepEqual(r.releases.map((x) => [x.tag, x.downloads]), [["v1.0.0", n]], range);
+  }
+});
+
+test("image pulls are read from the GHCR package page and the Docker Hub API, and a failed read is null", async () => {
+  const page = '<span class="d-block color-fg-muted text-small tmp-mb-1">Total downloads</span>\n            <h3 title="3010">3.01K</h3>';
+  const get = (async (url: string) => url.startsWith("https://github.com/") ? new Response(page) : new Response("{}", { status: 404 })) as typeof fetch;
+  assert.deepEqual((await imagePulls("storytold", "PhotoCraft", get)).map((i) => [i.image, i.pulls]), [["ghcr.io/storytold/photocraft", 3010], ["docker.io/storytold/photocraft", null]]);
+  const hub = (async (url: string) => url.startsWith("https://hub.docker.com/") ? Response.json({ pull_count: 255 }) : Promise.reject(new Error("down"))) as typeof fetch;
+  assert.deepEqual((await imagePulls("storytold", "photocraft", hub)).map((i) => i.pulls), [null, 255]);
 });

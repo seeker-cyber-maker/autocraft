@@ -5,8 +5,9 @@
 // process always leads.
 //
 // Fencing. Taking the lease moves the role's epoch in a write transaction, and the winner fences its writes to that
-// epoch (src/db/fence.ts). Writes run one at a time under the writer lock, and each fenced write checks the epoch after
-// taking it, so a write of the old leader either committed before the new epoch or fails.
+// epoch (src/db/fence.ts). Each fenced write checks the epoch under the role's fence lock held shared, and the takeover
+// holds it exclusive (and the writer lock) while it moves the epoch, so a write of the old leader either committed before
+// the new epoch or fails.
 //
 // The lease connection. The leader renews on a connection of its own, outside the pools and the writer lock, so neither
 // busy pools nor a long write transaction delay a renewal. A renewal names the epoch: none renews a lease another copy
@@ -25,7 +26,7 @@ import { envVar } from "../env.ts";
 import type { Db } from "./index.ts";
 import { dbTarget, isPgUrl, loadPg } from "./open.ts";
 import { pgConnectionString, SERVER_KEEPALIVE, setSession, within } from "./postgres.ts";
-import { isFenced, type LeaderRole } from "./fence.ts";
+import { isFenced, takeoverLockSql, type LeaderRole } from "./fence.ts";
 import { queryDb, type QueryDb } from "./query-db.ts";
 import { sql } from "./sql.ts";
 
@@ -150,6 +151,24 @@ async function leaseClient(pg: typeof Pg.default, db: QueryDb, url: string, role
 }
 
 /**
+ * Takes the lease of `role` for `holder` when it has expired (or there is none) and returns the new epoch, else
+ * undefined. The transaction holds the writer lock and the role's fence lock exclusive, so every fenced write of the
+ * earlier holder has ended before the epoch moves.
+ */
+export async function takeLease(handle: Db, role: LeaderRole, holder: string, leaseMs: number) {
+  const db = queryDb(handle);
+  const k = db.k;
+  const leases = "leader_leases" as const;
+  return await handle.write(async () => {
+    await db.get(k.selectNoFrom(sql.raw(takeoverLockSql(role)).as("locked")));
+    return await db.get(k.insertInto(leases).values({ role, holder, epoch: serverMs(), expires_ms: serverMs(leaseMs) })
+      .onConflict((oc) => oc.column("role").doUpdateSet((eb) => ({ holder, epoch: sql<number>`GREATEST(${eb.ref(`${leases}.epoch`)} + 1, ${serverMs()})`, expires_ms: serverMs(leaseMs) }))
+        .where(`${leases}.expires_ms`, "<", serverMs()))
+      .returning("epoch"));
+  });
+}
+
+/**
  * Waits until this copy leads `role`, then resolves its lease; null when `signal` aborted first. The caller fences its
  * process to `lease.epoch` (setFence) before it starts work and stops at once when `lease.lost` aborts.
  */
@@ -174,7 +193,7 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
   const k = db.k;
   const leases = "leader_leases" as const;
 
-  // Standby: read the lease until it has expired (or there is none), then take it under the writer lock.
+  // Standby: read the lease until it has expired (or there is none), then take it (takeLease).
   onLost = (c, why) => {
     if (conn?.client !== c) return;
     conn = null;
@@ -198,10 +217,7 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
         // is at least the server's clock in ms, so it stays above every earlier epoch even when the row was lost or
         // replaced (a database copy) or an earlier version counted epochs elsewhere.
         const sent = performance.now();
-        const won = await db.get(k.insertInto(leases).values({ role, holder, epoch: serverMs(), expires_ms: serverMs(leaseMs) })
-          .onConflict((oc) => oc.column("role").doUpdateSet((eb) => ({ holder, epoch: sql<number>`GREATEST(${eb.ref(`${leases}.epoch`)} + 1, ${serverMs()})`, expires_ms: serverMs(leaseMs) }))
-            .where(`${leases}.expires_ms`, "<", serverMs()))
-          .returning("epoch"));
+        const won = await takeLease(handle, role, holder, leaseMs);
         if (won) {
           epoch = Number(won.epoch);
           wonAt = sent;

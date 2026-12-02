@@ -38,6 +38,7 @@ import { saveJevChunk, saveVerdicts as saveVerdictRows, type JevFailed, type Ver
 import { ensurePrompts, guidanceOf } from "../data/prompts/index.ts";
 import { loadCallPrompt } from "../data/runners/index.ts";
 import { effect } from "../db/effects.ts";
+import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** A model session a sandboxed call kept: its id, store directory, account and the checkout it worked in. */
 export type KeptSession = { id: string; dir: string; account: string; checkout: string };
@@ -61,7 +62,7 @@ export async function loadItems(db: Db, refs: { repo: string; number: number }[]
   return refs.map((r) => {
     const row = rows.get(`${r.repo}#${r.number}`);
     if (!row) throw new Error(`${refOf(r)} is not in the database`);
-    return { repo: row.repo, number: row.number, kind: row.kind as Item["kind"], title: row.title ?? "", body: row.body ?? "",
+    return { repo: row.repo, number: row.number, kind: row.kind as Item["kind"], title: row.title ?? "", body: withoutBotBlocks(row.body),
       lines_changed: row.additions === null || row.deletions === null ? null : row.additions + row.deletions, files_changed: row.changed_files, author_association: row.author_association };
   });
 }
@@ -343,6 +344,8 @@ export type AskOptions = {
   lint?: Lint; onProgress?: (line: string) => void; checkout?: string; reference?: string; maxWaitMs?: number; shared?: { name: string; dir: string }[]; session?: SessionAsk; itemTools?: { mounts: { host: string; path: string }[]; mcpServers: Record<string, unknown> } | null;
   /** The call runs only on this user's own Task Runners (src/remote/calls.ts NewCall.forLogin), never on the server's accounts. */
   forLogin?: string;
+  /** The call goes to a shared Task Runner first and to this user's own when none has room (src/remote/calls.ts NewCall.fallbackLogin). */
+  fallbackLogin?: string;
   /** User-local mode: the longest wait of the first call alone in the queue (WaitLimitError past it); follow-ups on its session wait as `maxWaitMs` says. */
   firstWaitMs?: number;
   /** User-local mode: the call failed because the model's safety filter declined it, after its retry elsewhere (src/remote/calls.ts); the ask returns null. */
@@ -550,6 +553,7 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
     const sent = stdin === parts.stdin ? stdin : stripMarks(stdin);
     const callId = pod ? await queueInPod(pod, sent, after, lean) : await enqueueCall(db, {
       promptId: id, promptVersion: version, tier, effort: p.effort, askedModel: model, items, level, maxAttempts: p.limits.attempts, ...(after !== null && { parentId: after }), ...(reference && { referenceRepo: basename(opts.reference!) }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
+      ...(opts.fallbackLogin !== undefined && { fallbackLogin: opts.fallbackLogin }),
       bundle: {
         promptId: id, promptVersion: version, tier, effort: p.effort, timeoutSeconds, maxTurns: sandboxed ? (lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns) : null,
         stdin: sent, system: parts.system, mounts, mcpServers: servers, keepSession: persist, ...(after !== null && { resume: { parentCallId: after } }),

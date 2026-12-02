@@ -15,6 +15,14 @@ const GIT_TIMEOUT_MS = 10 * 60_000;
 const STALL_MS = 60_000;
 // How long an info/refs request waits for a fetch when a mirror already exists; after that it serves the mirror as it is.
 const FETCH_WAIT_MS = 15_000;
+/**
+ * upload-pack's settings for clients: a pinned commit may be fetched by id, and a fetch may leave out every blob (blob:none),
+ * so an upstream clone (src/task/upstreams.ts) gets a long history as commits and trees; other filters are refused.
+ */
+const UPLOAD_PACK_CONFIG = [
+  "-c", "uploadpack.allowReachableSHA1InWant=true", "-c", "uploadpack.allowFilter=true",
+  "-c", "uploadpackfilter.allow=false", "-c", "uploadpackfilter.blob:none.allow=true",
+];
 
 /** "owner/repo" in lower case, from a list entry ("storytold/craft-libs", "https://github.com/storytold/craft-libs.git"), or undefined. */
 export function normalizeRepo(entry: string): string | undefined {
@@ -311,7 +319,7 @@ export class GitMirrors {
     if (!release) return { status: 503 };
     let r: RunResult;
     try {
-      r = await this.#run(["-c", "uploadpack.allowReachableSHA1InWant=true", "upload-pack", "--strict", "--stateless-rpc", "--advertise-refs", this.#path(repo)], { protocol: gitProtocol });
+      r = await this.#run([...UPLOAD_PACK_CONFIG, "upload-pack", "--strict", "--stateless-rpc", "--advertise-refs", this.#path(repo)], { protocol: gitProtocol });
     } finally {
       release();
     }
@@ -346,7 +354,7 @@ export class GitMirrors {
     if (!release) return { status: 503 };
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: this.#dir, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
     if (gitProtocol) env.GIT_PROTOCOL = gitProtocol;
-    const child = spawn("git", ["-c", "uploadpack.allowReachableSHA1InWant=true", "upload-pack", "--strict", "--stateless-rpc", this.#path(repo)], { env, stdio: ["pipe", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS });
+    const child = spawn("git", [...UPLOAD_PACK_CONFIG, "upload-pack", "--strict", "--stateless-rpc", this.#path(repo)], { env, stdio: ["pipe", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS });
     let err = "";
     let bytes = 0;
     // No output for STALL_MS: the client stopped reading (the pipe is paused) or git hangs. Either way the process goes.

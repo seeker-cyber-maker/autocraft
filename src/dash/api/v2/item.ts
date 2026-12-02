@@ -1,7 +1,10 @@
 // One item on the new core: view() with the mirror's facts, the open question, and what the reader may do here. The item's
 // log (tasks, runs, questions, history) is its own read, GET /api/v2/items/:repo/:n/events. GET /api/v2/items/:repo/:n
 import { loadCards } from "../../../data/views/core-items.ts";
+import { loadItems } from "../../../data/mirror/index.ts";
+import { loadDuplicatesOf } from "../../../data/triage/index.ts";
 import { markNotesRead } from "../../../data/item/index.ts";
+import { loadHoldStatus } from "../../../data/intake/index.ts";
 import { talkFor } from "../../../runner/core-route.ts";
 import { commandsText } from "../../../item/line.ts";
 import { view } from "../../../item/view.ts";
@@ -12,10 +15,11 @@ import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { mayRunRepo } from "../../repo-access.ts";
 import { reader, refOf, veilItem } from "./common.ts";
-import type { ItemQuestionShape, ItemResponse } from "./shapes.ts";
+import { itemState } from "../shown.ts";
+import type { ItemDuplicate, ItemQuestionShape, ItemResponse } from "./shapes.ts";
 
 export const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
-  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" ? e.error : e.outcome === "failed" ? e.why : null;
+  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" || e.end === "unread" ? e.error : e.outcome === "failed" ? e.why : null;
 
 export function questionOf(q: Question): ItemQuestionShape {
   return {
@@ -47,7 +51,18 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   await needVisible(db, req, item.repo);
   const v = await view(db, item);
   if (!v) throw new HttpError(404, `no item ${refOf(item)} on the core`);
-  const [r, cards, canAct] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo)]);
+  const [r, cards, canAct, duplicates, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item), loadHoldStatus(db, [item])]);
   const talk = canAct ? await talkFor(db, req.user.login, item) : null;
-  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk });
+  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null });
+}
+
+/** The partners of the item's `duplicate` pairs that the mirror holds, the one kept as the main item first, then by number. */
+async function duplicatesOf(db: Db, item: ItemKey): Promise<ItemDuplicate[]> {
+  const pairs = (await loadDuplicatesOf(db, [item])).get(refOf(item)) ?? [];
+  if (!pairs.length) return [];
+  const shown = await loadItems(db, pairs.map((p) => ({ repo: item.repo, number: p.other })), "card");
+  return pairs.flatMap((p): ItemDuplicate[] => {
+    const it = shown.get(refOf({ repo: item.repo, number: p.other }));
+    return it ? [{ item: { repo: item.repo, number: p.other }, kind: it.kind === "pr" ? "pr" : "issue", title: it.title ?? "", state: itemState(it.state), draft: !!it.is_draft, main: p.canonical }] : [];
+  }).sort((a, b) => Number(b.main) - Number(a.main) || a.item.number - b.item.number);
 }

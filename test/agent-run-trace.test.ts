@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { finishRun, getRun, insertRun, pruneRuns, rates, RUN_KEEP_MS, runTools } from "../src/agents/runs.ts";
 import { saveTools } from "../src/agents/tools.ts";
+import { loadCallSpend } from "../src/data/inference/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 
 const start = async (db: Db) => await insertRun(db, { jobId: null, step: "fixup", stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", items: [{ repo: "app", number: 1 }], prompt: "the prompt" });
@@ -67,4 +68,21 @@ test("rates count runs in the UTC hour or day their ISO start time falls in", as
     for (const t of times.slice(0, 3)) assert.ok(await strftime("%Y-%m-%dT%H:00:00.000Z", t) in hours, t);
     for (const t of times) assert.ok(await strftime("%Y-%m-%dT00:00:00.000Z", t) in days, t);
   }
+});
+
+test("spend counts the runs ended since the period start, per day and reported model, leaves out hidden repos and counts runs without a cost", async () => {
+  const db = await connectDb(":memory:");
+  const ended = async (repo: string, set: { ended_at: string; cost_usd: number | null; reported_model?: string }) => {
+    const id = await insertRun(db, { jobId: null, step: "review", stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", items: [{ repo, number: 1 }], prompt: "x" });
+    await db.run(db.k.updateTable("agent_runs").set({ state: "done", input_tokens: 10, ...set }).where("id", "=", id));
+  };
+  await ended("app", { ended_at: "2026-11-20T10:00:00.000Z", cost_usd: 1.5, reported_model: "m-1" });
+  await ended("app", { ended_at: "2026-11-20T23:00:00.000Z", cost_usd: null });
+  await ended("secret", { ended_at: "2026-11-20T11:00:00.000Z", cost_usd: 9 });
+  await ended("app", { ended_at: "2026-11-18T10:00:00.000Z", cost_usd: 4 });
+  const s = await loadCallSpend(db, { from: "2026-11-19T00:00:00.000Z", vis: { hidden: ["secret"], staff: true } });
+  const byModel = Object.fromEntries(s.dayModel.map((r) => [`${r.day} ${r.model}`, [r.calls, r.usd, r.unpriced]]));
+  assert.deepEqual(byModel, { "2026-11-20 m-1": [1, 1.5, 0], "2026-11-20 m": [1, 0, 1] });
+  assert.deepEqual(s.repos.map((r) => [r.repo, r.calls]), [["app", 2]]);
+  assert.deepEqual(s.steps.map((r) => [r.step, r.input]), [["review", 20]]);
 });

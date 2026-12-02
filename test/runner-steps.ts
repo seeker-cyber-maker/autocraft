@@ -84,6 +84,18 @@ export const steps: StepDef[] = [
     },
   },
   {
+    name: "test-spin",
+    title: "Spin",
+    description: "Test step: after a short sleep blocks its process's event loop and never returns, so it never sees its stop.",
+    stage: 4,
+    requires: "operator",
+    params: [{ name: "ms", label: "Milliseconds", kind: "int", min: 0, max: 600000, default: 200 }],
+    run: async (ctx) => {
+      await sleep(Number(ctx.params.ms));
+      for (;;) { /* ignores the stop */ }
+    },
+  },
+  {
     name: "test-other",
     title: "Other group",
     description: "Test step in a second concurrency group.",

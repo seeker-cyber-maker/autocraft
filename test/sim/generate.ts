@@ -61,6 +61,17 @@ export type Move =
   | { kind: "login"; login: string; inMin: number }
   /** A maintainer approves Fix red main for the repo: a red default branch gets a red-main PR (G4). */
   | { kind: "fix-red-main"; by: string }
+  /** Someone pushes to the default branch outside the merge queue: the train's cars built on the old head are rebuilt. */
+  | { kind: "outside-push" }
+  /** The next run on a car's tip has a flaky job: it fails once and passes when rerun. */
+  | { kind: "flaky" }
+  /**
+   * A second PR opens and a maintainer approves it for merge: it passes alone but breaks a test merged with the history's PR, so
+   * a car holding both fails and one of them is its culprit.
+   */
+  | { kind: "culprit"; by: string }
+  /** The runner restarts (a deploy): the task step in flight stops where it waits, and the next one goes on from the calls it left. */
+  | { kind: "restart" }
   | { kind: "wait"; ms: number };
 export type MoveKind = Move["kind"];
 
@@ -81,8 +92,14 @@ export const ENDS: Record<WaitKind, readonly MoveKind[]> = {
   infra: ["pod", "wait"],
 };
 
+const ITEM_MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "sign-out", "breaker", "close", "merge-by-hand", "land-over", "fails-with-main", "login", "fix-red-main", "wait"];
 /** The move kinds `randomHistory` can produce. */
-export const MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "sign-out", "breaker", "close", "merge-by-hand", "land-over", "fails-with-main", "login", "fix-red-main", "wait"];
+export const MOVE_KINDS: readonly MoveKind[] = [...ITEM_MOVE_KINDS, "restart"];
+/**
+ * The move kinds of a history run on the merge train: the train's own moves beside the item moves. The list stays as it is, so the
+ * seeds core-property.test.ts keeps (TRAIN_SEEDS) draw the same histories.
+ */
+export const TRAIN_MOVE_KINDS: readonly MoveKind[] = [...ITEM_MOVE_KINDS, "outside-push", "flaky", "culprit"];
 
 export const HISTORY_REPO = "app";
 export const HISTORY_MAINTAINERS = ["mira", "tomas"] as const;
@@ -120,10 +137,10 @@ function randomEnd(r: Rng, task: TaskKind): SimEnd {
   return { outcome: "failed", summary: "The change did not build." };
 }
 
-function randomMove(r: Rng, items: number): Move {
+function randomMove(r: Rng, items: number, kinds: readonly MoveKind[]): Move {
   const item = items > 1 && r.chance(0.3) ? 1 : 0;
   const isIssue = item === 1;
-  const k = r.pick(MOVE_KINDS);
+  const k = r.pick(kinds);
   switch (k) {
     case "push": return isIssue ? { kind: "author-comment", item } : { kind: "push", item };
     case "ci": return { kind: "ci", item: 0, state: r.chance(0.7) ? "green" : "red", transient: r.chance(0.3) };
@@ -148,6 +165,11 @@ function randomMove(r: Rng, items: number): Move {
     case "fails-with-main": return { kind: "fails-with-main", item: 0 };
     case "login": return { kind: "login", login: r.pick(HISTORY_MAINTAINERS), inMin: r.int(10, 90) };
     case "fix-red-main": return { kind: "fix-red-main", by: r.pick(HISTORY_MAINTAINERS) };
+    case "outside-push": return { kind: "outside-push" };
+    case "flaky": return { kind: "flaky" };
+    // At most one culprit partner per history most of the time: the rest of the draws wait.
+    case "culprit": return r.chance(0.5) ? { kind: "culprit", by: r.pick(HISTORY_MAINTAINERS) } : { kind: "wait", ms: 5 * MIN };
+    case "restart": return { kind: "restart" };
     case "wait": return { kind: "wait", ms: r.pick([MIN, 5 * MIN, 20 * MIN, HOUR, 3 * HOUR]) };
   }
 }
@@ -182,6 +204,17 @@ export async function applyMove(w: SimWorld, items: ItemKey[], m: Move): Promise
       return;
     case "login": s.runners.claudeLogin(m.login, m.inMin * MIN, 8 * HOUR); return;
     case "fix-red-main": await s.github.approveMainFix(HISTORY_REPO, m.by); return;
+    case "outside-push": await s.github.mainMoves(HISTORY_REPO); return;
+    case "flaky": s.github.flakyNext(HISTORY_REPO); return;
+    case "culprit": {
+      if (!open(0) || s.github.item(items[0]!).kind !== "pr") return;
+      const partner = await w.github.openPr({ repo: HISTORY_REPO, author: AUTHOR });
+      items.push(partner);
+      s.github.pair(items[0]!, partner, "semantic");
+      await w.github.comment(partner, m.by, `${SIM_MENTION} merge`);
+      return;
+    }
+    case "restart": s.restart(); return;
     case "wait": return;
   }
 }
@@ -191,14 +224,15 @@ export type History = { seed: number; withIssue: boolean; moves: Move[]; scenari
 /**
  * A random history of one PR (and, a third of the time, an issue beside it): `moves` moves a minute apart, `wait` moves
  * spacing them further. `fork`: the PR's branch is on a fork (otherwise a fifth of the time); `conflicting`: it conflicts with the default branch from the
- * start; `approved`: a maintainer approves it for merge as it opens. The property test runs each through the core and checks every state it passes through.
+ * start; `approved`: a maintainer approves it for merge as it opens; `train`: the train's moves (outside push, flaky job, culprit PR)
+ * join the draws. The property test runs each through the core and checks every state it passes through.
  */
-export function randomHistory(seed: number, o: { moves?: number; fork?: boolean; conflicting?: boolean; approved?: boolean } = {}): History {
+export function randomHistory(seed: number, o: { moves?: number; fork?: boolean; conflicting?: boolean; approved?: boolean; train?: boolean } = {}): History {
   const r = rng(seed);
   const withIssue = r.chance(1 / 3);
   const n = o.moves ?? r.int(5, 40);
   const moves: Move[] = [];
-  for (let i = 0; i < n; i++) moves.push(randomMove(r, withIssue ? 2 : 1));
+  for (let i = 0; i < n; i++) moves.push(randomMove(r, withIssue ? 2 : 1, o.train ? TRAIN_MOVE_KINDS : MOVE_KINDS));
   const items: ItemKey[] = [];
   const steps: Scenario["steps"] = [{ atMs: 0, act: async (w) => {
     await w.runners.connect(HISTORY_MAINTAINERS[0], { slots: 2 });
@@ -249,6 +283,9 @@ export type DayOptions = {
   withMain?: number;
   /** How long each Task Runner's Claude login lasts between refreshes (G10); 0: logins that never expire. */
   loginMs?: number;
+  /** The merge train's moves: the share of approvals after which the repo's next car run has a flaky job, and pushes to a default branch outside the queue over the day. */
+  flaky?: number;
+  outsidePushes?: number;
 };
 
 /**
@@ -304,6 +341,11 @@ export function dayScenario(o: DayOptions = {}): Scenario {
     } });
     if (pairing) steps.push({ atMs: at + delay, act: async (w) => { if (partner) await w.github.comment(partner, by, `${SIM_MENTION} merge`); } });
     steps.push({ atMs: at + delay, act: async (w) => { if (key) await w.github.comment(key, by, `${SIM_MENTION} ${text}`); } });
+    if (o.flaky && r.chance(o.flaky)) steps.push({ atMs: at + delay + 1, act: async (w) => sim(w).github.flakyNext(repo) });
+  }
+  for (let i = 0; i < (o.outsidePushes ?? 0); i++) {
+    const at = Math.floor(r.float() * 24 * HOUR), repo = r.pick(repos);
+    steps.push({ atMs: at, act: (w) => sim(w).github.mainMoves(repo) });
   }
   for (let i = 0; i < (o.outages ?? 10); i++) {
     const at = Math.floor(r.float() * 23 * HOUR), who = r.pick(people), back = r.int(30, 120) * MIN;

@@ -2,10 +2,11 @@
 // workspace (the seed's `upstreams`), so its session reads an upstream's code and its history since the pin. A workspace has no
 // network: a mirror pod on the workspace's volume (runMirrorPod, src/build/workspace-fetch.ts) fetches them through the crate
 // mirror, which serves the same tracked repos to builds. The clones have no credentials, the workspace no network, and they are
-// outside /work/src, so they are never part of a change. Each holds the pinned commits and the default branch head, with the
-// history between them: the branch is fetched back to the oldest pin's commit time (shallow-since), or UPSTREAM_DEPTH commits
-// when no pin was fetched. A clone that fails never fails the task: the session is told what it holds. A seed whose clones
-// already hold every pin and the heads AutoCraft last polled runs no pod.
+// outside /work/src, so they are never part of a change. Each holds the files of the pinned commits and the default branch head,
+// and the history between them as commits and trees: the branch is fetched back to the oldest pin's commit time (shallow-since),
+// or UPSTREAM_DEPTH commits when no pin was fetched, without file contents (upstreamScript). A clone that fails never fails the
+// task: the session is told what it holds. A seed whose clones already hold every pin and the heads AutoCraft last polled runs
+// no pod.
 import { UPSTREAM_CLONE_TOOL } from "../build/workspace-tools.ts";
 import { loadEnvs, addWorkspaceCalls, loadToolCalls, markCalls, type WorkspaceRow } from "../data/build/index.ts";
 import { loadRepoDeps } from "../data/deps/index.ts";
@@ -14,7 +15,6 @@ import { StoppedError } from "../agents/call.ts";
 import { isFenced } from "../db/fence.ts";
 import { envSettings } from "../build/envs.ts";
 import { FETCH_CALL_MS, mirrorDown, runMirrorPod } from "../build/workspace-fetch.ts";
-import { FETCH_LIMIT_SEC } from "../build/workspace-pods.ts";
 import { CALL_GRACE_MS, MAX_CALL_OUTPUT } from "../build/workspaces.ts";
 import { slugsOf } from "../deps/policy.ts";
 import type { DepPin } from "../deps/reader.ts";
@@ -25,10 +25,10 @@ export const UPSTREAM_DIR = "/work/deps";
 /** Commits of the default branch fetched when no pinned commit could be, so the history has no date to start at. */
 export const UPSTREAM_DEPTH = 200;
 /**
- * The clones' time in the pod, inside its deadline. Each upstream gets the time left divided by the upstreams left, so one slow
- * upstream never takes the others' time.
+ * The clones' time in the pod, well inside its deadline: the session starts only after them, so a slow mirror holds it up at
+ * most this long. The upstreams are cloned at once, each within it.
  */
-export const UPSTREAM_TOTAL_SEC = FETCH_LIMIT_SEC;
+export const UPSTREAM_TOTAL_SEC = 180;
 /** The clone pod's name suffix: one per workspace, so a restarted job replaces an earlier clone pod (runMirrorPod `stable`). */
 export const UPSTREAM_POD = "deps";
 const STAGE = "/tmp/upstreams";
@@ -52,17 +52,26 @@ export function upstreamSpec(repo: string, slug: string, branch: string, pins: r
   return { repo, slug, branch, pins: pinnedCommits(pins) };
 }
 
+/** Where an upstream clone's origin points once it is made: a missing object read there fails at once (the workspace has no network). */
+export const UPSTREAM_NO_REMOTE = "/nonexistent/upstream-clone-has-no-network";
+
 /**
- * The script the mirror pod runs; its arguments are four per upstream (name, url, branch, pins comma-separated). It prints one
- * `UPSTREAM <name> <head|none> <missing pins comma-separated|->` line per upstream and exits 0 whatever a fetch did. Each clone
- * is made anew in the pod's own /tmp, so git never runs in a directory the session could have shaped, then moved to its place
- * after that is removed (a symlink there is removed, never followed). A session that changes UPSTREAM_DIR while the pod runs can
- * still disturb the move; the clones are only read, by the session itself. Clones of upstreams no longer named, and of upstreams
- * whose head was not fetched, are removed.
+ * The script the mirror pod runs, with the clones at `root` and made in `stage`; its arguments are four per upstream (name, url,
+ * branch, pins comma-separated). It prints one `UPSTREAM <name> <head|none> <missing pins comma-separated|->` line per upstream
+ * and exits 0 whatever a fetch did. The upstreams are cloned at once, each within the script's time. Each clone is made anew in
+ * the pod's own /tmp, so git never runs in a directory the session could have shaped, then moved to its place after that is
+ * removed (a symlink there is removed, never followed). A session that changes UPSTREAM_DIR while the pod runs can still disturb
+ * the move; the clones are only read, by the session itself. Clones of upstreams no longer named, and of upstreams whose head was
+ * not fetched, are removed.
+ *
+ * A clone holds the files of the branch head and of each pin, and the commits and trees of the history between them without file
+ * contents (a blob:none fetch): a busy upstream's history since an old pin can be many times the size of its tree. Its origin
+ * then points nowhere and rename detection is off, so `git log`, `--name-status` and a diff of a pin and the head work without the
+ * network, and a command that needs a file of a commit between fails at once.
  */
-export const UPSTREAM_SH = `set -u
-root=${UPSTREAM_DIR}
-stage=${STAGE}
+export const upstreamScript = (root: string, stage: string): string => `set -u
+root=${root}
+stage=${stage}
 clean() { [ -L "$1" ] || [ ! -d "$1" ] || chmod -R u+w "$1" 2>/dev/null; rm -rf "$1"; }
 if [ -L "$root" ] || { [ -e "$root" ] && [ ! -d "$root" ]; }; then rm -f "$root"; fi
 mkdir -p "$root" "$stage" && chmod u+w "$root" || { echo "ERROR cannot write $root"; exit 2; }
@@ -77,23 +86,22 @@ for d in "$root"/* "$root"/.[!.]*; do
   case "$keep" in *" \${d##*/} "*) ;; *) clean "$d" ;; esac
 done
 end=$(($(date +%s) + ${UPSTREAM_TOTAL_SEC}))
-left=$(($# / 4))
 g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" "$@"; }
 f() {
-  s=$((stop_at - $(date +%s)))
+  s=$((end - $(date +%s)))
   [ "$s" -gt 0 ] || { echo "$name: no time left" >&2; return 1; }
-  out=$(timeout -k 5 "$s" git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head origin "$@" 2>&1) || { echo "$out" | tail -n 2 >&2; return 1; }
+  out=$(timeout -k 5 "$s" git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head origin "$@" 2>&1) || { echo "$out" | tail -n 2 | sed "s|^|$name: |" >&2; return 1; }
 }
-while [ $# -ge 4 ]; do
+one() {
   name=$1 url=$2 branch=$3 pins=$4
-  shift 4
-  now=$(date +%s)
-  stop_at=$((now + (end - now) / left))
-  left=$((left - 1))
   d=$stage/$name
   t=$root/$name
   clean "$d"
-  if ! git init -q "$d" || ! g remote add origin "$url"; then clean "$t"; echo "UPSTREAM $name none -"; continue; fi
+  spec="+refs/heads/$branch:refs/remotes/origin/$branch"
+  # The head's files first, then each pin's: a pin's fetch sends only what the head does not hold.
+  if ! git init -q "$d" || ! g remote add origin "$url" || ! f --depth=1 "$spec"; then
+    clean "$d"; clean "$t"; echo "UPSTREAM $name none \${pins:--}"; return
+  fi
   missing=""
   since=""
   for p in $(echo "$pins" | tr , ' '); do
@@ -101,11 +109,11 @@ while [ $# -ge 4 ]; do
     c=$(g log -1 --format=%ct "$p" 2>/dev/null) || continue
     if [ -z "$since" ] || [ "$c" -lt "$since" ]; then since=$c; fi
   done
-  spec="+refs/heads/$branch:refs/remotes/origin/$branch"
-  # A branch head older than the oldest pin selects no commits since it: then a fixed depth.
-  if [ -z "$since" ] || ! f --shallow-since="@$since +0000" "$spec"; then f --depth=${UPSTREAM_DEPTH} "$spec"; fi
+  # The history back to the oldest pin, without file contents. A branch head older than the oldest pin selects no commits
+  # since it: then a fixed depth.
+  if [ -z "$since" ] || ! f --filter=blob:none --shallow-since="@$since +0000" "$spec"; then f --filter=blob:none --depth=${UPSTREAM_DEPTH} "$spec"; fi
   head=$(g rev-parse --verify --quiet "refs/remotes/origin/$branch^{commit}") || head=none
-  [ "$head" = none ] || g -c advice.detachedHead=false checkout -q -f --detach "$head" || head=none
+  [ "$head" = none ] || { g remote set-url origin ${UPSTREAM_NO_REMOTE} && g config diff.renames false && g -c advice.detachedHead=false checkout -q -f --detach "$head"; } || head=none
   clean "$t"
   if [ "$head" != none ]; then
     if mv -T "$d" "$t"; then chmod -R a-w "$t"; else clean "$t"; head=none; fi
@@ -113,8 +121,16 @@ while [ $# -ge 4 ]; do
   clean "$d"
   missing=\${missing#,}
   echo "UPSTREAM $name $head \${missing:--}"
+}
+while [ $# -ge 4 ]; do
+  one "$1" "$2" "$3" "$4" &
+  shift 4
 done
+wait
 exit 0`;
+
+/** The script the mirror pod runs (upstreamScript at UPSTREAM_DIR). */
+export const UPSTREAM_SH = upstreamScript(UPSTREAM_DIR, STAGE);
 
 /** The mirror pod's command for `specs`. */
 export const upstreamCommand = (specs: readonly UpstreamSpec[]): string[] =>

@@ -538,7 +538,8 @@ export interface CostReport {
 
 // ---- pipeline (runner jobs, steps, the on/off switch and stage limits) ------------------------------
 
-export type JobState = "queued" | "running" | "done" | "failed" | "cancelled";
+/** `waiting`: parked, holding no process until the event it waits for (a model call taken, a workspace ready) wakes it. */
+export type JobState = "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
 
 /** A step parameter. Only enums, tracked repos, bounded whole numbers and run ids: never free text. */
 export type StepParam =
@@ -645,7 +646,8 @@ export interface PipelineOverview {
   steps: PipelineStep[];
   runner: { lastSeen: string | null; alive: boolean };
   sync: { lastFinishedAt: string | null; runs: SyncRun[] };
-  counts: { queued: number; running: number };
+  /** `waiting`: parked jobs, which hold no process. */
+  counts: { queued: number; running: number; waiting: number };
 }
 
 // ---- prompts ----------------------------------------------------------------
@@ -946,6 +948,7 @@ export type RefusalGroup = { key: string | null; n: number; failed: number };
 /** `capped`: more refused runs than the server counts; the counts cover the newest ones. */
 export type RefusalBreakdown = { window: RefusalWindow; total: number; failed: number; capped: boolean; byPrompt: RefusalGroup[]; byRepo: RefusalGroup[]; byModel: RefusalGroup[]; byLogin: RefusalGroup[] };
 
+/** One step's model calls in one bucket: `runs` calls, the `items` they covered, `failed` of them failed. */
 export type RateBucket = { t: string; items: number; runs: number; failed: number };
 export type Rates = {
   window: "24h" | "7d"; bucket: "hour" | "day";
@@ -964,6 +967,7 @@ export type Capabilities = {
   warmSigner?: boolean;      // holds the warm-snapshot signing key; takes no PR-code tasks
   warm?: WarmLine[];         // kubernetes: warm keys the cluster's nodes hold (src/build/warm-status.ts)
   warmErrors?: string[];     // kubernetes: nodes whose warm-sync agent cannot work, as "node: why"
+  services?: string[];       // kubernetes: services a step may run beside it ("postgres")
 };
 /** A warm key's newest version on the cluster's nodes: held by `nodes` of the `of` nodes that report. */
 export type WarmLine = { key: string; commit: string; nodes: number; of: number };
@@ -1041,6 +1045,7 @@ export type CacheMirror = {
 };
 export type Requires = Partial<Pick<Capabilities, "os" | "arch" | "display" | "gpu">> & {
   toolchains?: string[]; minMemGb?: number; minDiskGb?: number;
+  services?: string[];
 };
 export type EnvKind = "local-sandbox" | "remote" | "kubernetes";
 export type EnvTask = { id: number; step: string; repo: RepoName; number: number | null; current: string | null; startedAt: string };
@@ -1110,6 +1115,8 @@ export type KubeSettings = {
   signingSecret: string | null;
   /** ClusterIP of the crate mirror; `mirror` steps reach crates.io and GitHub only through it. null: no mirror. */
   crateMirror: string | null;
+  /** Image of the Postgres server a `postgres` step runs beside (a sidecar in its pod); null: the environment takes no such step. */
+  postgresImage: string | null;
 };
 export type EnvInput = { label?: string; enabled?: boolean; slots?: number; confidential?: boolean; settings?: Partial<KubeSettings> };
 export type EnvCreate = { id: string; label: string; kind: EnvKind; slots: number; confidential?: boolean; settings?: Partial<KubeSettings> };
@@ -1120,9 +1127,11 @@ export type TaskStep = {
   timeoutSec: number;
   artifacts?: string[];                 // globs under /out to return
   bare?: boolean;                       // run without the /target and /cache mounts
+  postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
-export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; oomKilled?: boolean };
+/** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
+export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
   id: number; jobId: number | null; step: string;   // pipeline step that created it
@@ -1301,7 +1310,7 @@ export type MySettings = UserSettingsReply & { manualOnly: boolean; tasks: strin
 export type MySettingsChange = UserSettings & { manualOnly: boolean; tasks: string[]; taskItems: TaskItems; runnerPrivate: boolean; fixRedMain: boolean; fixRedMainRepos: string[]; setupDismissed: boolean; };
 
 /** Why a queued model call waits, most specific first: picked by a user; waiting for the runner that holds its session; no runner ready for its tier; every ready runner is Manual only; every runner that may take it is busy; no ready runner's user can take calls on its repo; calls ahead of it. */
-export type ModelQueueWhyCode = "picked" | "session" | "bound" | "bound-off" | "owner" | "owner-off" | "login" | "no-runner" | "manual-only" | "busy" | "no-repo-access" | "task-off" | "items-off" | "behind";
+export type ModelQueueWhyCode = "picked" | "session" | "bound" | "bound-off" | "owner-off" | "login" | "no-runner" | "manual-only" | "busy" | "no-repo-access" | "task-off" | "items-off" | "behind";
 
 /** One queued model call of the user-local inference mode, as GET /api/model-queue shows it to the signed-in user's role. */
 export interface ModelQueueCall {
@@ -1485,8 +1494,22 @@ export interface MaintainRepo {
   on: boolean;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
+  /** The repo's paused merge breaker, if any: its reason, and whether the reader may resume it (operators, maintainers with write access). */
+  trips: { key: string; text: string; canResume: boolean }[];
   open: number;
   started: number;
   waiting: number;
   mergedWeek: number;
+}
+
+/** A browser error a dashboard page reports (POST /api/web-errors); the server adds the time and the login. */
+export interface WebErrorReport {
+  message: string;
+  /** At most 4 KB; the server trims a longer one. */
+  stack?: string;
+  /** The page's path, without query or fragment. */
+  path?: string;
+  /** The hash of the build's entry chunk. */
+  build?: string;
+  userAgent?: string;
 }

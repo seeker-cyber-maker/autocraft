@@ -45,7 +45,6 @@ reply-lint.test.ts
 repo-docs.test.ts
 runner-sec3.test.ts
 rustc-wrapper.test.ts
-safe-merge.test.ts
 search-github-url.test.ts
 sensitive.test.ts
 tarball-symlink.test.ts

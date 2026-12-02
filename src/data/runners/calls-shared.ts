@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
-import { greatest, ref, schemaEb, literal, type Eb } from "../../db/kx.ts";
+import { ciEq, greatest, ref, schemaEb, literal, type Eb } from "../../db/kx.ts";
 import { HEARTBEAT_S, PREPARE_MAX_S } from "../../remote/protocol.ts";
 import { scaled } from "../../remote/time-scale.ts";
 import type { QueueSnapshot } from "./types.ts";
@@ -44,6 +44,14 @@ export function onInteractiveLane(eb: Eb, lane: string, promptId: string): Expre
   return w.or([w.and([w(lane, "is not", null), w(lane, "=", literal("interactive"))]), ...INTERACTIVE_PROMPTS.map((p) => w(promptId, "like", `${p}%`))]);
 }
 /**
+ * A lease (alias `t`) that counts toward its user's Interactive slots: on the interactive lane (onInteractiveLane), but not a call whose
+ * fallback is that user (src/remote/calls.ts NewCall.fallbackLogin), which their own runner takes as their own work.
+ */
+export function onInteractiveSlots(db: Db, eb: Eb, t: string): Expression<SqlBool> {
+  const w = eb as any;
+  return w.and([onInteractiveLane(eb, `${t}.lane`, `${t}.prompt_id`), w.or([w(`${t}.fallback_login`, "is", null), w.not(ciEq(db, `${t}.fallback_login`, `${t}.user_login`))])]);
+}
+/**
  * The prompt id of another person's question to an item's session, beside its lane: a release before the lane column reads the
  * interactive lane from it, so a rollback still runs the question there. Use the task's own prompt id after the next deploy after
  * 2026-12-07.
@@ -58,9 +66,9 @@ export const TASK_PROMPT_LIKE = "task.%";
  */
 export const TAKEABLE_BOUND_PROMPTS: readonly string[] = ["implement."];
 export const takeableBound = (promptId: string): boolean => TAKEABLE_BOUND_PROMPTS.some((p) => promptId.startsWith(p));
-/** `user_settings` key of a login's Max calls at once and its largest value. */
-export const MAX_CALLS_KEY = "max_calls";
+/** A Task Runner's Max calls at once (remote_helpers.max_calls): its largest value, and its value when unset. */
 export const MAX_CALLS_MAX = 64;
+export const DEFAULT_MAX_CALLS = 4;
 /** `user_settings` keys of a login's Fix red main opt-in ("1") and the repos it covers (a JSON list; no row: every repo). */
 export const FIX_RED_MAIN_KEY = "fix_red_main";
 export const FIX_RED_MAIN_REPOS_KEY = "fix_red_main_repos";
@@ -71,14 +79,36 @@ export const IDLE_FRESH_MS = scaled(45_000);
 /** A lease whose last heartbeat is at most this old shows its helper is running: three heartbeats (src/remote/protocol.ts HEARTBEAT_S, 30 s). */
 export const LIVE_LEASE_MS = 3 * scaled(30 * 1000);
 export const DROP_WINDOW_MS = scaled(2 * 3600_000);
+export const DROP_COOLOFF_RESET_MS = scaled(24 * 3600_000);
 export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 
-/** Prompts that judge an item: an author or co-author of an item they judge gets their calls only when no other runner that could take them asks for work. */
+/** Prompts that judge an item: a lower tier never answers them. */
 const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.review.post-merge", "task.push-check", "classify.haiku", "security.verify", "security.fixcheck"]);
 export const judges = (promptId: string): boolean => JUDGING.has(promptId) || promptId.startsWith("dupes.compare-");
 
 /** The named lock of one login's lease transactions (lowercase). */
 export const remoteLeaseLock = (login: string): string => `remote-lease:${login.toLowerCase()}`;
+
+// Writer-lock domains of the `calls` class (src/db/domains.ts). A call's row changes only by compare-and-set on its state and
+// lease, so its domain orders the writes that end or take it with the rows that go with them (its run, its lease's tombstone).
+/** One call: its row, its agent run and its lease's tombstone. */
+export const callDomain = (id: number): string => `calls:call:${id}`;
+/** One login's picks: the live-pick count and the pick are read and set under it. */
+export const picksDomain = (login: string): string => `calls:picks:${login.toLowerCase()}`;
+/** One Task Runner credential's failure count (remote_runner_cooloffs), which a lease's end resets or raises. */
+export const runnerDomain = (tokenId: number): string => `calls:runner:${tokenId}`;
+/** The new calls of one job (none: calls of no job); no other transaction can hold a call before it is inserted. */
+export const jobCallsDomain = (jobId: number | null): string => `calls:job:${jobId ?? "none"}`;
+/** The most calls one declared write names; a write over more takes the writer lock exclusive, as before the domains. */
+export const DECLARED_CALLS_MAX = 64;
+
+/**
+ * A write under the `calls` domains `locks`. Inside an open write transaction it joins as an undeclared write does: the outer
+ * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way.
+ */
+export async function callsWrite<T>(db: Db, locks: readonly string[], fn: () => Promise<T>): Promise<T> {
+  return db.inTransaction("write") || !locks.length ? await db.write(fn) : await db.write(fn, { locks });
+}
 
 export const sha256hex = (s: string): string => createHash("sha256").update(s).digest("hex");
 
@@ -159,10 +189,20 @@ export function takeFromQueueCache(db: Db, id: number): void {
 }
 
 /** The parsed texts of queued calls by id; they never change. */
-export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; authors: ReadonlySet<string> };
+export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; workspace: boolean };
 const parsedCalls = new WeakMap<Db, Map<number, Parsed>>();
 export const parsedOf = (db: Db): ReadonlyMap<number, Parsed> => parsedCalls.get(db) ?? new Map();
 export const keepParsed = (db: Db, m: Map<number, Parsed>): void => void parsedCalls.set(db, m);
+
+/**
+ * SET value of `seen_at` for a call that goes back to the queue at `now`: a job that is not running (parked, or queued to resume) cannot poll, so
+ * the stamp it left when it parked would be old and the call would look abandoned; a running job's poll keeps its own stamp.
+ */
+export function seenAfterRequeue(db: Db, eb: Eb, now: number): Expression<number> {
+  const w = schemaEb(eb) as any;
+  const running = w.exists(w.selectFrom("main.jobs as sj").select(w.lit(1).as("one")).where("sj.id", "=", ref<number>("remote_calls.job_id")).where("sj.state", "=", "running"));
+  return w.case().when(running).then(w.ref("seen_at")).else(greatest(db, [w.ref("seen_at"), w.val(now)])).end();
+}
 
 /** SET value of `queued_ms` for a call that ends or leaves the queue at `now`: the time it waited since `queued_since` is added. */
 export function queuedMsAfter(db: Db, eb: Eb, now: number): Expression<number> {

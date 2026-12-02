@@ -2,6 +2,7 @@
 import { loadInboxItems, loadLabelCounts, loadLiveTasks, loadRepoCounts, loadWaitingItems, loadCards, loadLatestRuns } from "../../../data/views/core-items.ts";
 import { views } from "../../../item/view.ts";
 import { unreadNotes } from "../../../data/item/index.ts";
+import { countFreshRunners } from "../../../data/runners/index.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
@@ -15,9 +16,9 @@ const RUNNING = 100;
 export async function get(db: Db, req: Req): Promise<HomeResponse> {
   const repos = await visibleRepos(db, req);
   const r = await reader(db, req);
-  const [inboxKeys, waitingKeys, counts, perRepo, live, noteRows] = await Promise.all([
+  const [inboxKeys, waitingKeys, counts, perRepo, live, noteRows, connected] = await Promise.all([
     loadInboxItems(db, repos, req.user.login, LIST), loadWaitingItems(db, repos, WAITING_SCAN), loadLabelCounts(db, repos), loadRepoCounts(db, repos), loadLiveTasks(db, repos, RUNNING),
-    unreadNotes(db, req.user.login, repos),
+    unreadNotes(db, req.user.login, repos), countFreshRunners(db, Date.now()),
   ]);
   const notesShown = noteRows.filter((n) => !veiled(r, n.item)).slice(0, LIST);
   const keys = [...inboxKeys, ...waitingKeys, ...notesShown.map((n) => n.item)];
@@ -47,12 +48,15 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
     if (row) row.queued += 1;
   }
   const running: HomeResponse["running"] = [];
+  let onRunners = 0;
   const perRunner = new Map<string, number>();
   for (const t of live) {
     if (t.state !== "running") continue;
     const runner = runs.get(t.id)?.runner?.login ?? null;
     running.push({ taskId: t.id, item: t.item, kind: t.kind, runner: r.staff ? runner : null, since: runs.get(t.id)?.claimedAt ?? t.createdAt });
-    if (runner && r.staff) perRunner.set(runner, (perRunner.get(runner) ?? 0) + 1);
+    if (runner !== null) onRunners++;
+    if (runner !== null && r.staff) perRunner.set(runner, (perRunner.get(runner) ?? 0) + 1);
   }
-  return { counts, inbox, notes, delayed, repos: [...byRepo.values()], running, runners: [...perRunner].map(([login, n]) => ({ login, runs: n })) };
+  return { counts, inbox, notes, delayed, repos: [...byRepo.values()], running,
+    runners: [...perRunner].map(([login, n]) => ({ login, runs: n })), runnerCount: r.staff ? { connected, runs: onRunners } : { connected: 0, runs: 0 } };
 }

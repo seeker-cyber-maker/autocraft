@@ -4,18 +4,25 @@
 // In a repo with no CI (design Q5) AutoCraft's build and test is the check: the gate runs it on every push, and a PR head no
 // gated push made gets its own build task (`queueBuildCheck`, sent as a `build-check` effect), whose end the facts read.
 import type { Db } from "../db/index.ts";
-import type { GateInput, GateProblem, InfraLayer } from "./contract.ts";
+import type { CannotBlock, GateInput, GateProblem, InfraLayer } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
-import { createTask, warmKeyOf } from "../build/tasks.ts";
-import { BUILD_CHECK_STEP, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
+import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
+import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
+import { scoped } from "../runner/job-scope.ts";
+import { currentStage } from "./journal.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "./review/diff.ts";
 import { artifactText, changedRsFiles, FETCH_STEP, lintPlan, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
-import { rustPlan } from "../worker/rust.ts";
+import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isNodeToolchain, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
+import {
+  licenceKey, LOCK_SOURCE_EXIT, NODE_LICENCES_ARTIFACT, NODE_LICENCES_ERR_ARTIFACT, NODE_LINT_SCRIPTS, nodeLicencePlan, nodeLintCode, nodeLintLog, nodeLintPlan, nodePlan,
+  SOURCE_REFUSED, type NpmLicenceTarget,
+} from "../worker/node.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 
 /** The build step names of the gate's tasks. */
@@ -27,28 +34,67 @@ const METADATA_ERR_ARTIFACT = "metadata-err.txt";
 // Without --locked: the session may have added a dependency, which Cargo resolves and fetches through the crate mirror here.
 const METADATA_SCRIPT = `cargo metadata --format-version 1 > /out/${METADATA_ARTIFACT} 2> /out/${METADATA_ERR_ARTIFACT}`;
 
-/** Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. */
+/**
+ * This execution of the job's run (a process, or a worker's turn at the job; a resumed job is a new one): when it first asked for
+ * a gate build task, and the tasks whose end its waits returned, whose results it has read. The read is also kept on the task
+ * (build_tasks.read_by) when a task run's stage read it (src/task/journal.ts), so a later execution knows it too.
+ */
+const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set<number>() }));
+
+/**
+ * Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. In a task run
+ * whose job parks (src/runner/park.ts) the wait parks on the task's end: at once while the task is queued (the build queue waits
+ * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. A park from
+ * a wait beside it (the gate's lint and build-test) waits for this task's end too. The end wakes the job, and its resumed run
+ * asks for the same task (queue, createTaskOnce) and reads the result here. Inside a task run's stage the task is then marked
+ * read by that stage; outside one only this execution knows it read it.
+ */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
-  const ended = async (): Promise<boolean> => {
-    const t = (await loadTasks(db, [id])).get(id);
-    return !t || TERMINAL.includes(t.state);
-  };
+  const stage = currentStage();
+  const key = wakeKey.build(id);
+  const park = parkPoint([key]);
+  const beside = parkWith([key]);
+  // Read here, in the run: the end signals call back outside it.
+  const backstop = park ? parkBackoffMs(PARK_LEASED_RECHECK_MS) : 0;
   await new Promise<void>((resolve, reject) => {
-    let busy = false, again = false, done = false;
+    let busy = false, again = false, done = false, queued = false;
+    const finish = (e?: unknown): void => {
+      if (done) return;
+      done = true;
+      off();
+      beside();
+      if (timer) clearInterval(timer);
+      if (e !== undefined) reject(e);
+      else {
+        execution().read.add(id);
+        resolve();
+      }
+    };
+    // Throws ParkedError when the wait parks now.
+    const look = async (): Promise<void> => { await park?.(Date.now() + backstop, { long: queued }); };
     const check = (): void => {
       if (done) return;
       if (busy) { again = true; return; }
       busy = true;
-      void ended().then((yes) => {
+      void (async () => {
+        const t = (await loadTasks(db, [id])).get(id);
+        // A run that parked from another of its waits goes no further, though this task ended.
+        if (!t || TERMINAL.includes(t.state)) return finish(park?.parked() ?? undefined);
+        queued = t.state === "queued";
+        await look();
+      })().then(() => {
         busy = false;
-        if (yes) { done = true; off(); resolve(); }
-        else if (again) { again = false; check(); }
-      }, (e: unknown) => { done = true; off(); reject(e); });
+        if (again) { again = false; check(); }
+      }, (e: unknown) => { busy = false; finish(e); });
     };
     // Subscribed before the first read, so an end between the two is not missed.
     const off = onTaskEnded(db, (ended) => { if (ended === null || ended === id) check(); });
+    // Parkable: looks again on its own, so the wait parks once it ran long enough, or at once when its job stops or parked.
+    const timer = park ? setInterval(() => { if (!busy && !done) void look().catch(finish); }, PARK_LOOK_MS) : null;
+    timer?.unref();
     check();
   });
+  if (stage !== null) await markTaskRead(db, id, stage);
 }
 
 /**
@@ -66,17 +112,32 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
 }
 
 /**
- * Queues a gate build task on the change's tree, in the repo's CI environment as the default branch's latest head defines it
- * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A full build queue is the lint layer's failure, which passes.
+ * A gate build task of input `t` (createTaskOnce): the job's own ended task only when this execution of its run had not asked
+ * before it ended and no one but the stage it runs in read it, so a resumed run reads the result it waited for, while a run that
+ * read a result and asks again for the same input (a flaky failure, a later gate pass) gets a new task, also after a restart.
  */
-async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader): Promise<number> {
+export async function gateTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>): Promise<number> {
+  const e = execution();
+  return (await createTaskOnce(db, t, passed, { endedBefore: e.began, read: e.read, stage: currentStage() })).id;
+}
+
+/**
+ * Queues a gate build task on the change's tree (with `base`, on the pod's base alone), in the repo's CI environment as the default branch's latest head defines it
+ * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A task of the same input that is open, or that finished
+ * and `passed` (the step's own read) reads as a clear pass, is used instead (createTaskOnce): a run that starts again after a
+ * restart waits for the task it queued before rather than queueing behind the whole build queue again. So is the job's own task
+ * that ended before this execution first asked and that it has not read: the task a resumed run parked or was stopped on. A full
+ * build queue is the lint layer's failure, which passes.
+ */
+async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string, passed: (id: number) => Promise<boolean>, o: { base?: boolean } = {}): Promise<number> {
   const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
-  const patch = await patchOf(tree, input);
+  // `base`: the pod's base as it is, without the change (what the change is compared with).
+  const patch = o.base ? "" : await patchOf(tree, input);
   try {
-    return await createTask(db, {
-      step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: ["rust-stable"] },
+    return await gateTaskOnce(db, {
+      step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
-    });
+    }, passed);
   } catch (e) {
     if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", e.message, { cause: e });
     throw e;
@@ -85,25 +146,33 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
 
 type BuildPlan = NonNullable<ReturnType<typeof lintPlan>>;
 
-/** Fetch, build and test of the whole workspace: what CI would run, in the repo's CI environment. */
-const buildTestPlan = (): BuildPlan => rustPlan({ cargoArgs: ["--workspace"] });
-
-/**
- * The manifest of the one build AutoCraft knows how to run (buildTestPlan): a tree without it at the root has no build and test
- * of AutoCraft's, so in a repo with no CI it has no check at all.
- */
-const BUILD_MANIFEST = "Cargo.toml";
-
-/** Whether `commit` in AutoCraft's clone has the build AutoCraft runs. */
-export async function hasKnownBuild(tree: TreeReader, commit: string): Promise<boolean> {
-  return (await tree.git(["cat-file", "-e", `${commit}:${BUILD_MANIFEST}`])).code === 0;
+/** An artifact's JSON object, or null when it is missing or not one: a licence task that finished is reused only when its list reads. */
+function parsed(text: string | null): object | null {
+  if (text === null) return null;
+  try {
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" ? v : null;
+  } catch {
+    return null;
+  }
 }
 
-/** Whether a commit has the build AutoCraft runs, from GitHub; null when GitHub could not be read now. */
-export type KnownBuildRead = (repo: string, head: string) => Promise<boolean | null>;
+/** The Rust lint and licence steps run in the repo's toolchain when it is a Rust one, else in the default Rust toolchain. */
+const rustToolchainOf = (c: ToolchainChoice): string => (isRustToolchain(c.toolchain) ? c.toolchain : DEFAULT_TOOLCHAIN);
 
-export const readKnownBuild: KnownBuildRead = async (repo, head) => {
-  const r = await gh(["api", `repos/${slugOf(repo)}/contents/${BUILD_MANIFEST}?ref=${head}`, "--jq", ".type"]);
+/**
+ * Whether `commit` in AutoCraft's clone has the build AutoCraft runs in `toolchain` (buildTestPlanOf): a tree without its manifest
+ * at the root has no build and test of AutoCraft's, so in a repo with no CI it has no check at all.
+ */
+export async function hasKnownBuild(tree: TreeReader, commit: string, toolchain: string): Promise<boolean> {
+  return (await tree.git(["cat-file", "-e", `${commit}:${buildManifestOf(toolchain)}`])).code === 0;
+}
+
+/** Whether a commit has `manifest` (buildManifestOf) at its root, from GitHub; null when GitHub could not be read now. */
+export type KnownBuildRead = (repo: string, head: string, manifest: string) => Promise<boolean | null>;
+
+export const readKnownBuild: KnownBuildRead = async (repo, head, manifest) => {
+  const r = await gh(["api", `repos/${slugOf(repo)}/contents/${manifest}?ref=${head}`, "--jq", ".type"]);
   if (r.code === 0) return r.out.trim() === "file";
   return /\b404\b|Not Found/i.test(r.err) ? false : null;
 };
@@ -118,10 +187,11 @@ export async function queueBuildCheck(db: Db, item: ItemKey, head: string): Prom
   if (open) return open.id;
   const main = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha;
   if (!main) throw new InfraError("github", `the default branch head of ${item.repo} is not read yet`);
+  const tc = await repoToolchain(db, item.repo);
   try {
     return await createTask(db, {
-      step: BUILD_CHECK_STEP, repo: item.repo, number: item.number, headSha: head, baseSha: main, requires: { os: "linux", toolchains: ["rust-stable"] },
-      warm: { key: warmKeyOf(item.repo), role: "use" }, plan: buildTestPlan(),
+      step: BUILD_CHECK_STEP, repo: item.repo, number: item.number, headSha: head, baseSha: main, requires: { os: "linux", toolchains: [tc.toolchain] },
+      warm: { key: warmKeyOf(item.repo), role: "use" }, plan: buildTestPlanOf(tc),
     });
   } catch (e) {
     if (e instanceof BuildError && e.status === 429) throw new InfraError("pod", e.message, { cause: e });
@@ -131,8 +201,9 @@ export async function queueBuildCheck(db: Db, item: ItemKey, head: string): Prom
 
 /**
  * How a build-and-test task ended. `lost`: it could not run its steps (no step ran, a step ran out of memory, a dependency fetch
- * the tree did not break), the layer's failure; `failed`: a build or test step failed or timed out, or cargo refused a stale lock
- * file, with the step's log tail when `tail` is asked for.
+ * the tree did not break), the layer's failure; `failed`: a build or test step failed or timed out, cargo or pnpm refused a stale
+ * lock file, or the fetch's source check refused a package source (sourceRefused), with the step's log tail when `tail` is asked
+ * for, and always for the fetch step.
  */
 export type BuildTestRead = { kind: "pending" } | { kind: "lost"; layer: InfraLayer; reason: string } | { kind: "passed" } | { kind: "failed"; step: string; tail: string | null };
 
@@ -144,12 +215,64 @@ export async function readBuildTest(db: Db, t: TaskRecord, o: { tail?: boolean }
   if (oom) return { kind: "lost", layer: "pod", reason: `build task ${t.id}: the ${oom.step} step ran out of memory` };
   const bad = t.results.find((r) => r.exitCode !== 0 || r.timedOut);
   if (!bad) return { kind: "lost", layer: "pod", reason: `build task ${t.id} ${t.state} outside its steps${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}` };
-  const tail = bad.step === FETCH_STEP || o.tail ? await stepTail(db, t.id, bad.step) : null;
-  if (bad.step === FETCH_STEP && !LOCKED_REFUSAL.test(tail ?? "")) {
+  const fetch = bad.step === FETCH_STEP;
+  const tail = fetch || o.tail ? await stepTail(db, t.id, bad.step) : null;
+  if (fetch && !LOCKED_REFUSAL.test(tail ?? "") && !sourceRefused(bad.exitCode, tail ?? "")) {
     const last = (tail ?? "").split("\n").filter((l) => l.trim()).slice(-3).join(" / ").slice(0, 300);
     return { kind: "lost", layer: "network", reason: `build task ${t.id}: the dependency fetch failed${last ? `: ${last}` : ""}` };
   }
-  return { kind: "failed", step: bad.step, tail: o.tail ? tail : null };
+  return { kind: "failed", step: bad.step, tail: o.tail || fetch ? tail : null };
+}
+
+/**
+ * Whether a fetch step ended because its source check (SOURCE_CHECK_JS) refused a package source or setting: it exits
+ * LOCK_SOURCE_EXIT with its SOURCE_REFUSED lines last, so they are in the step's tail. The exit code alone could be cargo's.
+ */
+export const sourceRefused = (exitCode: number | null, tail: string): boolean => exitCode === LOCK_SOURCE_EXIT && tail.includes(`${SOURCE_REFUSED}\t`);
+
+/** A source or setting the fetch's source check refused: the file (from the repository root), the value and why. */
+export type RefusedSource = { file: string; value: string; why: string };
+
+/** The refusals a fetch's log names (SOURCE_REFUSED lines). */
+export function refusedSources(log: string): RefusedSource[] {
+  return log.split("\n").filter((l) => l.startsWith(`${SOURCE_REFUSED}\t`)).map((l) => {
+    const [, file = "", value = "", why = ""] = l.split("\t");
+    return { file, value, why };
+  });
+}
+
+/** A gate step found what only a person can change: the gate ends the try with this `cannot` instead of a problem the session could fix. */
+export class GateCannot extends Error {
+  readonly cannot: CannotBlock;
+  constructor(cannot: CannotBlock) {
+    super(cannot.detail);
+    this.cannot = cannot;
+  }
+}
+
+/**
+ * A fetch the source check refused, judged against the pod's base: a source or setting the base does not have (by its file's
+ * text there; a file the check could not read, by the file being the same) is the change's, a problem that names each of them
+ * and goes back to the session. When the base has every one, the repository cannot be built in AutoCraft that way at all,
+ * which no session can fix: GateCannot with rule `package-sources`, naming them.
+ */
+export async function judgeSourceRefusal(tree: TreeReader, input: GateInput, log: string, step: "lint" | "dependencies"): Promise<GateProblem[]> {
+  const refused = refusedSources(log);
+  const at = async (sha: string, path: string): Promise<string | null> => {
+    const r = await tree.file(sha, path);
+    return r.ok ? r.content : null;
+  };
+  const line = (r: RefusedSource): string => `${r.file}: ${r.value ? `${r.value}: ` : ""}${r.why}`;
+  const base = podBaseOf(input);
+  const fresh: RefusedSource[] = [];
+  for (const r of refused) {
+    const was = await at(base, r.file);
+    if (was === null || !(r.value ? was.includes(r.value) : was === await at(input.commit, r.file))) fresh.push(r);
+  }
+  const allowed = "AutoCraft fetches packages only from the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and paths inside the repository, and with no pnpm-workspace.yaml setting for registries, proxies, TLS, another lockfile, config dependencies or a pnpmfile";
+  if (!refused.length) return [{ step, code: "package-source", detail: `The package fetch was refused before it ran. ${allowed}:\n${log.trim().split("\n").slice(-10).join("\n") || "(no output)"}`.slice(0, 6000) }];
+  if (fresh.length) return [{ step, code: "package-source", path: fresh[0]!.file, detail: `The change names package sources or settings AutoCraft does not fetch with. ${allowed}:\n${fresh.map(line).join("\n")}`.slice(0, 6000) }];
+  throw new GateCannot({ rule: "package-sources", detail: `the default branch already names package sources or settings AutoCraft does not fetch with, so AutoCraft cannot install this repository's packages (${refused.map(line).join("; ")})`.slice(0, 1000) });
 }
 
 async function stepTail(db: Db, id: number, step: string): Promise<string> {
@@ -171,8 +294,14 @@ export async function buildTestLog(db: Db, id: number, maxBytes: number): Promis
  * A changed tree without the build AutoCraft runs has nothing to build.
  */
 export async function buildTestOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
-  if (!(await hasKnownBuild(tree, input.commit))) return [];
-  const id = await queue(db, input, BUILD_CHECK_STEP, buildTestPlan(), tree);
+  const tc = await repoToolchain(db, input.repo);
+  if (!(await hasKnownBuild(tree, input.commit, tc.toolchain))) return [];
+  // A Node repo's lint scripts are the lint step's (nodeLintOnPod), which compares them with the base.
+  const plan = isNodeToolchain(tc.toolchain) ? nodePlan(tc.scripts.filter((s) => !(NODE_LINT_SCRIPTS as readonly string[]).includes(s))) : buildTestPlanOf(tc);
+  const id = await queue(db, input, BUILD_CHECK_STEP, plan, tree, tc.toolchain, async (id) => {
+    const t = (await loadTasks(db, [id])).get(id);
+    return !!t && (await readBuildTest(db, t)).kind === "passed";
+  });
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t) throw new InfraError("pod", `build task ${id} is gone`);
@@ -180,6 +309,7 @@ export async function buildTestOnPod(db: Db, input: GateInput, tree: TreeReader)
   if (r.kind === "pending") throw new InfraError("pod", `build task ${id} ended without a result`);
   if (r.kind === "lost") throw new InfraError(r.layer, r.reason);
   if (r.kind === "passed") return [];
+  if (r.step === FETCH_STEP && sourceRefused(t.results.find((x) => x.step === FETCH_STEP)?.exitCode ?? null, r.tail ?? "")) return await judgeSourceRefusal(tree, input, r.tail ?? "", "lint");
   return [{ step: "lint", code: "build-test", detail: `The repo has no CI, so AutoCraft builds and tests every push: the ${r.step} step failed on the changed tree:\n${r.tail || "(no output)"}`.slice(0, 6000) }];
 }
 
@@ -198,13 +328,18 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
  * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
- * is the lint layer's failure.
+ * is the lint layer's failure. A Node repo runs its check and lint scripts instead (nodeLintOnPod).
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
+  const tc = await repoToolchain(db, input.repo);
+  if (isNodeToolchain(tc.toolchain)) return await nodeLintOnPod(db, input, tree, tc);
   const own = input.diff.map((f) => f.patch).join("");
   const plan = lintPlan(changedRsFiles(own));
   if (!plan) return [];
-  const id = await queue(db, input, LINT_STEP, plan, tree);
+  const id = await queue(db, input, LINT_STEP, plan, tree, rustToolchainOf(tc), async (id) => {
+    const r = await readLint(db, id, { against: own });
+    return r.kind === "result" && !r.formatDiff && !r.findings.length;
+  });
   await awaitBuildTask(db, id);
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
@@ -218,6 +353,110 @@ export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Pro
   return out;
 }
 
+/**
+ * Step 4 in a Node repo: the `check` and `lint` scripts of the default branch's package.json (NODE_LINT_SCRIPTS, those it
+ * defines), each run to its end after the fetch and the offline install (nodeLintPlan), on the changed tree and, in a second
+ * task queued with it, on the pod's base. Red main means no new failures: a script that fails on the changed tree is a
+ * `lint-script` problem when it passes on the base (or the base could not run it), and when it fails on the base too only for
+ * the error lines the base does not have (tsc's `file(line,col): error`, ESLint's `file:line`), counted per file and message
+ * so moved lines are not new. A refused fetch is judged by judgeSourceRefusal. A repo with neither script has no lint step;
+ * a task that could not run is its layer's failure.
+ */
+async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: ToolchainChoice): Promise<GateProblem[]> {
+  const scripts = tc.scripts.filter((s) => (NODE_LINT_SCRIPTS as readonly string[]).includes(s));
+  if (!scripts.length) return [];
+  const plan = nodeLintPlan(scripts);
+  const passed = async (id: number): Promise<boolean> => {
+    const r = await lintRun(db, id, scripts);
+    return r.kind === "ran" && [...r.scripts.values()].every((x) => x.code === 0);
+  };
+  const [changed, base] = await Promise.all([queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed), queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed, { base: true })]);
+  await awaitBuildTask(db, changed);
+  const now = await lintRun(db, changed, scripts);
+  const failing = now.kind === "ran" ? [...now.scripts].filter(([, r]) => r.code !== 0) : [];
+  if (now.kind !== "ran" || !failing.length) await cancelTasks(db, { ids: [base] }, "core").catch(() => []);
+  if (now.kind === "lost") throw new InfraError(now.layer === "network" ? "network" : "lint", now.reason);
+  if (now.kind === "failed") {
+    if (now.step === FETCH_STEP && sourceRefused(now.exitCode, now.tail)) return await judgeSourceRefusal(tree, input, now.tail, "lint");
+    const what = now.step === FETCH_STEP ? "the package fetch (pnpm fetch --frozen-lockfile)" : "the offline install (pnpm install --offline --frozen-lockfile)";
+    return [{ step: "lint", code: "lint-script", detail: `${what} failed on the changed tree:\n${now.tail || "(no output)"}`.slice(0, 6000) }];
+  }
+  if (!failing.length) return [];
+  await awaitBuildTask(db, base);
+  const was = await lintRun(db, base, scripts);
+  if (was.kind === "lost") throw new InfraError(was.layer === "network" ? "network" : "lint", `the base's ${was.reason}`);
+  const out: GateProblem[] = [];
+  for (const [s, r] of failing) {
+    const b = was.kind === "ran" ? was.scripts.get(s) : undefined;
+    if (!b || b.code === 0) {
+      const why = b ? "it passes on the base" : "the base could not run it to compare";
+      out.push({ step: "lint", code: "lint-script", detail: `pnpm run ${s} failed on the changed tree (${why}):\n${tailOf(r.log) || "(no output)"}`.slice(0, 6000) });
+      continue;
+    }
+    const fresh = newErrors(errorLines(r.log), errorLines(b.log));
+    if (fresh.length) out.push({ step: "lint", code: "lint-script", detail: `pnpm run ${s} fails on the base too; these errors are new on the changed tree:\n${fresh.join("\n")}`.slice(0, 6000) });
+  }
+  return out;
+}
+
+const tailOf = (log: string): string => log.slice(-STEP_TAIL_BYTES).trim();
+
+/** A Node lint task's end: each script's exit code and output, or the step that failed before them, or why it did not run. */
+type LintRun = { kind: "ran"; scripts: Map<string, { code: number; log: string }> } | { kind: "failed"; step: string; exitCode: number | null; tail: string } | { kind: "lost"; layer: InfraLayer; reason: string };
+
+async function lintRun(db: Db, id: number, scripts: string[]): Promise<LintRun> {
+  const t = (await loadTasks(db, [id])).get(id);
+  if (!t) return { kind: "lost", layer: "lint", reason: `lint task ${id} is gone` };
+  const r = await readBuildTest(db, t, { tail: true });
+  if (r.kind === "pending") return { kind: "lost", layer: "lint", reason: `lint task ${id} ended without a result` };
+  if (r.kind === "lost") return r;
+  if (r.kind === "failed") return { kind: "failed", step: r.step, exitCode: t.results.find((x) => x.step === r.step)?.exitCode ?? null, tail: r.tail ?? "" };
+  const out = new Map<string, { code: number; log: string }>();
+  for (const s of scripts) {
+    const code = (await artifactText(db, id, nodeLintCode(s)))?.trim() ?? "";
+    if (!/^\d+$/.test(code)) return { kind: "lost", layer: "lint", reason: `lint task ${id} returned no exit code for pnpm run ${s}` };
+    out.set(s, { code: Number(code), log: (await artifactText(db, id, nodeLintLog(s))) ?? "" });
+  }
+  return { kind: "ran", scripts: out };
+}
+
+const TSC_ERROR = /([^\s()]+)\((\d+),(\d+)\): error (TS\d+): (.*)$/;
+const ESLINT_UNIX = /^([^\s:]+):(\d+):(\d+): (.*)$/;
+const ESLINT_ROW = /^\s+(\d+):(\d+)\s+error\s+(.*?)(?:\s{2,}(\S+))?\s*$/;
+const ESLINT_FILE = /^\S.*\.(?:[cm]?[jt]sx?|vue|svelte|astro|json|md)$/;
+
+/**
+ * The error lines of a lint script's output, each with a key that holds its file and message but not its line, so the same
+ * error moved by the change matches: tsc's `file(line,col): error TSn: message`, ESLint's unix `file:line:col: message` and its
+ * default form (a file line, then `line:col  error  message  rule` rows).
+ */
+export function errorLines(log: string): { key: string; line: string }[] {
+  const out: { key: string; line: string }[] = [];
+  let file = "";
+  for (const raw of log.split("\n")) {
+    const l = raw.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+$/, "");
+    const ts = TSC_ERROR.exec(l);
+    if (ts) { out.push({ key: `${ts[1]}\0${ts[4]}\0${ts[5]}`, line: l.trim() }); continue; }
+    const unix = ESLINT_UNIX.exec(l);
+    if (unix) { out.push({ key: `${unix[1]}\0${unix[4]}`, line: l }); continue; }
+    if (ESLINT_FILE.test(l)) { file = l.trim(); continue; }
+    const row = ESLINT_ROW.exec(l);
+    if (row && file) out.push({ key: `${file}\0${row[3]}\0${row[4] ?? ""}`, line: `${file}:${row[1]}:${row[2]} ${row[3]}${row[4] ? ` ${row[4]}` : ""}` });
+  }
+  return out;
+}
+
+/** The lines of `now` the base's lines do not account for, each base line accounting for one of the same key. */
+export function newErrors(now: { key: string; line: string }[], was: { key: string; line: string }[]): string[] {
+  const left = new Map<string, number>();
+  for (const w of was) left.set(w.key, (left.get(w.key) ?? 0) + 1);
+  return now.filter((n) => {
+    const k = left.get(n.key) ?? 0;
+    if (k > 0) { left.set(n.key, k - 1); return false; }
+    return true;
+  }).map((n) => n.line);
+}
+
 type Package = { name?: unknown; license?: unknown };
 
 /**
@@ -227,7 +466,7 @@ type Package = { name?: unknown; license?: unknown };
  */
 export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
   const plan = [{ name: "metadata", cmd: ["sh", "-c", METADATA_SCRIPT], network: "fetch" as const, timeoutSec: 900, artifacts: [METADATA_ARTIFACT, METADATA_ERR_ARTIFACT] }];
-  const id = await queue(db, input, LICENCES_STEP, plan, tree);
+  const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)), async (id) => parsed(await artifactText(db, id, METADATA_ARTIFACT)) !== null);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);
@@ -246,6 +485,62 @@ export async function licencesOnPod(db: Db, input: GateInput, crates: string[], 
   for (const crate of crates) {
     const found = packages.filter((p) => p.name === crate).map((p) => (typeof p.license === "string" && p.license.trim() ? p.license.trim() : null));
     out.set(crate, found.find((l) => l === null || !allowed(l)) ?? found[0] ?? null);
+  }
+  return out;
+}
+
+/**
+ * Step 3's licence lookup in a Node repo: the change's pnpm-lock.yaml files fetched and installed offline (scripts off) on a
+ * fresh build pod, each in its own directory, and each package's licence (an SPDX expression) from its package.json, by name;
+ * null for a package that names none. An optional dependency the install left out on linux (one for another platform) is read
+ * from pnpm's metadata cache, else skipped with a note in the step's output and left out of the map. Of one name in several
+ * importers the first licence not on the allowed list counts (`allowed`). A fetch that failed for the registry or the network
+ * is the network layer's failure; a fetch the source check refused is judged by judgeSourceRefusal; `failed` when the
+ * lockfile could not be installed or a package is not in node_modules after the install: a problem of the change.
+ */
+export async function npmLicencesOnPod(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+  const tc = await repoToolchain(db, input.repo);
+  if (!isNodeToolchain(tc.toolchain)) return { failed: `the change adds npm packages, but ${input.repo} builds in ${tc.toolchain}, so their licences could not be read` };
+  const id = await queue(db, input, LICENCES_STEP, nodeLicencePlan(packages), tree, tc.toolchain, async (id) => {
+    const v = parsed(await artifactText(db, id, NODE_LICENCES_ARTIFACT)) as { licences?: Record<string, unknown>; skipped?: Record<string, unknown> } | null;
+    return !!v && packages.every((p) => Object.hasOwn(v.skipped ?? {}, licenceKey(p)) || Object.hasOwn(v.licences ?? {}, licenceKey(p)));
+  });
+  await awaitBuildTask(db, id);
+  const t = (await loadTasks(db, [id])).get(id);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);
+  const fetch = t.results.find((r) => r.step === FETCH_STEP && r.exitCode !== 0);
+  if (fetch) {
+    const tail = await stepTail(db, id, FETCH_STEP);
+    if (sourceRefused(fetch.exitCode, tail)) {
+      const problems = await judgeSourceRefusal(tree, input, tail, "dependencies");
+      return { failed: problems.map((p) => p.detail).join("\n") };
+    }
+    if (!LOCKED_REFUSAL.test(tail)) throw new InfraError("network", `licence task ${id}: the package fetch failed: ${tail.split("\n").filter((l) => l.trim()).slice(-3).join(" / ").slice(0, 300) || "no output"}`);
+    return { failed: `pnpm could not fetch the dependencies: ${tail.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}` };
+  }
+  const text = t.state === "done" ? await artifactText(db, id, NODE_LICENCES_ARTIFACT) : null;
+  if (text === null) {
+    const err = (await artifactText(db, id, NODE_LICENCES_ERR_ARTIFACT)) ?? t.summary ?? "";
+    return { failed: `pnpm could not install the dependencies: ${err.trim().split("\n").slice(-3).join(" / ").slice(0, 400) || "no output"}` };
+  }
+  let found: Record<string, string | null>, skipped: Record<string, string>;
+  try {
+    const v = JSON.parse(text) as { licences?: Record<string, string | null>; skipped?: Record<string, string> };
+    found = v.licences ?? {};
+    skipped = v.skipped ?? {};
+  } catch {
+    throw new InfraError("lint", `licence task ${id} returned output that is not a licence list`);
+  }
+  const checked = packages.filter((p) => !Object.hasOwn(skipped, licenceKey(p)));
+  const missing = checked.filter((p) => !Object.hasOwn(found, licenceKey(p)));
+  if (missing.length) return { failed: `${missing.map((p) => p.name).join(", ")} ${missing.length === 1 ? "is" : "are"} not in node_modules after the install, so the licence could not be read` };
+  const out = new Map<string, string | null>();
+  for (const name of new Set(checked.map((p) => p.name))) {
+    const ls = checked.filter((p) => p.name === name).map((p) => {
+      const l = found[licenceKey(p)];
+      return typeof l === "string" && l.trim() ? l.trim() : null;
+    });
+    out.set(name, ls.find((l) => l === null || !allowed(l)) ?? ls[0] ?? null);
   }
   return out;
 }

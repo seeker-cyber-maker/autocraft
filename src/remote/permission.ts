@@ -6,6 +6,7 @@ import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import type { Db } from "../db/index.ts";
 import { loadPermissions, permKey, PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../data/access/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 export const APP_PERMISSION_TTL = 60_000;
 
@@ -32,7 +33,7 @@ export function appPermission(db: Db, login: string, repo: string, deps: Permiss
   if (hit && now() - hit.at < APP_PERMISSION_TTL) return Promise.resolve(hit.value);
   let p = inflight.get(key);
   if (!p) {
-    p = lookup(db, login, repo, deps).then((value) => {
+    p = outsideJob(() => lookup(db, login, repo, deps)).then((value) => {
       // An error is not kept: the next claim asks again.
       if (value.kind !== "error") cache.set(key, { at: now(), value });
       return value;

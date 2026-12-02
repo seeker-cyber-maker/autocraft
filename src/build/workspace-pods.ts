@@ -2,11 +2,12 @@
 // Pod Security `restricted` with nothing added, no credentials and no network (craft.build/network=none). The source
 // arrives over exec stdin; the helper `ws` (deploy/container/ws) is copied from the AutoCraft image by an init container.
 // The labels are not the build tasks': the build launcher's orphan sweep deletes every autocraft-build pod it does not own.
-import { mirrorParts, POD_UID, type KubeSettings } from "./pods.ts";
+import { mirrorParts, POD_UID, preferWorkers, type KubeSettings } from "./pods.ts";
 import { toolchainIdParts, warmCopyParts, warmNodeVolume, warmVerifyVolume, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 import { WS_IMAGE_PATH, WS_POD_PATH } from "./workspace.ts";
 import { ciStepEnv, LAYOUT_SH, workspaceEnvHash, type WorkspacePrepared } from "./workspace-layout.ts";
+import { isNodeToolchain, nodeFetchScript, nodeWorkspaceEnv, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
 
 export const WORKSPACE_APP = "autocraft-workspace";
 export const WS_CONTAINER = "workspace";
@@ -83,7 +84,8 @@ export function workspacePvcSpec(s: KubeSettings, envId: string, id: number, nam
 /** A layout-2 pod: the checkout path, the gate's inputs and the warm version it copies first (the target is always on the volume). */
 export type WorkspaceCiLayout = { checkout: string; prepared: WorkspacePrepared; copy: WarmUse | null };
 
-export type WorkspacePodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; limits: WorkspaceLimits; pod?: string; pvc?: string; ci?: WorkspaceCiLayout };
+/** `toolchain`: the one the workspace was made with (workspaces.toolchain); a Node one adds the pnpm settings (nodeWorkspaceEnv). */
+export type WorkspacePodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; limits: WorkspaceLimits; pod?: string; pvc?: string; ci?: WorkspaceCiLayout };
 
 /** Layout 2's mounts of the workspace volume at the CI paths, beside /work. */
 const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
@@ -93,12 +95,13 @@ const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
   ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => ({ name: "work", mountPath: x.mount, subPath: `ext/${x.repo}`, readOnly: true })),
 ] : []);
 
-const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined): Record<string, string> => (ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch));
+const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined, toolchain: string): Record<string, string> =>
+  ({ ...(ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch)), ...(isNodeToolchain(toolchain) ? nodeWorkspaceEnv() : {}) });
 
 export function workspacePodSpec(c: WorkspacePodCtx) {
   const { s, ci } = c;
   const target = ci ? { name: "work", subPath: "cargo-target" } : null;
-  const env = podEnv(s, ci);
+  const env = podEnv(s, ci, c.toolchain);
   const helper = {
     name: COPY_CONTAINER, image: c.appImage, imagePullPolicy: "IfNotPresent",
     command: ["cp", WS_IMAGE_PATH, WS_POD_PATH],
@@ -140,14 +143,14 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
       // A parked workspace's next pod lands on its volume's node by itself: local-path pins the volume there. A pod that
       // copies a warm version mounts that node's warm claim, which pins it to that node.
-      affinity: {
+      affinity: preferWorkers({
         podAntiAffinity: {
           preferredDuringSchedulingIgnoredDuringExecution: [{
             weight: 50,
             podAffinityTerm: { labelSelector: { matchLabels: { "app.kubernetes.io/name": WORKSPACE_APP } }, topologyKey: "kubernetes.io/hostname" },
           }],
         },
-      },
+      }),
       volumes: [
         { name: "work", persistentVolumeClaim: { claimName: c.pvc ?? workspaceName(c.id) } },
         { name: "ws-bin", emptyDir: { sizeLimit: "16Mi" } },
@@ -195,6 +198,27 @@ export const FETCH_KEEP_MS = FETCH_START_MS + FETCH_DEADLINE_SEC * 1000 + 60_000
 export const FETCH_LOG_TAIL = 16 * 1024;
 export const FETCH_LABEL = "craft.build/workspace-fetch";
 
+/** The Node fetch pod's exit code when the tree could not be copied to its /tmp (NODE_FETCH_SH). */
+export const NODE_COPY_EXIT = 5;
+
+/**
+ * A Node workspace's fetch (nodeFetchScript), `$1` the directory, `$2` the script and `$3` its virtual store: the tree without node_modules and .git
+ * is copied to the pod's own /tmp and fetched there, so the pnpmfile's removal never touches the session's tree, and the
+ * store and cache on the volume (WORKSPACE_PNPM_DIRS) get the packages. With `$4` = resolve the script first resolves
+ * pnpm-lock.yaml, and on success that file replaces the tree's (removed first, so a symbolic link there is not followed).
+ * Prints the end of pnpm's output and exits with its code (124: the time limit; NODE_COPY_EXIT: the tree was not copied).
+ */
+export const NODE_FETCH_SH = `rm -rf /tmp/src "$3" && mkdir /tmp/src || exit ${NODE_COPY_EXIT}
+tar -C "$1" -c --exclude=node_modules --exclude=.git . | tar -C /tmp/src -x || exit ${NODE_COPY_EXIT}
+timeout -k 10 ${FETCH_LIMIT_SEC} sh -c "$2" >/tmp/fetch.log 2>&1
+rc=$?
+rm -rf "$3"
+if [ $rc -eq 0 ] && [ "$4" = resolve ]; then rm -f "$1/pnpm-lock.yaml" && cp /tmp/src/pnpm-lock.yaml "$1/pnpm-lock.yaml" || rc=3; fi
+tail -c ${FETCH_LOG_TAIL} /tmp/fetch.log
+exit $rc`;
+/** Where a Node workspace's fetch links its packages: on the volume beside the store, so they are hard links, not copies in /tmp; removed after the fetch. */
+const NODE_FETCH_VIRTUAL_STORE = "/work/pnpm/fetch-links";
+
 /** `$1` is the directory to fetch in. Prints the end of cargo's output and exits with cargo's code (124: the time limit). */
 export const FETCH_SH = `cd "$1" || exit 2
 timeout -k 10 ${FETCH_LIMIT_SEC} cargo fetch >/tmp/fetch.log 2>&1
@@ -220,48 +244,64 @@ export function fetchPodKept(p: { metadata: { name: string; labels?: Record<stri
   return !!w?.pod && p.metadata.name.startsWith(`${w.pod}-fetch-`) && now - created < FETCH_KEEP_MS;
 }
 
-/** `command`: what the pod runs, `fetchCommand` (cargo fetch) or the upstream clones' script (src/task/upstreams.ts). */
-export type FetchPodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; name: string; pvc: string; ci?: WorkspaceCiLayout; command: string[] };
+/**
+ * `command`: what the pod runs, `fetchCommand` (cargo fetch), `nodeFetchCommand` or the upstream clones' script (src/task/upstreams.ts).
+ * `network`: `mirror` (the default) reaches the crate mirror only; `fetch` is a build task's fetch class, the public package
+ * registries, for nodeFetchCommand alone, whose fetch runs no repository code.
+ */
+export type FetchPodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; name: string; pvc: string; ci?: WorkspaceCiLayout; command: string[]; network?: "mirror" | "fetch" };
 
 /** The fetch pod's command that runs `cargo fetch` in `dir`, a path in the workspace. */
 export const fetchCommand = (dir: string): string[] => ["/bin/sh", "-c", FETCH_SH, "fetch", dir];
 
 /**
- * A short-lived pod with network `mirror` on the workspace's volume, at the workspace's paths and env (without
+ * The fetch pod's command that fetches the packages of the Node tree at `dir`, a path in the workspace (NODE_FETCH_SH);
+ * `resolve`: pnpm-lock.yaml is resolved again first and written back to the tree.
+ */
+export const nodeFetchCommand = (dir: string, resolve = false): string[] =>
+  ["/bin/sh", "-c", NODE_FETCH_SH, "fetch", dir, nodeFetchScript("/tmp/src", WORKSPACE_PNPM_DIRS, { virtualStore: NODE_FETCH_VIRTUAL_STORE, resolve }), NODE_FETCH_VIRTUAL_STORE, resolve ? "resolve" : ""];
+
+/**
+ * A short-lived pod with network `mirror` (or `fetch`, FetchPodCtx) on the workspace's volume, at the workspace's paths and env (without
  * CARGO_NET_OFFLINE and the display, with HOME=/tmp and no global or system git config), that runs `command`. Its mirror parts are a build pod's (mirrorParts):
- * crates.io and GitHub resolve to the crate mirror and nothing else is reachable. The volume is local-path, so the pod runs
+ * crates.io and GitHub resolve to the crate mirror and nothing else is reachable. A `fetch` pod has no mirror parts: the
+ * build namespace's policy for that class lets it reach the public registries. The volume is local-path, so the pod runs
  * on the workspace's node beside its pod.
  */
 export function workspaceFetchPodSpec(c: FetchPodCtx) {
   const { s, ci } = c;
-  const m = mirrorParts(s, c.appImage, "tmp");
-  const { CARGO_NET_OFFLINE: _offline, DISPLAY: _display, XDG_RUNTIME_DIR: _run, VK_ICD_FILENAMES: _vk, WGPU_BACKEND: _wgpu, LP_NUM_THREADS: _lp, ...own } = podEnv(s, ci);
+  const network = c.network ?? "mirror";
+  const m = network === "mirror" ? mirrorParts(s, c.appImage, "tmp") : { volume: null, mount: null, env: {}, wait: [], spec: {} };
+  const { CARGO_NET_OFFLINE: _offline, DISPLAY: _display, XDG_RUNTIME_DIR: _run, VK_ICD_FILENAMES: _vk, WGPU_BACKEND: _wgpu, LP_NUM_THREADS: _lp, ...own } = podEnv(s, ci, c.toolchain);
   // HOME and the global and system git config the session could have written are not read: only the repository's own
   // config is, as in a build pod's mirror step, and the network policy bounds what it can reach.
   const env = { ...own, ...m.env, HOME: "/tmp", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
   return {
     apiVersion: "v1", kind: "Pod",
-    metadata: { name: c.name, namespace: s.namespace, labels: { "app.kubernetes.io/name": WORKSPACE_APP, "craft.build/env": c.envId, [FETCH_LABEL]: String(c.id), "craft.build/network": "mirror" } },
+    metadata: { name: c.name, namespace: s.namespace, labels: { "app.kubernetes.io/name": WORKSPACE_APP, "craft.build/env": c.envId, [FETCH_LABEL]: String(c.id), "craft.build/network": network } },
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: FETCH_DEADLINE_SEC, terminationGracePeriodSeconds: 5,
       priorityClassName: "craft-workspace-shared",
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
+      affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
-      volumes: [{ name: "work", persistentVolumeClaim: { claimName: c.pvc } }, { name: "tmp", emptyDir: { sizeLimit: "2Gi" } }, m.volume],
+      volumes: [{ name: "work", persistentVolumeClaim: { claimName: c.pvc } }, { name: "tmp", emptyDir: { sizeLimit: "2Gi" } }, ...(m.volume ? [m.volume] : [])],
       ...(m.wait.length ? { initContainers: m.wait } : {}),
       containers: [{
         name: FETCH_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
         command: c.command,
         workingDir: "/work",
         env: Object.entries(env).map(([name, value]) => ({ name, value })),
+        // A fetch pod must run on its workspace's node (the volume is node-local), where the workspace pod already holds most CPU;
+        // fetching is network-bound, so a small CPU request lets it schedule there and the limit still allows bursts.
         resources: {
-          requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "256Mi" },
+          requests: { cpu: "50m", memory: "1Gi", "ephemeral-storage": "256Mi" },
           limits: { cpu: "2", memory: "4Gi", "ephemeral-storage": "2Gi" },
         },
         securityContext: SECURITY,
-        volumeMounts: [{ name: "work", mountPath: "/work" }, { name: "tmp", mountPath: "/tmp" }, m.mount, ...ciMounts(ci)],
+        volumeMounts: [{ name: "work", mountPath: "/work" }, { name: "tmp", mountPath: "/tmp" }, ...(m.mount ? [m.mount] : []), ...ciMounts(ci)],
       }],
       ...m.spec,
     },

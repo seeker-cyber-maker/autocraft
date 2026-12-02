@@ -298,3 +298,110 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
   }
   return out;
 }
+
+/** JavaScript and TypeScript sources, whose added lines the gate reads for silenced type checks and lints (nodeSilencing). */
+export const NODE_SOURCE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+/** A comment's start, then a TypeScript directive that switches type checking off for a line or the file. */
+const TS_DIRECTIVE = /\/[/*][/*!\s]*@ts-(ignore|expect-error|nocheck)(?![\w-])/g;
+/** A comment's start, then an ESLint directive that switches rules off; group 1 the rest of the line (its rule list). */
+const ESLINT_DISABLE = /\/[/*][*\s]*(eslint-disable(?:-next-line|-line)?)(?![\w-])([^\n]*)/g;
+/** An inline ESLint configuration comment (`/* eslint rule: "off" *\/`); group 1 its body. */
+const ESLINT_INLINE = /\/\*\s*eslint\s+([^*]*?)\*\//g;
+/** A rule an inline configuration sets to off or to a warning, which no longer fails the lint. */
+const RULE_WEAKENED = /([@\w/-]+)\s*:\s*\[?\s*["']?(?:off|warn|0|1)\b/g;
+const AS_ANY = /\bas\s+any(?![\w$])/g;
+
+/** What one line silences: `text` as it reads, `lints` the names an instruction uses to ask for it, `what` it switches off. */
+type Silence = { text: string; lints: string[]; what: "a lint" | "type checking" };
+
+/** `code`: the line with its comments and string and template text blanked (codeLines), where an `as any` cast counts. */
+function lineSilences(line: string, code: string): Silence[] {
+  const out: Silence[] = [];
+  for (const m of line.matchAll(TS_DIRECTIVE)) out.push({ text: `@ts-${m[1]}`, lints: [`ts-${m[1]}`], what: "type checking" });
+  for (const m of line.matchAll(ESLINT_DISABLE)) {
+    const rules = m[2]!.split("*/")[0]!.split(/\s--\s/)[0]!.split(",").map((r) => r.trim()).filter(Boolean);
+    out.push({ text: `${m[1]}${rules.length ? ` ${rules.join(", ")}` : ""}`, lints: rules.length ? rules : ["eslint-disable"], what: "a lint" });
+  }
+  for (const m of line.matchAll(ESLINT_INLINE)) {
+    const rules = [...m[1]!.matchAll(RULE_WEAKENED)].map((r) => r[1]!);
+    if (rules.length) out.push({ text: `eslint ${rules.join(", ")} off`, lints: rules, what: "a lint" });
+  }
+  const casts = code.match(AS_ANY)?.length ?? 0;
+  for (let i = 0; i < casts; i++) out.push({ text: "as any", lints: ["as any"], what: "type checking" });
+  return out;
+}
+
+/**
+ * The type-check and lint silencing a change to a JavaScript or TypeScript file adds: `@ts-ignore`, `@ts-expect-error` and
+ * `@ts-nocheck` comments, `eslint-disable` comments in every form, inline ESLint configuration that turns a rule off, and
+ * `as any` casts. Only silencing the patch's removed lines do not already have counts: a moved or reindented line is not new.
+ */
+/**
+ * Each line of a JavaScript or TypeScript fragment (a hunk side) with only its code kept: line and block comments, quoted
+ * strings and template text are blanked, a template's `${...}` stays code. A fragment whose first line continues a block
+ * comment (` * ...`) starts inside it.
+ */
+export function codeLines(lines: string[]): string[] {
+  const first = lines.find((l) => l.trim());
+  let mode: "code" | "block" | "tpl" = first !== undefined && /^\s*\*(?!\/)/.test(first) && !first.includes("/*") ? "block" : "code";
+  const outer: number[] = [];
+  let depth = 0;
+  return lines.map((line) => {
+    let out = "";
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i]!, n = line[i + 1];
+      if (mode === "block") {
+        if (c === "*" && n === "/") { mode = "code"; i++; out += " "; }
+        out += " ";
+        continue;
+      }
+      if (mode === "tpl") {
+        if (c === "\\") { i++; out += "  "; continue; }
+        if (c === "`") mode = "code";
+        else if (c === "$" && n === "{") { outer.push(depth); depth = 0; mode = "code"; i++; out += " "; }
+        out += " ";
+        continue;
+      }
+      if (c === "/" && n === "/") break;
+      if (c === "/" && n === "*") { mode = "block"; i++; out += "  "; continue; }
+      if (c === "'" || c === '"') {
+        let j = i + 1;
+        while (j < line.length && line[j] !== c) j += line[j] === "\\" ? 2 : 1;
+        out += " ".repeat(Math.min(j, line.length - 1) - i + 1);
+        i = j;
+        continue;
+      }
+      if (c === "`") { mode = "tpl"; out += " "; continue; }
+      if (c === "{") depth++;
+      else if (c === "}") {
+        if (depth === 0 && outer.length) { depth = outer.pop()!; mode = "tpl"; out += " "; continue; }
+        depth--;
+      }
+      out += c;
+    }
+    return out;
+  });
+}
+
+export function nodeSilencing(patch: string): { line: number; text: string; lints: string[]; what: string }[] {
+  const out: { line: number; text: string; lints: string[]; what: string }[] = [];
+  const removed = new Map<string, number>();
+  const key = (s: Silence) => `${s.text}\0${s.lints.join(",")}`;
+  const sides = hunkSides(patch);
+  for (const h of sides) {
+    const code = codeLines(h.old.map((l) => l.text));
+    h.old.forEach((l, k) => { if (l.changed) for (const s of lineSilences(l.text, code[k]!)) removed.set(key(s), (removed.get(key(s)) ?? 0) + 1); });
+  }
+  for (const h of sides) {
+    const code = codeLines(h.now.map((l) => l.text));
+    for (const [k, l] of h.now.entries()) {
+      if (!l.changed) continue;
+      for (const s of lineSilences(l.text, code[k]!)) {
+        const n = removed.get(key(s)) ?? 0;
+        if (n > 0) { removed.set(key(s), n - 1); continue; }
+        out.push({ line: l.line, text: s.text, lints: s.lints, what: s.what });
+      }
+    }
+  }
+  return out;
+}

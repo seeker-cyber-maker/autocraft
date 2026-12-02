@@ -1,6 +1,6 @@
 // What a simulated world needs beyond test/sim to run the real core steps (src/runner/core-steps.ts): the simulated clock
-// for what the steps stamp, the session's inputs from the simulator instead of GitHub, CI freshness without git (every
-// head's CI counts as fresh, so merges go direct), a red head's failed log as the simulated check names it, writes made as the person through
+// for what the steps stamp, the session's inputs from the simulator instead of GitHub, the merge train over the simulated
+// GitHub, a red head's failed log as the simulated check names it, writes made as the person through
 // the GitHub App, an enabled environment so pods can start, Task Runners that report their status, and stand-ins for the
 // task kinds whose tracks build them.
 import { itemId, type ItemId, type ItemKey } from "../src/item/contract.ts";
@@ -19,10 +19,9 @@ import type { Git } from "../src/github/git.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { addResolution, recordRefusal } from "../src/data/landing/index.ts";
-import { pairKey, sha, SIM_APP, SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
-import { realMerge, type RealMerge } from "./sim/merge-real.ts";
+import { reaches, sha, SIM_APP, SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
+import { trainMerge, type RealMerge, type TrainPassRunner } from "./sim/merge-real.ts";
 import type { HeadRead } from "../src/mainci/no-new.ts";
-import type { FreshnessRead } from "../src/merge/fresh.ts";
 
 /**
  * Stand-ins for the task kinds: each seeds at the item's head (an issue at the default branch), and its end is the
@@ -37,7 +36,7 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
     seed: kind === "ci-fix" ? KINDS["ci-fix"].seed : (task) => ({ at: task.headAtStart ? "head" : "default-head", ref: null }),
     prompt: () => kind,
     scopeSentence: () => null,
-    end: (task, r): RunEnd => {
+    end: kind === "plan" ? KINDS.plan.end : (task, r): RunEnd => {
       if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: r.summary, ...(r.cannot ? { cannot: r.cannot } : {}) };
       const pr = kind === "implement" && r.outcome === "pushed" ? opened.get(itemId(task.item)) : undefined;
       const fixed = kind === "fix" && r.outcome === "pushed" ? task.trigger.parts : undefined;
@@ -146,30 +145,14 @@ function simHeadRead(world: Sim): HeadRead {
   };
 }
 
-/**
- * The simulated world's own reason a head's green CI is stale: the default branch moved in what the PR touches (so it may now
- * fail merged with it) after the head's CI started, or a PR whose combination with it fails landed after that.
- */
-export function worldFreshness(world: Sim): FreshnessRead {
-  return async (repo, number, head) => {
-    const it = world.state.items.get(itemId({ repo, number }));
-    if (!it) return { fresh: true };
-    if (it.mergeOnly && it.ci.get(head)?.state === "green") return { fresh: false, why: "the default branch moved in what it touches" };
-    const since = Date.parse(it.heads.find((h) => h.sha === head)?.at ?? "");
-    if (it.touchedAt !== null && since < it.touchedAt) return { fresh: false, why: "the default branch moved in what it touches" };
-    for (const [id, at] of world.state.repos.get(repo)?.landed ?? []) {
-      if (at > since && world.state.semantic.has(pairKey(id, itemId(it.key)))) return { fresh: false, why: `${id} landed on the default branch after its CI started` };
-    }
-    return { fresh: true };
-  };
-}
 
 /**
  * `freshness` adds a rule to the world's own (the simulated day's stale CI); without both every head's CI is fresh. `realMerge`
  * runs the real merge mechanics (src/merge) over the simulated GitHub instead of the simulator's stand-in merge queue.
  * `forkWorkflows` makes every fork PR's branch one that cannot take the default branch (its update and conflict push nothing).
+ * `train` runs the merge train (src/merge/train) over the simulated GitHub instead (`trainPass` replaces its pass, for tests).
  */
-export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; realMerge?: boolean; forkWorkflows?: boolean } = {}): Promise<RealMerge | null> {
+export async function coreSimDeps(world: Sim, o: { realMerge?: boolean; forkWorkflows?: boolean; train?: boolean; trainPass?: TrainPassRunner } = {}): Promise<RealMerge | null> {
   const { q, clock } = world.state;
   const opened = new Map<ItemId, number>();
   const push = world.deps.gate.push;
@@ -207,17 +190,12 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; re
     kinds: standIns(world, opened, o.forkWorkflows === true),
   };
   // The simulated commits touch no workflow file: the own-diff reader the fork-run check uses needs no git. Nor does the
-  // tested-tree containment: CI at a simulated head tested every default-branch head it is compared with.
-  const own = worldFreshness(world);
-  const extra = o.freshness;
-  const freshness: FreshnessRead = async (...a) => {
-    const w = await own(...a);
-    return "fresh" in w && !w.fresh ? w : extra ? await extra(...a) : w;
-  };
-  const real = o.realMerge ? realMerge(world.state, world.github, freshness) : null;
+  // tested-tree containment: CI at a simulated head tested every earlier default-branch head it is compared with, and the
+  // current one only when the head holds it.
+  const real = o.train || o.realMerge ? trainMerge(world.state, world.github, o.trainPass ? { pass: o.trainPass } : {}) : null;
   if (real) world.deps = { ...world.deps, merge: real.adapter };
-  installFactsDeps({ freshness, readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
-    tested: async (_repo, _n, _head, shas) => new Set(shas), sensitive: async () => [],
+  installFactsDeps({ readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
+    tested: async (repo, _n, head, shas) => new Set(shas.filter((s) => s !== world.state.repos.get(repo)?.mainHead || reaches(world.state, head, s))), sensitive: async () => [],
     // The simulated build pods run AutoCraft's build and test at every head.
     knownBuild: async () => true,
   });

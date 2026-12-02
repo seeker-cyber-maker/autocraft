@@ -4,17 +4,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
-import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Wait } from "../src/item/contract.ts";
+import type { Ask, Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Recommendation, Wait } from "../src/item/contract.ts";
 import type { RunEnd, SessionReport, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
-import { ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { afterUpdateOf, ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { next } from "../src/item/next.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
+import { ask } from "../src/item/questions.ts";
 import { testDb } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -28,7 +30,7 @@ function rowOf(n: number, patch: Partial<ItemRow> = {}): ItemRow {
   return {
     item: key(n), kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
-    parked: null, prNumber: null, redMain: null, ignored: [], version: 0, updatedAt: T0, ...patch,
+    parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 0, updatedAt: T0, ...patch,
   };
 }
 
@@ -43,6 +45,8 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     nextCalls: [] as string[],
     commandCalls: 0,
     decide,
+    /** The PR head the mirror shows. */
+    head: "h1",
   };
   let ids = 0;
   const liveOf = (item: ItemKey) => [...s.tasks.values()].filter((t) => itemId(t.item) === itemId(item) && (t.state === "queued" || t.state === "running"));
@@ -85,15 +89,17 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
       if (!row) return null;
       const live = liveOf(item);
       const pushing = live.find((t) => t.pushes);
+      const all = [...s.tasks.values()].filter((t) => itemId(t.item) === itemId(item));
+      const afterUpdate = afterUpdateOf(row, all, ownEdges([], all), s.head, null);
       return {
-        kind: "pr", item, row: structuredClone(row), now, question: null,
+        kind: "pr", item, row: structuredClone(row), now, question: null, ...(afterUpdate ? { afterUpdate } : {}),
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
         tries: {}, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head: s.head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        review: reviewFacts(row, "h1", live, ownEdges([], live)),
-        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        review: reviewFacts(row, s.head, live, ownEdges([], live)),
+        merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } as unknown as Facts;
     },
     next: (f) => { s.nextCalls.push(itemId(f.item)); return s.decide(f); },
@@ -109,13 +115,12 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     enqueue: async (_db, effects) => { s.effects.push(...effects); return effects.map(() => 0); },
     followUpEffects: async () => [],
     postMergeReviewDue: async () => false,
-    onMainCi: async () => {},
+    onMainCi: async () => null,
     emit: async () => {},
-    prefetchFreshness: async () => [],
     prefetchSensitive: async () => {},
     prefetchReads: async () => new Map(),
-    fetchFreshness: async () => false,
     trackedRepos: async () => [],
+    endItemSessions: async () => 0,
   };
   return { s, deps };
 }
@@ -220,12 +225,12 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting
         tries: await triesAt(db, item, head, row.triesSince, released ?? null),
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, behind: null, mergeable: o.conflicting ? "conflicting" : "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, place: null, mergeable: o.conflicting ? "conflicting" : "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } satisfies Facts;
     },
   };
@@ -252,6 +257,14 @@ test("a goal set on an idle row is stored, and the automatic rule needs an opted
     assert.equal(row?.goal, "merge");
     assert.equal(row?.acceptedHead, "h1", "the rule accepts the head it judged");
     assert.deepEqual((await tasksOf(db, key(3))).map((t) => `${t.kind}:${t.scope}`), ["review:final"], "the head gets the final review, not a delta review");
+
+    // Automatic work weighs less than a person's start; a person's command without a weight lifts it, a weight they gave stays.
+    assert.ok(row!.weight < (await loadItemRow(db, key(1)))!.weight, "the rule's start ranks below a person's");
+    const o = { question: null, head: "h1", live: { pushing: null, readOnly: [] } };
+    const person = { login: "mira", at: at(3), via: "github" as const };
+    assert.equal(applyCommands(row!, [{ word: "merge", fullReview: false }], person, o).row.weight, 5, "a person's merge lifts it to the person default");
+    const low = applyCommands(row!, [{ word: "weight", weight: 2 }], person, o).row;
+    assert.equal(applyCommands(low, [{ word: "merge", fullReview: false }], person, o).row.weight, 2, "a weight a person gave is kept");
   } finally {
     await db.close();
   }
@@ -424,6 +437,33 @@ test("new code tries again what failed for AutoCraft's own fault and what waits 
   }
 });
 
+test("a review stopped on a question that the change is too large to review runs once new code is deployed", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const runs = new Map<number, TaskRun>();
+    const deps = { ...realDeps({ optedIn: true, runs }), loadRun };
+    const by = { login: "mira", at: T0, via: "github" as const };
+    await reduceItem(db, { item: key(1), at: T0, key: "comment:m1", kind: "command", by, commands: [{ word: "merge", fullReview: true }], text: "review and merge" }, deps);
+    const review = (await tasksOf(db, key(1))).find((t) => t.kind === "review" && t.scope === "full")!;
+    assert.ok(review, "the full review is queued");
+    // What code before every change was reviewed stored for a large diff: the review failed and a cannot question is open.
+    const detail = "org/app#1 is too large to review automatically";
+    await moveTask(db, review.id, ["queued"], { state: "done", at: at(1), outcome: "failed", result: { summary: detail } });
+    const cause = { kind: "cannot", head: "h1", rule: "too-large", detail, taskId: review.id } as unknown as Extract<Question["cause"], { kind: "cannot" }>;
+    await ask(db, key(1), { kind: "cannot", text: detail, recommendation: [], cause }, at(1));
+    const row = (await loadItemRow(db, key(1)))!;
+    await writeItemRow(db, { ...row, state: "asking", wait: null, updatedAt: at(1) }, row.version);
+    assert.equal((await openQuestion(db, key(1)))?.kind, "cannot");
+
+    assert.ok(await releaseFaults(db, "v2", at(2)));
+    await reduce(db, { kind: "health-changed", layer: "harness", healthy: true, at: at(2), keys: [{ kind: "infra", ref: "harness" }] }, { deps });
+    assert.equal(await openQuestion(db, key(1)), null, "the question is withdrawn");
+    assert.ok((await tasksOf(db, key(1))).some((t) => t.id !== review.id && t.kind === "review" && t.scope === "full" && t.state === "queued"), "the review is planned again");
+  } finally {
+    await db.close();
+  }
+});
+
 test("a do decision asked in plain text is a question, and structured options are kept", () => {
   const task = { id: 9, item: key(1), kind: "do", scope: "push", pushes: true, instruction: "ask me which wording", trigger: {}, requestedBy: null, headAtStart: "h1",
     state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null } satisfies Task;
@@ -435,6 +475,163 @@ test("a do decision asked in plain text is a question, and structured options ar
   const structured = doKind.end(task, { outcome: "needs-decision", summary: "two wordings", question: { text, options } as unknown as SessionReport["question"] });
   assert.ok(structured.end === "outcome" && structured.outcome === "needs-decision");
   assert.deepEqual(structured.result?.question?.options.map((o) => o.label), ["A"]);
+
+  // Every option question carries its recommended option as the yes: the marked one, else the first; an option whose commands
+  // do not read is the label as the do's instruction.
+  const unread = [{ label: "Rework on the old head", commands: ["rework it"] }, { label: "Recommended: merge main first", commands: ["merge main first"] }];
+  const marked = doKind.end(task, { outcome: "needs-decision", summary: "merge first?", question: { text, options: unread } as unknown as SessionReport["question"] });
+  assert.ok(marked.end === "outcome" && marked.outcome === "needs-decision");
+  assert.deepEqual(marked.result?.question?.recommendation, [{ word: "do", instructions: "merge main first", form: "push" }]);
+  assert.deepEqual(marked.result?.question?.options.map((o) => o.label), ["Rework on the old head", "merge main first"]);
+  const update = [{ label: "Update first", commands: ["update: rework it"] }, { label: "Old head", commands: [{ word: "do", form: "push", instructions: "rework it" }] }];
+  const first = doKind.end(task, { outcome: "needs-decision", summary: "merge first?", question: { text, options: update } as unknown as SessionReport["question"] });
+  assert.ok(first.end === "outcome" && first.outcome === "needs-decision");
+  assert.deepEqual(first.result?.question?.recommendation, [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }]);
+});
+
+test("work asked after an update starts only on a head that holds its merge, and is dropped with a reply when it will not", async () => {
+  const db = await testDb();
+  try {
+    const by = { login: "mira", at: at(1), via: "github" as const };
+    const fresh = (n: number) => {
+      const applied = applyCommands(rowOf(n), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+      assert.deepEqual(applied.tasks.map((t) => t.kind), ["conflict"], "the merge starts at once");
+      assert.deepEqual(applied.row.requests.map((t) => [t.kind, t.trigger.afterUpdate]), [["do", applied.tasks[0]!.trigger.update]], "the work waits for that update");
+      return applied;
+    };
+    const endWith = async (s: ReturnType<typeof world>["s"], deps: Partial<ReduceDeps>, n: number, taskId: number, runId: number, end: RunEnd) => {
+      s.runs.set(runId, { id: runId, taskId, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), end, gate: [], turns: 0, cost: 0, transcript: null });
+      await reduceItem(db, { item: key(n), at: at(3), kind: "run-ended", taskId, runId }, deps);
+    };
+    const doTasks = (s: ReturnType<typeof world>["s"]) => [...s.tasks.values()].filter((t) => t.kind === "do");
+
+    // A branch that cannot take the merge from AutoCraft: the work is dropped, and the reply says why.
+    {
+      const applied = fresh(1);
+      const { s, deps } = world([applied.row], next);
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      const landing = { why: "fork-workflows" as const, detail: "merging main brings in CI workflow changes (.github/workflows/ci.yml), which GitHub lets no app push to a fork" };
+      await endWith(s, deps, 1, merge.id, 50, { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing } });
+      assert.deepEqual(s.rows.get(itemId(key(1)))!.requests, [], "the work asked after the update is dropped");
+      assert.equal(doTasks(s).length, 0, "it never runs on the unmerged head");
+      const reply = s.effects.find((e) => e.kind === "comment");
+      assert.ok(reply && "body" in reply && /did not run/.test(reply.body) && /workflow/.test(reply.body), "the reply says what did not run and why");
+    }
+
+    // A merge that fails for good drops its own work with a reply; another message's work queued behind it stays.
+    {
+      const applied = fresh(2);
+      const other = { ...applied.row.requests[0]!, instruction: "rename the flag", trigger: { replyTo: { via: "github" as const } }, requestedBy: { login: "ola", at: at(2), via: "github" as const } };
+      const { s, deps } = world([{ ...applied.row, requests: [...applied.row.requests, other] }], next);
+      deps.retryRule = () => ({ type: "failed-twice", tries: 2, why: "it failed twice" });
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      await endWith(s, deps, 2, merge.id, 60, { end: "outcome", outcome: "failed", why: "the gate refused the merge at lint", result: { summary: "the gate refused the merge at lint" } });
+      assert.equal(doTasks(s).length, 0, "nothing runs on the unmerged head");
+      assert.deepEqual(s.rows.get(itemId(key(2)))!.requests.map((r) => r.instruction), ["rename the flag"], "only the update's own work is dropped");
+      const reply = s.effects.find((e) => e.kind === "comment" && e.key?.startsWith("after-update-dropped"));
+      assert.ok(reply && "body" in reply && /dropped/.test(reply.body) && /lint/.test(reply.body), "the reply says it was dropped and why");
+    }
+
+    // A pushed merge: the work waits while the mirror shows the old head, and starts on the head that holds the merge.
+    {
+      const applied = fresh(3);
+      const { s, deps } = world([applied.row], next);
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      await endWith(s, deps, 3, merge.id, 70, { end: "outcome", outcome: "pushed", pushedHead: "h2", result: { summary: "Merge main", mergedDefault: "m1" } });
+      assert.equal(doTasks(s).length, 0, "nothing starts on the head the mirror still shows");
+      assert.equal(s.rows.get(itemId(key(3)))!.requests.length, 1, "the work still waits");
+      s.head = "h2";
+      await reduceItem(db, { item: key(3), at: at(4), kind: "head-moved", head: "h2", own: true, pusher: null }, deps);
+      assert.deepEqual(doTasks(s).map((t) => t.headAtStart), ["h2"], "the work starts on the merged head");
+    }
+
+    // Goal work set after the update (a fix-up) holds, with the reason, when the merge does not reach the branch; a person's next
+    // command lifts the hold.
+    {
+      const applied = applyCommands(rowOf(4), [{ word: "update" }, { word: "fix", parts: null }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+      assert.equal(applied.row.updateFirst?.key, applied.tasks[0]!.trigger.update, "the fix-up waits for that update");
+      const { s, deps } = world([applied.row], next);
+      deps.applyCommands = applyCommands;
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      const landing = { why: "push-denied" as const, detail: "the fork allows no edits by maintainers" };
+      await endWith(s, deps, 4, merge.id, 80, { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing } });
+      const row = s.rows.get(itemId(key(4)))!;
+      assert.equal(row.state, "parked", "the fix-up holds instead of running on the unmerged head");
+      assert.match(row.updateFirst?.why ?? "", /no edits by maintainers/, "the hold names why");
+      assert.equal([...s.tasks.values()].filter((t) => t.kind !== "conflict").length, 0, "nothing else runs");
+      assert.ok(s.effects.some((e) => e.kind === "comment" && "body" in e && /on hold/.test(e.body)), "the reply says the work is held");
+      await reduceItem(db, { item: key(4), at: at(5), key: "comment:w4", kind: "command", by: { ...by, at: at(5) }, commands: [{ word: "weight", weight: 8 }], text: "high" }, deps);
+      const after = s.rows.get(itemId(key(4)))!;
+      assert.ok(after.parked === null && !after.updateFirst, "a new command lifts the hold");
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("an approved PR does not merge without the work a person asked for: it asks, and a merge or the work sent again ends the hold", async () => {
+  const db = await testDb();
+  try {
+    const by = { login: "mira", at: at(1), via: "github" as const };
+    const applied = applyCommands(rowOf(1), [{ word: "merge", fullReview: false }, { word: "update" }, { word: "do", instructions: "rework the parser", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+    const { s, deps } = world([applied.row], next);
+    deps.applyCommands = applyCommands;
+    const asked: Ask[] = [];
+    const ask0 = deps.ask!;
+    deps.ask = async (d, item, a, when) => { asked.push(a); return ask0(d, item, a, when); };
+    const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+    s.tasks.get(merge.id)!.state = "running";
+    s.runs.set(50, { id: 50, taskId: merge.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), gate: [], turns: 0, cost: 0, transcript: null,
+      end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing: { why: "push-denied", detail: "the fork allows no edits by maintainers" } } } });
+    await reduceItem(db, { item: key(1), at: at(3), kind: "run-ended", taskId: merge.id, runId: 50 }, deps);
+
+    const held = s.rows.get(itemId(key(1)))!;
+    assert.equal(held.state, "asking", "the merge waits for a person");
+    assert.ok(asked.length === 1 && /mira asked for did not run/.test(asked[0]!.text) && /rework the parser/.test(asked[0]!.text) && /no edits by maintainers/.test(asked[0]!.text), "the question names the work and why it did not run");
+    assert.deepEqual(asked[0]!.inbox, ["mira"], "it goes to the person who asked");
+
+    // A yes sends the work again as it was asked: after an update, and the hold ends.
+    const question = { id: 1, item: key(1), kind: asked[0]!.kind, text: asked[0]!.text, recommendation: asked[0]!.recommendation, options: [], cause: asked[0]!.cause, taskId: null, askedAt: at(3), inbox: ["mira"], state: "open" } as Question;
+    const again = applyCommands(held, [{ word: "yes" }], { ...by, at: at(4) }, { question, head: "h1", live: { pushing: null, readOnly: [] } });
+    assert.deepEqual(again.tasks.map((t) => t.kind), ["conflict"], "the update runs again first");
+    assert.ok(again.row.requests.some((r) => r.kind === "do" && r.trigger.afterUpdate === again.tasks[0]!.trigger.update), "the work waits for it");
+    assert.ok(!again.row.droppedWork, "the hold ends");
+
+    // A person's merge merges without it: the merge path goes on.
+    await reduceItem(db, { item: key(1), at: at(5), key: "comment:m1", kind: "command", by: { ...by, at: at(5) }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+    const after = s.rows.get(itemId(key(1)))!;
+    assert.ok(!after.droppedWork && after.state !== "asking", "the merge no longer waits for the work");
+    assert.equal(asked.length, 1, "nothing more is asked");
+  } finally {
+    await db.close();
+  }
+});
+
+test("work asked after an update waits on the question the update's conflict asked, and runs once the answer's merge lands", () => {
+  const by = { login: "mira", at: at(1), via: "github" as const };
+  const applied = applyCommands(rowOf(5), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+  const k = applied.tasks[0]!.trigger.update!;
+  const row = { ...applied.row, state: "asking" as const };
+  const taskOf = (id: number, spec: TaskSpec, end: Partial<Task>): Task => ({
+    ...spec, id, state: "done", outcome: null, result: null, pushedHead: null, tries: 1, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at(2), endedAt: at(3), ...end,
+  });
+  const asker = taskOf(10, applied.tasks[0]!, { outcome: "needs-decision", result: { summary: "main renamed the file this PR changes" } });
+  const question: Question = { id: 3, item: key(5), kind: "decision", text: "Keep the rename?", recommendation: [], options: [], cause: { kind: "decision", head: "h1", taskId: 10 }, taskId: 10, askedAt: at(3), inbox: ["mira"], state: "open" };
+  assert.equal(afterUpdateOf(row, [asker], [], "h1", null, 10)?.[k]?.state, "running", "an open question of the update holds its work, not drops it");
+  assert.equal(afterUpdateOf(row, [asker], [], "h1", null, null)?.[k]?.state, "dropped", "once nobody answers with a merge, the work is dropped");
+
+  const answered = applyCommands(row, [{ word: "answer", instructions: "keep main's rename and apply the change there" }], by, { question, head: "h1", live: { pushing: null, readOnly: [] }, asker });
+  const again = [...answered.tasks, ...answered.row.requests].find((t) => t.kind === "conflict")!;
+  assert.equal(again.trigger.update, k, "the answer runs the same update again");
+  assert.equal(afterUpdateOf(answered.row, [asker], [], "h1", null, null)?.[k]?.state, "running", "queued behind other work, it is running");
+  const merged = taskOf(11, again, { outcome: "pushed", headAtStart: "h1", pushedHead: "h2", result: { summary: "merged main", mergedDefault: "m1" } });
+  const tasks = [asker, merged];
+  const started = { ...answered.row, requests: answered.row.requests.filter((r) => r.kind !== "conflict") };
+  assert.equal(afterUpdateOf(started, tasks, ownEdges([], tasks), "h2", null, null)?.[k]?.state, "holds", "the newest run of the update decides: its merge holds");
 });
 
 test("a run's end and a review move only what they prove", () => {
@@ -465,7 +662,7 @@ test("a run's end and a review move only what they prove", () => {
   assert.equal(posted(task("fix", { parts: [1] }), replied("nothing-to-do")).length, 0);
 
   // A refusal only a person can clear goes with their approval, not with a comment review.
-  const refused = rowOf(1, { state: "asking", goal: "merge", mergeRefused: { head: "h1", at: T0, reason: "review required", canClear: false, missingToken: false } });
+  const refused = rowOf(1, { state: "asking", goal: "merge", mergeRefused: { head: "h1", at: T0, reason: "review required", canClear: false } });
   const review = (state: string): ItemEvent => ({ item: key(1), at: at(1), key: `review:${state}`, kind: "review-submitted", reviewer: "zoe", state });
   assert.equal(applyIntent(refused, review("COMMENTED"), { facts: null }).row.mergeRefused?.reason, "review required");
   assert.equal(applyIntent(refused, review("APPROVED"), { facts: null }).row.mergeRefused, null);
@@ -507,4 +704,64 @@ test("an approved item's full review plans the findings its recommendation fixes
   assert.deepEqual(states(mixed.row), ["1:planned", "2:listed", "4:listed"]);
   assert.equal(mixed.failedTwice?.ask.kind, "failed-twice", "a blocker that failed twice still asks");
   assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
+});
+
+test("a fix-up and a review and implement sent before the review carry on from its end without asking, and never approve the merge", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
+  const reviewTask = (scope: Task["scope"]): Task => ({
+    id: 7, item: key(1), kind: "review", scope, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const live = { pushing: null, readOnly: [] };
+
+  // A fix-up on a PR nobody started: the full review's findings are planned for fixing, apart from code that belongs upstream.
+  const pr = applyCommands(rowOf(1), [{ word: "fix", parts: null }], by, { question: null, head: "h1", live }).row;
+  assert.deepEqual([pr.goal, pr.approved], ["review", null]);
+  const finding = (n: number, title: string, upstream?: string) => ({ n, title, detail: "", blocking: false, file: "src/lib.rs", line: n, ...(upstream && { placement: { upstream, issueIn: "upstream" as const } }) });
+  const review: RunEnd = { end: "outcome", outcome: "replied", result: {
+    summary: "two small things", findings: [finding(1, "Rename the helper"), finding(2, "Move the parser upstream", "lib"), finding(3, "Doc comment")],
+    recommendation: { text: "Merge.", commands: [{ word: "merge", fullReview: false }] },
+  } };
+  const fixed = applyIntent({ ...pr, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: review }).row;
+  assert.deepEqual(fixed.parts.filter((p) => p.state === "planned").map((p) => p.n), [1, 3]);
+  assert.ok(fixed.parts.every((p) => !p.recommended), "the fixes are the person's: a failure asks them");
+  assert.deepEqual([fixed.goal, fixed.approved, fixed.afterReview], ["review", null, null]);
+  // With a merge approval only what blocks or what the recommendation fixes is planned; the rest are follow-ups.
+  const merging = applyCommands(rowOf(1), [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], by, { question: null, head: "h1", live }).row;
+  const recFix: RunEnd = { ...review, result: { ...review.result!, recommendation: { text: "Fix 1, then merge.", commands: [{ word: "fix", parts: [1] }, { word: "merge", fullReview: false }] } } };
+  const approvedFix = applyIntent({ ...merging, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: recFix }).row;
+  assert.deepEqual(approvedFix.parts.filter((p) => p.state === "planned").map((p) => p.n), [1]);
+  const plain = applyCommands(rowOf(1), [{ word: "review" }], by, { question: null, head: "h1", live }).row;
+  assert.ok(applyIntent({ ...plain, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: review }).row.parts.every((p) => p.state === "listed"), "a review alone plans nothing");
+
+  // Review and implement on an issue: the issue review runs first; its recommendation to implement starts the implementation.
+  const issue = applyCommands(rowOf(1, { kind: "issue" }), [{ word: "implement", thenMerge: false, reviewFirst: true }], by, { question: null, head: null, live }).row;
+  assert.equal(issue.goal, "review");
+  const issueReview = (commands: Command[]): RunEnd => ({ end: "outcome", outcome: "replied", result: { summary: "reviewed", recommendation: { text: "Implement it.", commands } } });
+  const after = (commands: Command[]) => applyIntent({ ...issue, state: "working" }, ended, { facts: null, task: reviewTask("issue"), end: issueReview(commands) }).row;
+  assert.equal(after([{ word: "implement", thenMerge: false }]).goal, "implement");
+  assert.equal(after([{ word: "close", reason: { as: "not-planned" } }]).goal, "review", "any other recommendation comes back to the person");
+});
+
+test("a fix-up or a review and implement on an item whose review has ended acts on it at once, with no new review", () => {
+  const mira = { login: "mira", at: T0, via: "github" as const };
+  const by = { ...mira, at: at(5) };
+  const live = { pushing: null, readOnly: [] };
+  const ended = (recommendation: Recommendation | null = null) => ({ question: null, head: "h1", live, reviewed: { ended: true, recommendation } });
+
+  // The full review since the start left nothing open: no review is promised and nothing waits on one.
+  const pr = rowOf(1, { state: "asking", goal: "review", started: mira, acceptedHead: "h1" });
+  const fixUp = applyCommands(pr, [{ word: "fix", parts: null }], by, ended());
+  assert.deepEqual([fixUp.row.goal, fixUp.row.afterReview, fixUp.row.approved], ["review", null, null]);
+  assert.notEqual(fixUp.line, applyCommands(pr, [{ word: "fix", parts: null }], by, { question: null, head: "h1", live }).line);
+
+  // An ended issue review's recommendation decides at once.
+  const issue = rowOf(2, { kind: "issue", state: "asking", goal: "review", started: mira });
+  const reviewFirst: Command[] = [{ word: "implement", thenMerge: false, reviewFirst: true }];
+  const implement = applyCommands(issue, reviewFirst, by, ended({ text: "Implement it.", commands: [{ word: "implement", thenMerge: false, instructions: "store it per document" }] })).row;
+  assert.deepEqual([implement.goal, implement.afterReview], ["implement", null]);
+  assert.ok(implement.parts.some((p) => p.source === "person" && p.state === "planned"), "the recommendation's instructions go with it");
+  const other = applyCommands(issue, reviewFirst, by, ended({ text: "Ask the reporter.", commands: [{ word: "ask-author" }] })).row;
+  assert.deepEqual([other.goal, other.afterReview], ["review", null], "any other recommendation comes back to the person");
 });

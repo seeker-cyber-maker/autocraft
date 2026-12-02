@@ -13,3 +13,8 @@ registerTriggerSource("core",
   { table: "item_links" },
   { table: "item_notes" },
 );
+
+// A plan that ends with its size estimate changes its issue's work rank (src/rank/index.ts sizeOfItem).
+registerTriggerSource("rank-inputs",
+  { table: "tasks", ops: ["UPDATE"], when: "new.kind = 'plan' AND new.outcome = 'replied' AND old.outcome IS NOT new.outcome" },
+);

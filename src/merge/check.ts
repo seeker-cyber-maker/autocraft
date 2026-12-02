@@ -1,0 +1,258 @@
+// The "AutoCraft merge" check run. In a repo whose merge check is on (repo setting `merge_check`), AutoCraft posts it as success
+// on the exact commit it merges right before its merge call (a PR's head for a direct merge, the batch tip for a batch PR), keeps
+// it in progress with the item's place in the queue or its current step while the item is approved for merge, and completes it
+// neutral with the reason once the item leaves the queue. A ruleset that requires the check from the app lets only AutoCraft
+// merge. Every write goes through src/github/write.ts with the app's installation token, which is what a ruleset pins.
+import type { Db } from "../db/index.ts";
+import { guardRepo, type Guarded, type GuardedRepo } from "../github/guard.ts";
+import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
+import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
+import { rateLimited } from "../github/unsent.ts";
+import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
+import { anyOpenMergeCheck, clearMergeCheckUnseen, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
+import { enqueue } from "../effects/outbox.ts";
+import { pendingEffectItems } from "../data/effects/index.ts";
+import type { Effect, EffectRow } from "../effects/contract.ts";
+import { AUTO_RULE, itemId, MERGE_CHECK_NAME, type ItemKey, type View } from "../item/contract.ts";
+import { views } from "../item/view.ts";
+import { QUEUE_EXACT } from "../prstatus/status.ts";
+import { t } from "../i18n/index.ts";
+import { envVar } from "../env.ts";
+import { itemPath } from "../../web/src/lib/links.ts";
+import { openDb } from "../db/open.ts";
+
+export { MERGE_CHECK_NAME };
+
+// Read when called: this module and the settings registry load each other through the merge mechanics.
+const def = () => REPO_SETTINGS.mergeCheck;
+const ACTOR = "merge-check";
+const clip = (s: string, n = 200): string => { const one = s.replace(/\s+/g, " ").trim(); return one.length > n ? `${one.slice(0, n - 1)}…` : one; };
+
+/** Whether the repo's merge check is on. */
+export async function mergeCheckOn(db: Db, repo: string): Promise<boolean> {
+  return def().read(await setting(db, settingKey(def().name, repo))) as boolean;
+}
+
+/** The repos whose merge check is on, read in one query. */
+export async function mergeCheckRepos(db: Db): Promise<Set<string>> {
+  return (await checkRepos(db)).on;
+}
+
+/**
+ * The repos whose merge check is on, and the repos whose merge queue runs dry (src/merge/dry-run.ts), from one read of the settings.
+ * A dry run writes nothing to GitHub, so the checks of its items are left as they are until it is turned off.
+ */
+async function checkRepos(db: Db): Promise<{ on: Set<string>; dry: Set<string> }> {
+  const rows = await listSettings(db, { scope: "repo" });
+  const where = (d: typeof REPO_SETTINGS.mergeCheck | typeof REPO_SETTINGS.mergeDryRun): Set<string> =>
+    new Set(rows.filter((r) => r.def === d && r.repo !== null && d.read(r.value ?? undefined)).map((r) => r.repo!));
+  return { on: where(def()), dry: where(REPO_SETTINGS.mergeDryRun) };
+}
+
+/** Turns the repo's merge check on or off, audited as `merge-check-setting`. Returns false when nothing changed. */
+export async function setMergeCheck(db: Db, by: string, repo: string, on: boolean): Promise<boolean> {
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if ((await mergeCheckOn(db, repo)) === on) return false;
+  await saveSettings(db, [{ key: def().name, repo, value: on ? "on" : null }], by, { action: "merge-check-setting", target: repo, details: { on } });
+  if (!on) await clearMergeCheckUnseen(db, repo);
+  return true;
+}
+
+/** The item page the check links to; null when the dashboard's address is not set. */
+export function detailsUrl(repo: string, number: number): string | null {
+  const base = envVar("BASE_URL")?.replace(/\/+$/, "");
+  return base ? `${base}${itemPath(repo, number)}` : null;
+}
+
+// ---- the success right before AutoCraft's own merge ---------------------------------------------------------------------
+
+/** Whether the check went up; `denied`: GitHub refused the app (no Checks: write permission, or no installation on the repo). */
+export type CheckPosted = { ok: true } | { ok: false; denied: boolean; reason: string };
+
+/** A refusal that only a change of the app's permissions or installation clears: one per instance, not per item. */
+export const appDenied = (r: ExecResult): boolean => (httpStatus(r) === 403 && !rateLimited(`${r.stderr} ${r.stdout}`)) || /^app identity:/.test(r.stderr);
+
+/** The wait line of a merge whose check could not be posted because GitHub refused the app. */
+export const DENIED_REASON = `the GitHub App needs the Checks: write permission (and an installation on the repository) to post the "${MERGE_CHECK_NAME}" check`;
+
+/**
+ * Posts the check as success on `head` of PR `number` (an item, or a batch PR at its tip) under the merge's own grant: right before
+ * the merge call, so a ruleset that requires the check lets exactly that commit merge. Never throws: a failure is returned, and the
+ * merge waits for the next try.
+ */
+export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge">, exec: Exec, o: { repo: string; number: number; head: string; text: string; details?: Record<string, unknown> }): Promise<CheckPosted> {
+  try {
+    const prev = await loadMergeCheck(db, o.repo, o.number);
+    const r = await send(db, w, g, exec, "merge-check", prev, { repo: o.repo, number: o.number, head: o.head, status: "success", text: o.text, final: false }, o.details ?? {});
+    return r === true ? { ok: true } : r;
+  } catch (e) {
+    return { ok: false, denied: false, reason: clip(String((e as Error).message ?? e), 300) };
+  }
+}
+
+/**
+ * Puts the check back in progress on `head` right after a merge call that did not merge, so the success posted for it does not
+ * leave the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is logged and the next effects pass
+ * writes the check again.
+ */
+export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; details?: Record<string, unknown> }, log: (line: string) => void = console.log): Promise<void> {
+  try {
+    const prev = await loadMergeCheck(db, o.repo, o.number);
+    const r = await send(db, w, g, exec, "merge-check-update", prev, { repo: o.repo, number: o.number, head: o.head, status: "in_progress", text: t("Not merged yet: AutoCraft tries again"), final: false }, o.details ?? {});
+    if (r !== true) log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${r.reason}`);
+  } catch (e) {
+    log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${clip(String((e as Error).message ?? e))}`);
+  }
+}
+
+/** The check AutoCraft wants on an item now; `final`: no write after it (merged, closed, or the repo's check turned off). */
+export type WantedCheck = { head: string; status: MergeCheckStatus; text: string; final: boolean };
+
+/** The one line of an item in the queue: its car with the CI minutes left, its place, its batch, or its current step. */
+export function queueText(v: Pick<View, "headline" | "label"> & { queue: View["queue"] }): string {
+  const q = v.queue;
+  if (!q) return clip(v.headline || v.label);
+  if (q.car) {
+    const car = t("Car {index} in the merge train", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+    if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
+    return q.car.minutesLeft > 0 ? t("{car}: about {minutes} minutes of CI left", { car, minutes: q.car.minutesLeft }) : t("{car}: CI ends soon", { car });
+  }
+  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the merge queue");
+}
+
+/**
+ * The check an item should show, or null for none. In progress at the item's head while it is approved for merge and open;
+ * completed when it leaves the queue: success once merged, neutral with the reason otherwise. An item with no check posted yet
+ * gets one only while it is in the queue of a repo whose check is on.
+ */
+export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "headline" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
+  const { view: v, row } = o;
+  if (!v) return null;
+  const open = row && !row.final ? row : null;
+  const done = (status: MergeCheckStatus, text: string, final: boolean): WantedCheck | null => (open ? { head: open.head, status, text, final } : null);
+  // Success only on the commit that merged: a check open on an earlier head completes neutral there.
+  if (v.state === "merged") return open && open.head !== o.head ? done("neutral", t("Merged at a later commit"), true) : done("success", open?.status === "success" ? open.text : t("Merged"), true);
+  if (v.state === "closed") return done("neutral", t("Closed without merging"), true);
+  if (!o.on) return done("neutral", t("The {name} check is off for this repository", { name: MERGE_CHECK_NAME }), true);
+  if (v.state === "parked") return done("neutral", v.label === "Backlog" ? t("In the backlog") : v.people.heldBy ? t("On hold by {login}", { login: v.people.heldBy }) : t("On hold"), false);
+  if (v.goal !== "merge" || !v.people.approvedBy) return done("neutral", t("Not approved for merge"), false);
+  return { head: o.head, status: "in_progress", text: queueText(v), final: false };
+}
+
+const same = (row: MergeCheckRow | null, want: WantedCheck): boolean => !!row && row.head === want.head && row.status === want.status && row.text === want.text;
+
+/**
+ * Writes `want` over `prev`: an update of the run while it is in progress at the same commit, else a new run (a completed run is
+ * not reopened). Saves the row; GitHub's refusal of the app marks the instance (health check `merge-check`).
+ */
+async function send(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, action: string, prev: MergeCheckRow | null, want: WantedCheck & { repo: string; number: number }, details: Record<string, unknown>): Promise<true | { ok: false; denied: boolean; reason: string }> {
+  const update = prev && prev.head === want.head && prev.status === "in_progress" && prev.checkId ? prev.checkId : null;
+  const r = await ghCheckRun(w, g, exec, action, {
+    repo: want.repo, number: want.number, head: want.head, name: MERGE_CHECK_NAME,
+    status: want.status === "in_progress" ? "in_progress" : "completed", ...(want.status === "in_progress" ? {} : { conclusion: want.status }),
+    title: want.text, summary: want.text, detailsUrl: detailsUrl(want.repo, want.number), checkRunId: update,
+  }, details);
+  const at = new Date((w.now ?? Date.now)()).toISOString();
+  if (r.code !== 0) {
+    const denied = appDenied(r);
+    if (denied) await saveMergeCheckDenied(db, at);
+    return { ok: false, denied, reason: denied ? DENIED_REASON : clip(r.stderr || r.stdout || `exit code ${r.code}`, 300) };
+  }
+  await saveMergeCheck(db, { repo: want.repo, number: want.number, head: want.head, checkId: r.checkRunId, status: want.status, text: want.text, final: want.final, updatedAt: at });
+  return true;
+}
+
+// ---- in progress while queued, neutral once out ------------------------------------------------------------------------
+
+type MergeCheckEffect = Extract<Effect, { kind: "merge-check" }>;
+
+/**
+ * Which items a pass looks at. None given: every candidate. `repos`, `items`: the candidates in those repos, and those items.
+ * `changedSince`: with `items`, the candidates in the repos where a PR row changed since then. `sweep`: with `items`, the candidates
+ * in the repos where a row changed after its check was written, an approved item has no open check, or the repo's check went off.
+ */
+export type CheckScope = { repos?: readonly string[]; items?: readonly ItemKey[]; changedSince?: string; sweep?: boolean };
+
+/** What each candidate (src/data/merge/checks.ts mergeCheckCandidates) should show, with its check as last posted. */
+async function wantedOf(db: Db, at: string, o: CheckScope): Promise<{ item: ItemKey; changedAt: string; row: MergeCheckRow | null; want: WantedCheck | null }[]> {
+  const { on, dry } = await checkRepos(db);
+  const live = [...on].filter((r) => !dry.has(r));
+  // Nothing to post and nothing to complete: no repo's check is on and every posted check is final.
+  if (!live.length && !(await anyOpenMergeCheck(db))) return [];
+  let scope: { repos?: readonly string[]; items?: readonly ItemKey[] } = o;
+  if (o.changedSince !== undefined || o.sweep) {
+    const due = await mergeCheckDueRepos(db, live, o.sweep ? { sweep: true } : { since: o.changedSince! });
+    scope = { repos: due.filter((r) => !dry.has(r)), items: o.items ?? [] };
+  }
+  const cands = (await mergeCheckCandidates(db, live, scope)).filter((c) => !dry.has(c.item.repo));
+  if (!cands.length) return [];
+  // The check's line reads the item's state, step and place in the queue, never its history.
+  const shown = await views(db, cands.map((c) => c.item), { now: at, history: false });
+  return cands.map((c) => ({ item: c.item, changedAt: c.changedAt, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view: shown.get(itemId(c.item)) ?? null, head: c.head, row: c.row }) }));
+}
+
+/**
+ * Queues a `merge-check` effect for each item whose check should change (wantedCheck) and has none pending; a check that only
+ * becomes final is marked so without a write, and one that stays as it is takes the row's change as seen (so a sweep does not look
+ * at it again). The effect has no key: its writer writes what the item should show when it is sent, so the same state can be
+ * queued again (after a failed write, or on a return to an earlier state). Returns how many were queued.
+ */
+export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope = {}): Promise<number> {
+  const effects: Effect[] = [];
+  const wanted = await wantedOf(db, at, o);
+  const pending = wanted.length ? await pendingEffectItems(db, "merge-check") : new Set<string>();
+  for (const { item, changedAt, row, want } of wanted) {
+    if (!want) continue;
+    if (same(row, want)) {
+      if (row!.final !== want.final || row!.updatedAt < changedAt) await touchMergeCheck(db, item.repo, item.number, { final: want.final, updatedAt: at > changedAt ? at : changedAt });
+      continue;
+    }
+    if (pending.has(itemId(item))) continue;
+    effects.push({ item, as: null, key: null, kind: "merge-check", head: want.head, status: want.status, text: want.text });
+  }
+  return effects.length ? (await enqueue(db, effects, at)).length : 0;
+}
+
+const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
+
+/**
+ * The sender of the `merge-check` effect (install it with installEffectWriters). It writes what the item should show when it is
+ * sent, not what the effect was queued with: a merge since may have posted success, or the item may have left the queue.
+ */
+export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date } = {}): Promise<{ posted: boolean; skipped?: string }> {
+  const at = (o.now?.() ?? new Date()).toISOString();
+  const [now] = await wantedOf(db, at, { items: [e.item] });
+  if (!now?.want || same(now.row, now.want)) return { posted: false, skipped: "nothing to change" };
+  const shown = (await views(db, [e.item], { now: at, history: false })).get(itemId(e.item));
+  // An item a person started or approved needs no switch for its check: their approval is the merge's. The automatic rule is not a person.
+  // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
+  const g = await guardRepo(db, e.item.repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });
+  if ("refused" in g) throw new Error(g.refused);
+  const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}), ...(o.now ? { now: () => o.now!().getTime() } : {}) };
+  const r = await send(db, w, g, o.exec ?? realExec, "merge-check-update", now.row, { ...now.want, repo: e.item.repo, number: e.item.number }, { run: `effect:${row.id}` });
+  if (r !== true) throw new Error(r.reason);
+  return { posted: true };
+}
+
+// ---- command line --------------------------------------------------------------------------------------------------------
+
+const USAGE = "usage: merge-check [--repo R] | merge-check R on|off";
+
+export const commands = {
+  "merge-check": {
+    summary: `merge-check [--repo R] | R on|off: show the repos where AutoCraft posts its "${MERGE_CHECK_NAME}" check run, or turn it on or off for R (off by default)`,
+    async run(args: string[]): Promise<void> {
+      const db = await openDb();
+      const [a, b] = args;
+      if (a && a !== "--repo" && (b === "on" || b === "off") && args.length === 2) {
+        const changed = await setMergeCheck(db, "cli", a, b === "on");
+        console.log(`${a}: merge check ${b}${changed ? "" : " (unchanged)"}`);
+        return;
+      }
+      if (args.length && !(a === "--repo" && b && args.length === 2)) throw new Error(USAGE);
+      const on = await mergeCheckRepos(db);
+      const repos = b ? [b] : [...(await loadTrackedRepos(db)).keys()].sort();
+      for (const r of repos) console.log(`${r}: merge check ${on.has(r) ? "on" : "off"}`);
+    },
+  },
+};

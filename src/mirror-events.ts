@@ -11,14 +11,20 @@ import { itemId, type ItemEvent, type ItemKey } from "./item/contract.ts";
 import { emit } from "./item/events.ts";
 import { freshConfig, loadMadePushes, SETTINGS } from "./data/control/index.ts";
 import { loadItemRows } from "./data/item/index.ts";
-import { loadComments, loadItems } from "./data/mirror/index.ts";
+import { loadComments, loadGates, loadItems } from "./data/mirror/index.ts";
+import { REVIEW_READ_FAILURES, REVIEWS_READ } from "./merge/writer-reviews.ts";
 import { namesDependency } from "./deps/text.ts";
 
 type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null; body: string | null };
 
 type CommentSeen = { id: string; author: string | null; at: string | null };
-/** What the mirror held before a write: each item's row and, for items written with their comments, the comments. */
-export type MirrorBefore = { items: Map<string, ItemSeen>; comments: Map<string, CommentSeen[]>; withComments: ReadonlySet<string> };
+/** A PR's stored writer opinions (review_gates): each writer's latest state by login, and whether failed reads hold its merge. */
+type OpinionsSeen = { states: Map<string, string>; unread: boolean };
+/**
+ * What the mirror held before a write: each item's row, for items written with their comments the comments, and each PR's writer
+ * opinions.
+ */
+export type MirrorBefore = { items: Map<string, ItemSeen>; comments: Map<string, CommentSeen[]>; opinions: Map<string, OpinionsSeen>; withComments: ReadonlySet<string> };
 
 async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>): Promise<Omit<MirrorBefore, "withComments">> {
   const rows = await loadItems(db, keys, "full");
@@ -35,7 +41,15 @@ async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>):
   const full = keys.filter((k) => withComments.has(itemId(k)));
   const comments = new Map<string, CommentSeen[]>(full.map((k) => [itemId(k), []]));
   if (full.length) for (const [ref, list] of await loadComments(db, full)) comments.set(ref, list.map((c) => ({ id: c.id, author: c.author ?? null, at: c.created_at ?? null })));
-  return { items, comments };
+  const opinions = new Map<string, OpinionsSeen>();
+  if (full.length) {
+    for (const [ref, g] of await loadGates(db, full)) {
+      let reviews: { login: string; state: string }[] = [];
+      try { reviews = JSON.parse(g.reviews ?? "[]"); } catch { /* an unreadable row reads as none */ }
+      opinions.set(ref, { states: new Map(reviews.map((r) => [r.login, r.state])), unread: Number(g.failures) >= REVIEW_READ_FAILURES });
+    }
+  }
+  return { items, comments, opinions };
 }
 
 /** Reads what a write of `keys` changes, before the write; null while the core is off. `withComments`: items written with their comments. */
@@ -91,6 +105,17 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     }
     const seen = new Set((before.comments.get(id) ?? []).map((c) => c.id));
     if (was && before.comments.has(id)) for (const c of after.comments.get(id) ?? []) if (!seen.has(c.id)) add({ item, at: c.at ?? at, kind: "comment", author: c.author ?? "", commentId: c.id });
+    // A writer's opinion that changed (a review, a dismissal, lost write access), or failed review reads a read ended: a
+    // changes-requested hold may begin or end (src/merge/changes-requested.ts).
+    const op0 = before.opinions.get(id), op1 = after.opinions.get(id);
+    // With no stored reading before (the first sync after the gate began, a new PR) the reading is the baseline: nothing changed.
+    if (op1 && op0) {
+      for (const login of new Set([...op0.states.keys(), ...op1.states.keys()])) {
+        const state = op1.states.get(login) ?? "DISMISSED";
+        if ((op0.states.get(login) ?? "DISMISSED") !== state) add({ item, at, key: `opinion:${login}:${state}:${at}`, kind: "review-submitted", reviewer: login, state });
+      }
+      if (op0.unread && !op1.unread) add({ item, at, key: `opinion-read:${at}`, kind: "review-submitted", reviewer: "GitHub", state: REVIEWS_READ });
+    }
     if (known && now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
     if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
   }

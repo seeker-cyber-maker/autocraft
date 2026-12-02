@@ -22,9 +22,10 @@ function seedList(): number[] {
   return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
 }
 
-function runChunk(seeds: number[]): Promise<HistoryResult[]> {
+function runChunk(seeds: number[], train = false): Promise<HistoryResult[]> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["--no-warnings", SCRIPT, ...seeds.map(String)], { stdio: ["ignore", "pipe", "pipe"] });
+    const env = train ? { ...process.env, PROPERTY_TRAIN: "1" } : process.env;
+    const child = spawn(process.execPath, ["--no-warnings", SCRIPT, ...seeds.map(String)], { stdio: ["ignore", "pipe", "pipe"], env });
     let out = "", err = "";
     child.stdout.on("data", (d: Buffer) => { out += d; });
     child.stderr.on("data", (d: Buffer) => { err = (err + d).slice(-4000); });
@@ -76,4 +77,19 @@ test("random histories through next() and the reducer keep I1–I7 and never end
   }
   assert.equal(results.length, seeds.length);
   assert.deepEqual(findings.map((f) => `seed ${f.seed} ${f.check}`), [], `${findings.length} findings in ${new Set(findings.map((f) => f.seed)).size} histories`);
+});
+
+/**
+ * Histories through the merge train that once broke it: a car whose failed jobs were rerun landed on the stale red reading (seeds 1,
+ * 20, 36, 51), a CI fix on top of an ejected head landed (6), and a car on a red default branch whose failures were never stored
+ * waited for them for good (8, 34, 49).
+ */
+const TRAIN_SEEDS = [1, 6, 8, 20, 34, 36, 49, 51];
+
+test("the merge train keeps its invariants on the histories that once broke them", { timeout: 3600_000 }, async () => {
+  const jobs = Math.max(1, Math.min(TRAIN_SEEDS.length, Number(process.env.PROPERTY_JOBS ?? availableParallelism() - 2)));
+  const results = (await Promise.all(Array.from({ length: jobs }, (_, i) => runChunk(TRAIN_SEEDS.filter((_, j) => j % jobs === i), true)))).flat();
+  const findings = results.flatMap((r) => r.findings);
+  if (findings.length) console.log(findings.map(describe).join("\n"));
+  assert.deepEqual(findings.map((f) => `seed ${f.seed} ${f.check}`), []);
 });

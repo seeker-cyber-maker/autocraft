@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { hiddenRepos, trackedRepo } from "../control/fragments.ts";
 import type { HiddenRepos, LatestMainHead, MainHead, MainHeadRow, MainHeadSummary } from "./types.ts";
 
@@ -24,8 +25,10 @@ export async function saveMainHeads(db: Db, heads: MainHead[], at: string): Prom
   if (!heads.length) return out;
   const last = new Map(heads.map((h) => [`${h.repo}@${h.sha}`, h]));
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches([...last.values()])) {
+  // Readings upserted on the heads' own rows, then the repos' oldest pruned: a row write.
+  const parts = kx.batches([...last.values()]);
+  await retryRows(db, () => atomically(db, parts.length + 1, async () => {
+    for (const part of parts) {
       await q.run(q.k.insertInto("main.main_ci")
         .values(part.map((h) => ({ repo: h.repo, head_sha: h.sha, branch: h.branch, state: h.state, failing: h.failing, checks: h.checks, committed_at: h.committed_at, headline: h.headline, settled_state: SETTLED.includes(h.state) ? h.state : null, first_seen_at: at, state_changed_at: at, updated_at: at })))
         .onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet((eb) => ({
@@ -41,7 +44,7 @@ export async function saveMainHeads(db: Db, heads: MainHead[], at: string): Prom
       .where(kx.inList(db, "r.repo", [...new Set(heads.map((h) => h.repo))]));
     await q.run(q.k.deleteFrom("main.main_ci").where((eb) => eb(eb.refTuple("main.main_ci.repo", "main.main_ci.head_sha"), "in",
       eb.selectFrom(ranked.as("t")).select(["t.repo", "t.head_sha"]).where("t.rn", ">", KEEP_HEADS) as any)));
-  });
+  }));
   for (const [k, h] of last) out.set(k, h.state);
   return out;
 }

@@ -32,6 +32,7 @@ import { health } from "./health.ts";
 import { downloads } from "./downloads.ts";
 import * as sim from "./similar.ts";
 import * as inference from "./inference.ts";
+import * as webErrors from "./web-errors.ts";
 import { localEmbedder, type Embedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { mainCiRepos, summarize } from "../../mainci/index.ts";
@@ -183,7 +184,11 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/queue", v2Queue.get)),
     scoped(get("/api/v2/agents", v2Agents.get)),
     scoped(get("/api/v2/stats", v2Stats.get)),
+    scoped(get("/api/v2/stats/headline", v2Stats.headline)),
+    scoped(get("/api/v2/stats/cost", v2Stats.cost)),
+    scoped(get("/api/v2/stats/rates", v2Stats.rates)),
     post("/api/v2/request", v2Request.send),
+    post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),
@@ -198,6 +203,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/runners/revoke", runners.revoke),
     post("/api/runners/scopes", runners.scopes),
     post("/api/runners/rename", runners.rename),
+    post("/api/runners/settings", runners.settings),
     get("/api/model-queue", modelQueue.get),
     post("/api/model-queue/:id/pick", modelQueue.pick),
     post("/api/model-queue/:id/unpick", modelQueue.unpick),
@@ -226,6 +232,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/account/discord", discord.account),
     post("/api/account/discord/unlink", discord.unlinkOwn),
     post("/api/account/discord/code", discord.linkCode),
+    // Every signed-in page reports its browser errors, whatever the role.
+    post("/api/web-errors", webErrors.report),
     { method: "PUT", pattern: "/api/admin/discord/contact", operator: true, handler: ok(discord.putContact) },
     { method: "PUT", pattern: "/api/admin/discord/react", operator: true, handler: ok(discord.putReact) },
     { method: "PUT", pattern: "/api/admin/discord/role-panel", operator: true, handler: ok(discord.putRolePanel) },
@@ -241,6 +249,10 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/repos/:repo/switch", async (db, req) => await adm.repoSwitch(db, req, req.params.repo!)),
     post("/api/repos/:repo/switch", async (db, req) => await adm.flipRepoSwitch(db, req, req.params.repo!)),
     post("/api/repos/build-feature", adm.buildFeatureSwitch),
+    post("/api/repos/merge-settings", adm.setMergeSettings),
+    post("/api/repos/merge-dry-run", adm.setMergeDryRunRoute),
+    post("/api/repos/merge-check", adm.setMergeCheckRoute),
+    get("/api/repos/:repo/merge-report", async (db, req) => await adm.mergeReportRoute(db, req, req.params.repo!)),
     { method: "GET", pattern: "/api/access", operator: true, handler: ok(adm.accessOverview) },
     { method: "POST", pattern: "/api/access/add", operator: true, handler: ok(async (db, req) => adm.accessAdd(db, req, opts.githubUserId ?? githubUserId)) },
     { method: "POST", pattern: "/api/access/remove", operator: true, handler: ok(adm.accessRemove) },

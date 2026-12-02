@@ -115,7 +115,8 @@ registerTriggerSource("conversations",
   { table: "conversation_cards" },
 );
 
-// The old core's planner inputs (src/db/plan-inputs.ts): a conflict merge, a stale review, a review gate read.
+// The old core's planner inputs (src/db/plan-inputs.ts): a conflict merge, a stale review, a review gate read. review_gates is not
+// frozen: the landing's live review read stores there (src/merge/changes-requested.ts).
 registerTriggerSource("plan-inputs",
   { table: "conflict_merges" },
   { table: "review_state", ops: ["INSERT"], when: "new.stale_at IS NOT NULL" },

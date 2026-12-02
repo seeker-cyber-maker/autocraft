@@ -9,6 +9,8 @@ import { setMainFixApproval } from "../src/data/control/index.ts";
 import { onMainCi, openRedMainPr, redMainBranch, redMainHead, redMainRepoItem } from "../src/item/red-main.ts";
 import { writeRedMainClose, writeRedMainOpen, type RedMainGithub } from "../src/item/red-main-pr.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { mainWaitViolation } from "../src/item/sweep.ts";
+import type { Wait } from "../src/item/contract.ts";
 
 const T = "2026-11-29T10:00:00.000Z";
 const R = "app";
@@ -41,7 +43,8 @@ test("one red-main PR per repo while main is red; green main closes it, and only
   // The writer opened #7.
   await settleEffect(db, open.id, { state: "done", tries: 1, doneAt: T, result: { number: 7, url: "https://github.com/acme/app/pull/7" } });
   await db.prepare("INSERT INTO items (repo, number, kind, state, head_ref, head_oid) VALUES (?, 7, 'pr', 'OPEN', ?, ?)").run(R, redMainBranch(R, sha("a")), sha("e"));
-  await db.write(() => onMainCi(db, R, sha("d"), true, failing, T));
+  // Each default-branch head re-plans the open PR, whatever it waits on: its targets follow the branch's failures.
+  assert.deepEqual(await db.write(() => onMainCi(db, R, sha("d"), true, failing, T)), { repo: R, number: 7 });
   assert.equal((await opens(db)).length, 1, "a red head while the PR is open opens no second one");
   assert.deepEqual(await openRedMainPr(db, R), { repo: R, number: 7 });
 
@@ -110,4 +113,11 @@ test("a close skipped because main was red again does not stop the close of a la
   const after = await closes(db, 7);
   assert.equal(after.length, 2, "the later green head queues its own close");
   assert.ok(after.some((r) => r.state === "pending"), "the new close is still to be sent");
+});
+
+test("the sweep flags a wait on the default branch's failures that names none, or that the red-main PR waits on", () => {
+  const wait = (checks: string[]): Wait => ({ kind: "ci", ref: `main:${R}`, since: T, detail: { head: sha("e"), running: 0, total: 29, main: { sha: sha("a"), checks } } });
+  assert.ok(mainWaitViolation(wait([]), false), "a wait with nothing to wait for");
+  assert.ok(mainWaitViolation(wait(["gate (windows)"]), true), "the PR that fixes the default branch waiting for it");
+  assert.equal(mainWaitViolation(wait(["gate (windows)"]), false), null);
 });

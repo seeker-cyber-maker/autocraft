@@ -2,6 +2,7 @@
 // asked for while a write is under way joins the next.
 import type { Db } from "../db/index.ts";
 import { isFenced } from "../db/fence.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 /** The event loop's setImmediate as the module found it, so tests that mock timers do not hold a batch back. */
 const immediate = globalThis.setImmediate.bind(globalThis);
@@ -25,7 +26,8 @@ export class WriteBatch<T, R> {
       queue.waiting.push({ row, resolve, reject });
       if (queue.running) return;
       queue.running = true;
-      immediate(() => void this.#drain(db, queue));
+      // The rows of several jobs of a worker go in one write: as no job's, so the end of the job that queued first fails none.
+      immediate(() => void outsideJob(() => this.#drain(db, queue)));
     });
   }
 

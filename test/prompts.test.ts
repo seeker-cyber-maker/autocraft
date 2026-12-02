@@ -85,3 +85,16 @@ describe("untrusted text in a frame", () => {
     assert.equal(text.match(/<\/items>/g)?.length, 1);
   });
 });
+
+test("item.session gives a Node repo's session the Node rules and no cargo steps, with the rest of the system prompt shared", () => {
+  const system = (toolchain: "rust" | "node") => claudeParts("item.session", [{ ref: "app#1", toolchain }], false).system ?? "";
+  const rust = system("rust"), node = system("node");
+  assert.match(rust, /cargo clippy/);
+  assert.doesNotMatch(node, /cargo fmt|clippy|--offline with cargo|#\[allow\]/);
+  assert.match(node, /pnpm run <script>/);
+  assert.match(node, /eslint-disable/);
+  const head = rust.slice(0, rust.indexOf("- Never silence"));
+  assert.ok(head.length > 1000 && node.startsWith(head), "the text before the toolchain rules is the same for both");
+  const tail = rust.slice(rust.indexOf("- A task starts from a clean tree"));
+  assert.ok(node.endsWith(tail), "the text after them too");
+});

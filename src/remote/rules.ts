@@ -6,7 +6,7 @@ import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import { itemsFit, type ItemFilter } from "./task-items.ts";
 
-/** Prompts that judge an item: an author or co-author of an item they judge gets their calls only when no other helper that could take them is asking for work. */
+/** Prompts that judge an item: a lower tier never answers them. */
 export { judges } from "../data/runners/index.ts";
 
 export const sameLogin = (a: string | null, b: string): boolean => a !== null && a.toLowerCase() === b.toLowerCase();

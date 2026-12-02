@@ -21,7 +21,7 @@ export const RETIRED_COLUMNS: readonly (readonly [table: string, column: string]
   ["dupe_groups", "decision_id"], ["dupe_groups", "applied_answer"],
   ["dupe_group_items", "decision_id"], ["dupe_group_items", "head"],
   ["items", "jev_failed_hash"],
-  ["mcp_tokens", "idle_claim_at"], ["mcp_tokens", "idle_tiers"], ["mcp_tokens", "idle_repos"], ["mcp_tokens", "machine"],
+  ["remote_calls", "authors"], ["mcp_tokens", "idle_claim_at"], ["mcp_tokens", "idle_tiers"], ["mcp_tokens", "idle_repos"], ["mcp_tokens", "machine"],
   ["agent_runs", "account_id"],
 ];
 

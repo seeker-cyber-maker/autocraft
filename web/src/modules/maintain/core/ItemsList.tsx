@@ -8,7 +8,7 @@ import { useSearchParams } from "react-router-dom";
 import { FunnelIcon, XIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import {
-  COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, KINDS, parseItemQuery, presetOf, QUICK_VIEWS, termValues, tokens, VIEWER_QUERY, withTerm, type Preset, type QueryKey, type QueryTerm,
+  COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, KINDS, parseItemQuery, presetOf, PRIORITIES, QUICK_VIEWS, STEPS, termValues, tokens, VIEWER_QUERY, withTerm, type Preset, type QueryKey, type QueryTerm,
 } from "../../../../../src/core/item-query.ts";
 import { useApi, useQuery } from "../../../api/client";
 import type { ItemKey, ItemsRow, ViewLabel } from "../../../api/v2";
@@ -16,6 +16,7 @@ import { Button } from "../../../ui/atoms/Button";
 import { Chip } from "../../../ui/atoms/Chip";
 import { GithubButton } from "../../../ui/atoms/GithubButton";
 import { Pending } from "../../../ui/atoms/Pending";
+import { Input } from "../../../ui/atoms/Input";
 import { Select } from "../../../ui/atoms/Select";
 import { cn } from "../../../ui/cn";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
@@ -95,6 +96,23 @@ function FilterField({ label, value, onChange, options }: { label: string; value
       <Select id={id} value={value} onChange={(e) => onChange(e.target.value)} className="w-full">
         {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
       </Select>
+    </div>
+  );
+}
+
+/** A filter control for a value with many choices (labels, authors): free text that suggests the values the list shows, applied on Enter, blur or a pick. */
+function FilterSuggest({ label, value, onChange, suggestions }: { label: string; value: string; onChange: (v: string) => void; suggestions: string[] }) {
+  const id = useId();
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  const commit = (v: string) => { const n = v.trim(); if (n !== value) onChange(n); };
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <label htmlFor={id} className="text-xs font-medium text-ink/70">{label}</label>
+      <Input id={id} list={`${id}-list`} value={text} placeholder={t("Any")} className="w-full"
+        onChange={(e) => { setText(e.target.value); if (suggestions.includes(e.target.value)) commit(e.target.value); }}
+        onBlur={() => commit(text)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(text); } }} />
+      <datalist id={`${id}-list`}>{suggestions.map((v) => <option key={v} value={v} />)}</datalist>
     </div>
   );
 }
@@ -198,6 +216,10 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const any: [string, string] = ["", t("Any")];
   // Merged and closed items are not open: picking either drops the open-state term.
   const setStatus = (v: string) => set({ label: v || null, ...(v === "Merged" || v === "Closed" ? { q: withTerm(q, "state", []) || null } : {}) });
+  // Suggestions come from the rows loaded so far.
+  const distinct = (xs: (string | null)[]) => [...new Set(xs.filter((x): x is string => !!x))].sort((a, b) => a.localeCompare(b));
+  const labelChoices = distinct(rows.flatMap((r) => r.labels));
+  const authorChoices = distinct(rows.map((r) => r.author));
   const openK = open ? openKey(open) : null;
   const filterCount = chips.length + (label ? 1 : 0);
   return (
@@ -226,6 +248,12 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
               <FilterField label={t("Repository")} value={one("repo")} onChange={setOne("repo")} options={[any, ...data.repos.map((r): [string, string] => [r, r])]} />
               <FilterField label={t("Type")} value={one("type")} onChange={setOne("type")} options={[any, ["issue", t("Issues")], ["pr", t("Pull requests")]]} />
               <FilterField label={t("Status")} value={label ?? ""} onChange={setStatus} options={[any, ...STATUSES.map((l): [string, string] => [l, `${labelText(l)} (${data.counts[l] ?? 0})`])]} />
+              <FilterField label={t("State")} value={one("state")} onChange={setOne("state")} options={[any, ["open", t("Open")], ["closed", t("Closed")], ["merged", t("Merged")]]} />
+              <FilterSuggest label={t("Label")} value={one("label")} onChange={setOne("label")} suggestions={labelChoices} />
+              <FilterField label={t("Priority")} value={one("priority")} onChange={setOne("priority")} options={[any, ...PRIORITIES.map((p): [string, string] => [p, p])]} />
+              <FilterSuggest label={t("Author")} value={one("author")} onChange={setOne("author")} suggestions={authorChoices} />
+              <FilterField label={t("Step")} value={one("step")} onChange={setOne("step")} options={[any, ...Object.entries(STEPS).map(([v, l]): [string, string] => [v, t(l)])]} />
+              <FilterField label={t("Discord")} value={one("discord")} onChange={setOne("discord")} options={[any, ["mentioned", t("Mentioned")]]} />
               <FilterField label={t("Sort")} value={sort} onChange={(v) => setQ(withTerm(q, "sort", v === "updated" ? [] : [v]))} options={SORT_OPTIONS.map(([v, l]): [string, string] => [v, t(l)])} />
             </div>
           )}
@@ -288,7 +316,8 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
             <span className="font-medium">{t("{n} selected", { n: chosen.length })}</span>
             <TextButton onClick={() => setPicked(new Set())}>{t("Clear")}</TextButton>
           </div>
-          <RequestBox items={chosen} label={t("Command for the selected items")} placeholder={t("merge, review, hold, backlog")} onDone={() => refetch()} />
+          <RequestBox items={chosen} label={t("Command for the selected items")} placeholder={t("merge, review, hold, backlog")} onDone={() => refetch()}
+            quick={[{ text: "review", label: t("Review all") }, { text: "merge", label: t("Merge all") }]} />
         </section>
       )}
     </div>

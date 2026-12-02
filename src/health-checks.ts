@@ -17,6 +17,7 @@ import type { Db } from "./db/index.ts";
 import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
 import { capacityOf, capacityText } from "./runner/capacity.ts";
+import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
@@ -67,7 +68,7 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "freshness";
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows";
   /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
   /** Set on a warning an operator clears by acknowledging it (other than deadline stops). */
@@ -101,6 +102,28 @@ async function runnerCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   }
   const text = Number.isNaN(beat) ? "The runner has not reported" : `The runner has not reported for ${minutes(nowMs - beat)}`;
   return [{ id: "runner", state: "fail", text, brief: text, since: hb, to: "/pipeline" }];
+}
+
+/**
+ * The runner's scale reading (src/runner/scale.ts): warns when more than SCALE_WAITERS_WARN sessions have waited for the
+ * writer lock at every reading for SCALE_WAITERS_MS, or the server's client connections pass SCALE_CONNECTIONS_SHARE of its
+ * max_connections; ok otherwise, with the reading as its text. No reading or a stale one: ok without text (the runner check
+ * covers a runner that stopped reporting).
+ */
+async function scaleCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const m = scaleOf(f.scale);
+  if (!m || nowMs - Date.parse(m.at) > THRESHOLDS.runnerStaleMs) return [ok("scale", "/pipeline")];
+  const s = m.lock;
+  const out: Check[] = [];
+  if (s && m.waitersHighSince && nowMs - Date.parse(m.waitersHighSince) >= SCALE_WAITERS_MS) {
+    const holder = s.oldestHolder ? `; the oldest holder is ${s.oldestHolder.app}, for ${Math.round(s.oldestHolder.ageMs / 100) / 10} s` : "";
+    out.push({ id: "scale", state: "warn", since: m.waitersHighSince, count: s.waiters, to: "/pipeline", brief: "Database writes are waiting for each other",
+      text: `More than ${SCALE_WAITERS_WARN} sessions have waited for the writer lock for ${minutes(nowMs - Date.parse(m.waitersHighSince))} (${s.waiters} now)${holder}` });
+  } else if (s && s.maxConnections > 0 && s.connections > SCALE_CONNECTIONS_SHARE * s.maxConnections) {
+    out.push({ id: "scale", state: "warn", since: m.at, count: s.connections, of: s.maxConnections, to: "/pipeline", brief: "The database is close to its connection limit",
+      text: `The database is close to its connection limit: ${connectionsText(s)}` });
+  }
+  return out.length ? out : [ok("scale", "/pipeline", { text: scaleText(m) })];
 }
 
 /**
@@ -526,39 +549,6 @@ async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Chec
     brief: "Discord calls wait although a Task Runner looks ready" }];
 }
 
-/** Every check, in the order the lists show them. */
-/** Reads a repo needs in the window before the freshness check judges it. */
-const FRESHNESS_MIN_READS = 3;
-
-/**
- * A repo where the merge step could not read, on most of its direct merges over the last day, whether a PR's CI still holds on the default
- * branch (src/merge/fresh.ts): those PRs merge on their CI as it is, so the rule is not working there.
- */
-async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
-  const byRepo = new Map<string, { reads: number; unknown: number; since: string | null; why: string | null }>();
-  for (const r of f.freshness) {
-    const repo = r.target?.slice(0, r.target.lastIndexOf("#"));
-    if (!repo) continue;
-    let d: { result?: unknown; reason?: unknown } = {};
-    try { d = JSON.parse(r.details ?? "{}") as typeof d; } catch { /* a row that does not parse counts as a read */ }
-    const e = byRepo.get(repo) ?? { reads: 0, unknown: 0, since: null, why: null };
-    e.reads++;
-    if (d.result === "unknown") {
-      e.unknown++;
-      if (e.since === null || r.at < e.since) e.since = r.at;
-      if (typeof d.reason === "string") e.why = d.reason;
-    }
-    byRepo.set(repo, e);
-  }
-  const bad = [...byRepo].filter(([, e]) => e.reads >= FRESHNESS_MIN_READS && e.unknown * 2 > e.reads);
-  if (!bad.length) return [ok("freshness", "/pipeline", { group: "freshness" })];
-  return bad.map(([repo, e]) => ({
-    id: `freshness:${repo}`, state: "warn", group: "freshness", repo, since: e.since, count: e.unknown, to: "/pipeline",
-    text: `${shownSlug(repo)}: on ${e.unknown} of ${e.reads} merges in the last day AutoCraft could not read whether the PR's CI still held on the default branch, and merged on its CI as it was${e.why ? ` (${clip(e.why, 160)})` : ""}`,
-    brief: "A repo's merges cannot check that their CI is current",
-  }) satisfies Check);
-}
-
 /** Core faults shown this long after they happened; a deploy that fixes the code makes the next try pass. */
 const CORE_FAULT_SHOWN_MS = 24 * 3_600_000;
 
@@ -585,7 +575,63 @@ async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("core-passes", "/pipeline", { group: "steps" })];
 }
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
+/**
+ * GitHub refuses the app's writes of the "AutoCraft merge" check (no Checks: write permission, or no installation on a repo): merges
+ * in repos whose merge check is on wait for it (src/merge/check.ts). Ok again once a write of the check goes through.
+ */
+async function mergeCheckCheck({ db }: CheckCtx): Promise<Check[]> {
+  const { mergeCheckDeniedSince, mergeCheckUnseen } = await import("./data/merge/index.ts");
+  const [since, unseen] = await Promise.all([mergeCheckDeniedSince(db), mergeCheckUnseen(db)]);
+  if (since !== null) {
+    const { DENIED_REASON } = await import("./merge/check.ts");
+    return [{ id: "merge-check", state: "warn", since, to: "/pipeline", text: `Merges in repositories with the merge check on wait: ${DENIED_REASON}`, brief: "Merges wait for a GitHub App permission" }];
+  }
+  if (unseen.length) {
+    const { MERGE_CHECK_NAME } = await import("./merge/check.ts");
+    return [{ id: "merge-check", state: "warn", since: unseen[0]!.since, to: "/pipeline", text: `GitHub keeps refusing merges for the "${MERGE_CHECK_NAME}" check AutoCraft posts in ${unseen.map((u) => u.repo).join(", ")}: the ruleset may require the check from another app or under another name; the PRs ask a person`, brief: "A ruleset does not accept AutoCraft's merge check" }];
+  }
+  return [ok("merge-check", "/pipeline")];
+}
+
+/**
+ * GitHub refuses the app's writes of the "AutoCraft CI" check in a repo whose CI AutoCraft runs (no Checks: write permission, or no
+ * installation there): its PRs never see their CI result (src/autoci). Ok again once a write of the check goes through there.
+ */
+async function ciCheckCheck({ db }: CheckCtx): Promise<Check[]> {
+  const [{ ciCheckDenied }, { CI_CHECK_NAME }] = await Promise.all([import("./data/build/index.ts"), import("./autoci/report.ts")]);
+  const denied = await ciCheckDenied(db);
+  if (!denied.length) return [ok("ci-check", "/pipeline")];
+  return [{
+    id: "ci-check", state: "warn", since: denied[0]!.since, to: "/pipeline",
+    text: `GitHub refuses the "${CI_CHECK_NAME}" check in ${denied.map((d) => d.repo).join(", ")}: the GitHub App needs the Checks: write permission (and an installation on the repository) to report the CI AutoCraft runs`,
+    brief: "AutoCraft CI waits for a GitHub App permission",
+  }];
+}
+
+/**
+ * A required check that never reports on merge cars holds each such car (src/merge/train/pass.ts readCars): a setup problem of the
+ * repository, not of a PR, so a person sees the repo and the check here. Ok once no car waits for one.
+ */
+async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadCarsNoted }, { UNREPORTED_NOTE }] = await Promise.all([import("./data/merge/index.ts"), import("./merge/train/pass.ts")]);
+  const cars = await loadCarsNoted(db, UNREPORTED_NOTE);
+  const byRepo = new Map<string, { checks: Set<string>; since: string }>();
+  for (const c of cars) {
+    const names = (c.summary ?? "").slice(UNREPORTED_NOTE.length).replace(/^:\s*/, "").split(", ").filter(Boolean);
+    const e = byRepo.get(c.repo) ?? byRepo.set(c.repo, { checks: new Set(), since: c.updatedAt }).get(c.repo)!;
+    for (const n of names) e.checks.add(n);
+  }
+  const out: Check[] = [...byRepo].map(([repo, e]) => ({
+    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/queue",
+    text: `The merge train in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
+    brief: "A merge train waits for a required check",
+  }) satisfies Check);
+  return out.length ? out : [ok("train-checks", "/queue", { group: "steps" })];
+}
+
+/** Every check, in the order the lists show them. */
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

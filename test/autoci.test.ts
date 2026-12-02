@@ -1,0 +1,142 @@
+// AutoCraft CI (src/autoci): a new head gets a build task and an in-progress "AutoCraft CI" check; a newer PR head supersedes the
+// older run (task cancelled, check completed as cancelled); the default branch keeps its oldest run while none has completed since;
+// AutoCraft's CI readers count the check as CI while still leaving out AutoCraft's own merge check; a check that ended without a
+// verdict on the code is told from a failure a CI fix reads, and the default branch's such run runs again a bounded number of times.
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import { ciPass } from "../src/autoci/index.ts";
+import { finalOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
+import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
+import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
+import { parseChecks } from "../src/github/pr-checks.ts";
+import { reposWithNoCi } from "../src/merge/no-ci.ts";
+import type { ExecResult } from "../src/github/exec.ts";
+import { T0, T1, world, type World } from "./world-db.ts";
+
+let current: World | null = null;
+afterEach(() => { current?.close(); current = null; });
+
+const sha = (c: string): string => c.repeat(40);
+type Call = { method: string; path: string; body: { name?: string; head_sha?: string; status?: string; conclusion?: string; details_url?: string; output?: { title?: string } } };
+
+async function pass(w: World, calls: Call[]): Promise<void> {
+  let id = 100 + calls.length;
+  await ciPass(w.db, {
+    mint: async () => "installation-token",
+    exec: async (cmd, args, opts): Promise<ExecResult> => {
+      assert.equal(cmd, "gh");
+      calls.push({ method: args[2]!, path: args[3]!, body: JSON.parse(opts?.input ?? "{}") as Call["body"] });
+      return { code: 0, stdout: JSON.stringify({ id: id++ }), stderr: "" };
+    },
+  });
+}
+
+const mainHead = (w: World, head: string, at: string) => w.db.prepare("INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('app', ?, 'main', 'running', '[]', '[]', ?, ?, ?)").run(head, at, at, at);
+const tasks = (w: World) => w.rows("SELECT id, number, head_sha AS head, state FROM build_tasks WHERE step = 'autocraft-ci' ORDER BY id");
+
+test("a new head runs and posts its check; a newer head supersedes the PR's run; the default branch keeps its oldest run", async (t) => {
+  const w = (current = await (await world()).repo());
+  const baseUrl = process.env.AUTOCRAFT_BASE_URL;
+  t.after(() => { if (baseUrl === undefined) delete process.env.AUTOCRAFT_BASE_URL; else process.env.AUTOCRAFT_BASE_URL = baseUrl; });
+  process.env.AUTOCRAFT_BASE_URL = "https://dash.invalid";
+  await w.pr(1, { head: sha("a") });
+  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
+  await mainHead(w, sha("1"), T0);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('ci:app', 'autocraft')").run();
+  // The repo's CI is AutoCraft's: it counts as having CI before any check of it was read.
+  assert.equal((await reposWithNoCi(w.db, ["app"])).has("app"), false);
+
+  const calls: Call[] = [];
+  await pass(w, calls);
+  assert.deepEqual((await tasks(w)).map((t) => [t.number, t.head, t.state]), [[null, sha("1"), "queued"], [1, sha("a"), "queued"]]);
+  assert.deepEqual(calls.map((c) => [c.method, c.body.head_sha, c.body.status]), [["POST", sha("1"), "in_progress"], ["POST", sha("a"), "in_progress"]]);
+  assert.ok(calls.every((c) => c.body.name === "AutoCraft CI" && /^https:\/\/dash\.invalid\/ci\/\d+\/log$/.test(c.body.details_url ?? "")));
+
+  // The PR moves to b and the default branch to 2: the PR's run at a ends; the branch's run at 1 stays, none having completed.
+  calls.length = 0;
+  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run(sha("b"));
+  await mainHead(w, sha("2"), T1);
+  await w.db.prepare("UPDATE build_tasks SET state = 'running', started_at = ? WHERE step = 'autocraft-ci'").run(T1);
+  await pass(w, calls);
+  const after = await tasks(w);
+  assert.equal(after.find((t) => t.head === sha("a"))?.state, "cancelled");
+  assert.equal(after.find((t) => t.head === sha("1"))?.state, "running");
+  assert.ok(after.some((t) => t.head === sha("b")) && after.some((t) => t.head === sha("2")));
+  const ended = calls.find((c) => c.method === "PATCH" && c.body.status === "completed");
+  assert.equal(ended?.body.conclusion, "cancelled");
+  assert.ok(calls.some((c) => c.method === "POST" && c.body.head_sha === sha("b")));
+
+  // Head 1's run completes; then a third head supersedes head 2's run, since the branch had a completed run since 2 was queued.
+  calls.length = 0;
+  await w.db.prepare("UPDATE build_tasks SET state = 'done', ended_at = ?, results = ? WHERE head_sha = ?").run(T1, JSON.stringify([{ step: "test", exitCode: 0, durationMs: 1000, timedOut: false }]), sha("1"));
+  await pass(w, calls);
+  assert.ok(calls.some((c) => c.body.status === "completed" && c.body.conclusion === "success"));
+  await mainHead(w, sha("3"), "2026-01-03T00:00:00Z");
+  await pass(w, calls);
+  assert.equal((await tasks(w)).find((t) => t.head === sha("2"))?.state, "cancelled");
+});
+
+test("CI reads count the AutoCraft CI check and leave out AutoCraft's merge check", () => {
+  const node = (contexts: object[]) => ({
+    number: 7, state: "OPEN", isDraft: false, headRefOid: sha("c"), mergeable: "MERGEABLE", maintainerCanModify: true,
+    commits: { nodes: [{ commit: { oid: sha("c"), checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: contexts } } } }] },
+  });
+  const merge = { __typename: "CheckRun", name: "AutoCraft merge", status: "IN_PROGRESS", conclusion: null, checkSuite: { workflowRun: null } };
+  const ci = (conclusion: string) => ({ __typename: "CheckRun", name: "AutoCraft CI", status: "COMPLETED", conclusion, checkSuite: { workflowRun: null } });
+  const [red] = parseChecks("app", { pr7: node([merge, ci("FAILURE")]) } as never);
+  assert.deepEqual(red!.checks.map((c) => c.name), ["AutoCraft CI"]);
+  assert.equal(red!.overall, "failure");
+  const [green] = parseChecks("app", { pr7: node([merge, ci("SUCCESS")]) } as never);
+  assert.equal(green!.overall, "success");
+});
+
+test("a fetch the tree broke, and a step that times out on every run, report a failure a CI fix reads; a networked fetch's failure does not", () => {
+  const plan: TaskStep[] = [{ name: "fetch", cmd: ["true"], network: "fetch", timeoutSec: 600 }, { name: "test", cmd: ["true"], network: "none", timeoutSec: 600 }];
+  const failed = (r: Partial<TaskResult> & { step: string }) => ({ state: "failed" as const, summary: null, plan, results: [{ exitCode: 1, durationMs: 1000, timedOut: false, ...r }] });
+  assert.equal(finalOutput(failed({ step: "fetch", exitCode: LOCK_SOURCE_EXIT }), `${SOURCE_REFUSED}\tpackage.json\thttps://packages.example.net/x.tgz\tnot an allowed source`).conclusion, "failure");
+  assert.equal(finalOutput(failed({ step: "fetch" }), "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile").conclusion, "failure");
+  assert.equal(finalOutput(failed({ step: "fetch" }), "ERR_PNPM_FETCH_503 Service Unavailable").conclusion, "timed_out");
+  const hung = failed({ step: "test", exitCode: null, timedOut: true });
+  assert.equal(finalOutput(hung, "running 12 tests").conclusion, "timed_out", "a first timeout runs again");
+  assert.equal(finalOutput(hung, "running 12 tests", 2).conclusion, "failure", "a timeout after the reruns is the code's");
+});
+
+test("the default branch's run that could not run runs again, a bounded number of times", async () => {
+  const w = (current = await (await world()).repo());
+  await mainHead(w, sha("1"), T0);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('ci:app', 'autocraft')").run();
+  let now = Date.parse(T1);
+  const run = () => ciPass(w.db, { now: () => now, mint: async () => "installation-token", exec: async (): Promise<ExecResult> => ({ code: 0, stdout: JSON.stringify({ id: 7 }), stderr: "" }) });
+  await run();
+  let tasksMade = (await tasks(w)).length;
+  for (let i = 0; i < 20; i++) {
+    // Its build fails before any step; the next pass ends and posts the run, a later one may run it again.
+    await w.db.prepare("UPDATE build_tasks SET state = 'failed', ended_at = ?, results = '[]' WHERE step = 'autocraft-ci' AND state = 'queued'").run(new Date(now).toISOString());
+    await run();
+    now += 2 * 60 * 60_000;
+    await run();
+    const n = (await tasks(w)).length;
+    if (n === tasksMade) break;
+    tasksMade = n;
+  }
+  assert.ok(tasksMade > 3, `it ran again (${tasksMade} builds)`);
+  now += 24 * 60 * 60_000;
+  await run();
+  assert.equal((await tasks(w)).length, tasksMade, "past the series the head stays red");
+});
+
+test("a failed run's check text holds the failed step's end first, then the other steps, under the limit with balanced fences", () => {
+  const step = (name: string, n: number, tag: string) => Array.from({ length: n }, (_, i) => `${name} ${tag} line ${i} ${"x".repeat(60)}`).join("\n") + "\n```\n";
+  const t = {
+    state: "failed", summary: null, plan: [{ name: "build" }, { name: "test" }], results: [
+      { step: "build", exitCode: 0, durationMs: 1000 }, { step: "test", exitCode: 1, durationMs: 1000 },
+    ],
+  } as unknown as Parameters<typeof finalOutput>[0];
+  const out = finalOutput(t, "tail", 0, [{ step: "build", text: step("build", 600, "b") }, { step: "test", text: step("test", 600, "t") }]);
+  const text = out.text ?? "";
+  assert.ok(text.length <= LOG_TEXT_MAX);
+  assert.ok(text.includes("test t line 599"));
+  assert.ok(text.includes("earlier lines left out"));
+  assert.ok(text.indexOf("### test") < text.indexOf("### build"));
+  assert.equal((text.match(/^```/gm) ?? []).length % 2, 0);
+});

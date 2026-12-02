@@ -25,10 +25,11 @@ export type ClassifierDuplicates = { of: number[]; by: number[] };
 
 /** `score` is the reach; `savePriorities` writes it only on insert, `rescoreReach` owns it after. */
 export type PriorityRow = { repo: string; number: number; impact: Level; textHash: string; jevImpact: Level | null; jevP: number | null; haikuImpact: Level | null; score: number; model: string; reason: string | null; at: string };
-export type RankBreakdown = { level: Level; rated: Level | null; security: boolean; type: string | null; size: Size; sizeSource: "lines" | "triage" | "default"; reach: number };
+export type RankBreakdown = { level: Level; rated: Level | null; security: boolean; type: string | null; size: Size; sizeSource: "lines" | "triage" | "plan" | "default"; reach: number };
 export type RankRow = { score: number; breakdown: RankBreakdown; computedAt: string };
 /** An open tracked item with its stored level and reach (null before it was rated) and, for a PR, its changed lines. */
-export type RankItemRow = { repo: string; number: number; kind: string; lines: number | null; level: Level | null; reach: number | null };
+/** `planSize`: an issue's newest plan's size estimate (src/task/plan.ts), null without one. */
+export type RankItemRow = { repo: string; number: number; kind: string; lines: number | null; level: Level | null; reach: number | null; planSize: Size | null };
 /** What `loadRankInputs` returns: the items to rank, their settled verdicts (absent: unclassified) and the stored ranks. */
 export type RankInputs = { items: RankItemRow[]; settled: Map<RefKey, Settled>; old: Map<RefKey, { score: number; breakdown: RankBreakdown }> };
 export type RankPut = { repo: string; number: number; score: number; breakdown: RankBreakdown; computedAt: string };

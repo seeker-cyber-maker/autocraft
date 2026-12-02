@@ -65,7 +65,7 @@ async function list(db: Db): Promise<void> {
 
 export const commands = {
   prompts: {
-    summary: USAGE,
+    summary: `${USAGE}; as the shell user ("cli"), with no per-user role check (box operators only)`,
     async run(args: string[]): Promise<void> {
       const [what, id, a, b] = positional(args);
       const repo = flag(args, "--repo"), note = flag(args, "--note") ?? "";

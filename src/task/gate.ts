@@ -12,8 +12,12 @@ import { exec, fixupDir, Git, type Exec } from "../github/git.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
-import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { buildTestOnPod, licencesOnPod, lintOnPod } from "./build-check.ts";
+import { NODE_SOURCE, nodeSilencing, rustAttrChange, TEST_PATH } from "./test-guard.ts";
+import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod } from "./build-check.ts";
+import type { NpmLicenceTarget } from "../worker/node.ts";
+import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
+import { packageJsonChanges } from "../core/package-json.ts";
+import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
@@ -50,6 +54,13 @@ export type GateDeps = {
    * `failed`: Cargo could not resolve the change's dependencies.
    */
   licences(input: GateInput, crates: string[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
+  /**
+   * The licence (an SPDX expression, from its package.json) of each named npm package, a direct dependency of an importer of
+   * the pnpm-lock.yaml in its directory, as the change's lockfiles install it on a fresh build pod, by name; null when it has
+   * none, absent when it was skipped (an optional dependency for another platform). `failed`: the change's lockfile or
+   * package.json could not be installed.
+   */
+  npmLicences(input: GateInput, packages: NpmLicenceTarget[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
 };
 
 const cloneOf = async (input: GateInput): Promise<Git> => {
@@ -67,12 +78,15 @@ export const gateDeps: GateDeps = {
   tree: cloneOf,
   lint: async (input, db) => {
     const tree = await cloneOf(input);
-    const [lint, built] = await Promise.all([lintOnPod(db, input, tree), (await repoHasNoCi(db, input.repo)) ? buildTestOnPod(db, input, tree) : []]);
+    const noCi = await repoHasNoCi(db, input.repo);
+    // In a Node repo with no CI the build and test leaves the lint scripts to the lint step, which compares them with the base.
+    const [lint, built] = await Promise.all([lintOnPod(db, input, tree), noCi ? buildTestOnPod(db, input, tree) : []]);
     return [...lint, ...built];
   },
   pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
   licences: async (input, crates, db) => await licencesOnPod(db, input, crates, await cloneOf(input), licenceAllowed),
+  npmLicences: async (input, packages, db) => await npmLicencesOnPod(db, input, packages, await cloneOf(input), licenceAllowed),
 };
 
 /** `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. */
@@ -176,7 +190,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     };
     note("lease", await lease(db, input));
     step = "mechanical";
-    const ctx = await changeContext(await deps.tree(input), input);
+    const ctx = await changeContext(await deps.tree(input), input, { node: await isNodeRepo(db, input.repo) });
     note("mechanical", mechanical(input, ctx));
     step = "dependencies";
     note("dependencies", await dependencies(input, deps, ctx, db));
@@ -195,6 +209,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (!pushed.ok) return { pass: false, step, problems: [pushProblem(pushed)] };
     return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
+    if (e instanceof GateCannot) return { pass: false, step, problems: [], cannot: e.cannot };
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
     return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300) } };
@@ -283,8 +298,16 @@ export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]
   return out;
 }
 
+/** Whether the repo builds in a node-* toolchain: only then do the gate's npm rules apply. */
+export const isNodeRepo = async (db: Db, repo: string): Promise<boolean> => isNodeToolchain((await repoToolchain(db, repo)).toolchain);
+
 /** What the mechanical and dependency steps read from AutoCraft's clone. */
 export type ChangeContext = {
+  /**
+   * The repo builds in a node-* toolchain: the npm rules apply (silenced type checks and lints in JavaScript and TypeScript,
+   * package.json settings, pnpm-lock.yaml parsing and its direct dependencies). A Rust repo's gate reads none of them.
+   */
+  node: boolean;
   /** The build scripts Cargo runs at the base, at each of the input's other parents, and at the commit; null when that side could not be read. */
   scripts: { base: BuildScripts; parents: BuildScripts[]; commit: BuildScripts };
   /**
@@ -292,6 +315,12 @@ export type ChangeContext = {
    * `parents`: the file at each of the input's other parents, null when that parent has none, "unreadable" when the clone could not give it.
    */
   manifests: Map<string, Manifest | "unreadable">;
+  /** Each changed pnpm-lock.yaml, read as `manifests` are. */
+  lockfiles: Map<string, Manifest | "unreadable">;
+  /** Each changed package.json, read as `manifests` are. */
+  packageJsons: Map<string, Manifest | "unreadable">;
+  /** Each changed pnpm-workspace.yaml, read as `manifests` are. */
+  workspaceYamls: Map<string, Manifest | "unreadable">;
 };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
@@ -309,6 +338,9 @@ function onEverySide<T>(m: Manifest, find: (before: string | null) => T[] | null
 }
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
+const PNPM_LOCK = /(^|\/)pnpm-lock\.yaml$/;
+const PACKAGE_JSON = /(^|\/)package\.json$/;
+const PNPM_WORKSPACE = /(^|\/)pnpm-workspace\.yaml$/;
 
 /** The build scripts at `sha` that exist there: Cargo's default `build.rs` beside a manifest counts only when the file is there. */
 async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
@@ -319,46 +351,76 @@ async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
   return new Set([...scripts].filter((p) => files.has(p)));
 }
 
-export async function changeContext(tree: TreeReader, input: GateInput): Promise<ChangeContext> {
+export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean } = {}): Promise<ChangeContext> {
+  const node = o.node ?? false;
   const parents = input.parents ?? [];
   const scripts = {
     base: await scriptsAt(tree, input.base), parents: await Promise.all(parents.map((p) => scriptsAt(tree, p))), commit: await scriptsAt(tree, input.commit),
   };
-  const manifests: ChangeContext["manifests"] = new Map();
   const read = async (sha: string, path: string): Promise<string | undefined> => {
     const r = await tree.file(sha, path);
     return r.ok ? r.content : undefined;
   };
-  for (const f of input.diff) {
-    if (!MANIFEST.test(f.path) && !(f.from && MANIFEST.test(f.from))) continue;
-    const before = f.status === "added" || (f.from !== undefined && !MANIFEST.test(f.from)) ? null : await read(input.base, f.from ?? f.path);
-    const after = f.status === "deleted" || !MANIFEST.test(f.path) ? null : await read(input.commit, f.path);
-    const at = MANIFEST.test(f.path) ? f.path : f.from!;
-    const others = await Promise.all(parents.map(async (p): Promise<Manifest["parents"][number]> => {
-      const content = await read(p, at);
-      if (content !== undefined) return content;
-      return (await tree.git(["cat-file", "-e", `${p}:${at}`])).code === 0 ? "unreadable" : null;
-    }));
-    manifests.set(f.path, before === undefined || after === undefined ? "unreadable" : { before, after, parents: others });
-  }
-  return { scripts, manifests };
+  const sidesOf = async (named: RegExp): Promise<Map<string, Manifest | "unreadable">> => {
+    const out = new Map<string, Manifest | "unreadable">();
+    for (const f of input.diff) {
+      if (!named.test(f.path) && !(f.from && named.test(f.from))) continue;
+      const before = f.status === "added" || (f.from !== undefined && !named.test(f.from)) ? null : await read(input.base, f.from ?? f.path);
+      const after = f.status === "deleted" || !named.test(f.path) ? null : await read(input.commit, f.path);
+      const at = named.test(f.path) ? f.path : f.from!;
+      const others = await Promise.all(parents.map(async (p): Promise<Manifest["parents"][number]> => {
+        const content = await read(p, at);
+        if (content !== undefined) return content;
+        return (await tree.git(["cat-file", "-e", `${p}:${at}`])).code === 0 ? "unreadable" : null;
+      }));
+      out.set(f.path, before === undefined || after === undefined ? "unreadable" : { before, after, parents: others });
+    }
+    return out;
+  };
+  const none = new Map<string, Manifest | "unreadable">();
+  return {
+    node, scripts, manifests: await sidesOf(MANIFEST), lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
+    workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none,
+  };
 }
 
 /** An instruction's sentences: `.`, `;`, `!` or `?` ends one only before a space or the end, so paths and lint names stay whole. */
 const sentences = (t: string): string[] => t.split(/[.;!?](?=\s|$)|\n/);
 /** A negation just before a verb: "do not allow", "never ignore", "don't remove the". */
 const NEGATED = /\b(not|never|don'?t|no|without)\s+(?:\w+\s+){0,2}$/i;
+/** Before a noun (deletion, removal), verbs that keep the thing also negate it: "avoid the deletion of", "revert the removal of". */
+const NOUN_NEGATED = /\b(not|never|don'?t|no|without|avoid(?:s|ing)?|prevent(?:s|ing)?|revert(?:s|ing)?|undo(?:es|ing)?|restor(?:e|es|ing)|keep(?:s|ing)?|stop(?:s|ping)?)\s+(?:\w+\s+){0,2}$/i;
+const NOUN = /^(deletion|removal)$/i;
 const ALLOW_VERB = /\b(allow|expect|silence|suppress)\b/gi;
 const IGNORE_VERB = /\bignored?\b/gi;
-const DELETE_VERB = /\b(delete|remove|drop|rename)\b/gi;
+const DELETE_VERB = /\b(delete|deletion|remove|removal|drop|rename)\b/gi;
+const CHANGE_VERB = /\b(change|edit|update|add|set|remove|rename|replace|modify)\b/gi;
 const CFG_WORD = /\bcfg\b/gi;
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Whether one sentence of the instruction has the verb, not negated, and names `name` exactly (not as part of a longer name or path). */
 function said(instruction: string, verb: RegExp, name: string): boolean {
   if (!name) return false;
-  const named = new RegExp(`(^|[^\\w:/.-])${escape(name)}($|[^\\w:/-])`);
-  return sentences(instruction).some((s) => named.test(s) && [...s.matchAll(verb)].some((m) => !NEGATED.test(s.slice(0, m.index))));
+  return saidAs(instruction, verb, new RegExp(`(^|[^\\w:/.-])${escape(name)}($|[^\\w:/-])`));
+}
+
+/** Whether one sentence of the instruction has the verb, not negated, and matches `named`. */
+function saidAs(instruction: string, verb: RegExp, named: RegExp): boolean {
+  return sentences(instruction).some((s) => named.test(s) && [...s.matchAll(verb)].some((m) => !(NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index))));
+}
+
+const QUOTED = (name: string): string => `[\`'"]${escape(name)}[\`'"]`;
+/**
+ * How an instruction names a guarded package.json setting: `scripts.<name>`, or the script's name in backticks or quotes
+ * beside the word script (`the \`test\` script`, `script "lint"`); `engines` or `packageManager` in backticks or quotes, or a
+ * field of it (`engines.node`). Never a bare word: "add a test and fix the lint" names no script.
+ */
+function packageKeyNamed(key: string): RegExp {
+  if (key.startsWith("scripts.")) {
+    const n = key.slice("scripts.".length);
+    return new RegExp(`(^|[^\\w:/.-])${escape(key)}($|[^\\w:/-])|\\b[Ss]cripts?\\s+${QUOTED(n)}|${QUOTED(n)}\\s+scripts?\\b`);
+  }
+  return new RegExp(`${QUOTED(key)}|(^|[^\\w:/.-])${escape(key)}\\.\\w`);
 }
 
 /** The names an instruction may use for a lint: its path, and for a tool's lint with a specific name (`clippy::too_many_lines`) that name alone. */
@@ -370,8 +432,11 @@ const lintNames = (lint: string): string[] => {
 /**
  * What a task's instruction asks for in so many words: the one way past the attribute and test checks, per named target. A
  * silenced lint needs its name beside allow, expect, silence or suppress; an ignored test its name beside ignore; a deleted
- * test its name, a test file its path or file name, a test module `mod <name>`, beside delete, remove, drop or rename; a
- * changed test configuration the test or `mod <name>` it guards beside `cfg`. Each in one sentence, the verb not negated.
+ * test its name, a test file its path or file name, a test module `mod <name>`, beside delete, deletion, remove, removal, drop or rename; a
+ * changed test configuration the test or `mod <name>` it guards beside `cfg`; a guarded package.json setting as packageKeyNamed
+ * reads it beside change, edit, update, add, set, remove, rename, replace or modify; a protected file its exact path beside one
+ * of those verbs or delete or drop (`path`, which only a person's instruction carries: see mechanical). Each in one sentence,
+ * the verb not negated (NEGATED; NOUN_NEGATED before deletion or removal).
  */
 function asked(instruction: string | null) {
   const t = instruction ?? "";
@@ -380,6 +445,8 @@ function asked(instruction: string | null) {
     ignore: (test: string | null): boolean => test !== null && said(t, IGNORE_VERB, test),
     deletes: (...names: string[]): boolean => names.some((n) => said(t, DELETE_VERB, n)),
     cfg: (target: string | null): boolean => target !== null && said(t, CFG_WORD, target),
+    changes: (key: string): boolean => saidAs(t, CHANGE_VERB, packageKeyNamed(key)),
+    path: (p: string): boolean => said(t, CHANGE_VERB, p) || said(t, DELETE_VERB, p),
   };
 }
 
@@ -397,6 +464,9 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
   const out: GateProblem[] = [];
   const add = (code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}) => out.push(problem("mechanical", code, detail, at));
   const asks = asked(input.task.instruction);
+  // A trust path changes only at a person's word: an instruction AutoCraft wrote from a review may quote the PR's own text.
+  const person = input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE;
+  const pathAsked = (p: string): boolean => person && asks.path(p);
   const { base: scriptsBase, parents: scriptsParents, commit: scriptsCommit } = ctx.scripts;
   const before = new Map<string, number>(), after = new Map<string, number>(), modsBefore = new Map<string, number>(), modsAfter = new Map<string, number>();
   const count = (m: Map<string, number>, names: string[]) => { for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); };
@@ -411,8 +481,18 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     for (const p of new Set(sides.flatMap(([, s]) => [...(s ?? [])])))
       if (from.every((s) => s!.has(p) !== scriptsCommit.has(p)) && !touched.has(p)) add("protected-path", `${p} ${scriptsCommit.has(p) ? "becomes" : "stops being"} a build script`, { path: p });
   for (const f of input.diff) {
-    for (const p of new Set([f.from, f.path].filter((x): x is string => !!x)))
-      if (sides.some(([, s]) => trustPath(p, s)) || isLicenceOrOwnership(p)) add("protected-path", `${p} is a protected file`, { path: p });
+    for (const p of new Set([f.from, f.path].filter((x): x is string => !!x))) {
+      // In a Node repo pnpm-workspace.yaml is judged by its settings below.
+      if (ctx.node && PNPM_WORKSPACE.test(p)) continue;
+      if ((sides.some(([, s]) => trustPath(p, s)) && !pathAsked(p)) || isLicenceOrOwnership(p)) add("protected-path", `${p} is a protected file`, { path: p });
+    }
+    const ws = ctx.workspaceYamls.get(f.path);
+    if (ws === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
+    else if (ws && !pathAsked(f.path)) {
+      const changed = onEverySide(ws, (b) => pnpmWorkspaceChanges(b, ws.after));
+      if (changed === null) add("protected-path", `${f.path} uses YAML the gate does not read (anchors, aliases, tags or merge keys), so its settings could not be checked`, { path: f.path });
+      else for (const k of changed) add("protected-path", `${f.path} changes \`${k}\`, a pnpm setting that decides how packages are installed (only catalog, catalogs, allowBuilds, onlyBuiltDependencies and packages may change)`, { path: f.path });
+    }
     if (f.symlink) add("symlink", `${f.path} is a symbolic link`, { path: f.path });
     if (f.binary) add("binary", `${f.path} is a binary file`, { path: f.path });
     if (modeChanged(f)) add("mode-change", `${f.path} gets file mode ${f.mode}`, { path: f.path });
@@ -432,6 +512,18 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
       for (const lint of onEverySide(m, (b) => lintsAllowed(b, m.after)) ?? [])
         if (!asks.allow([lint])) add("allow-attribute", `${f.path} sets lint ${lint} to allow`, { path: f.path, ...lineAt(f.patch, lint.split("::").pop()!) });
     }
+    if (ctx.node && NODE_SOURCE.test(f.path))
+      for (const s of nodeSilencing(f.patch)) if (!asks.allow(s.lints)) add("allow-attribute", `${f.path}:${s.line} adds \`${s.text}\`, which switches ${s.what} off`, { path: f.path, line: s.line });
+    const pkg = ctx.packageJsons.get(f.path);
+    if (pkg === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
+    else if (pkg) {
+      const changed = onEverySide(pkg, (b) => packageJsonChanges(b, pkg.after, { newScripts: false }), (c) => c.key);
+      if (changed === null) add("protected-path", `${f.path} does not parse as a JSON object`, { path: f.path });
+      else for (const c of changed) if (!asks.changes(c.key)) add("protected-path", `${f.path} changes \`${c.key}\`, which decides how the repository is checked or installed`, { path: f.path, ...pkgLineAt(f.patch, c.key) });
+    }
+    const lock = ctx.lockfiles.get(f.path);
+    if (lock === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
+    else if (lock && onEverySide(lock, (b) => npmDependencyChanges(b, lock.after)) === null) add("protected-path", `${f.path} does not parse as a pnpm lockfile`, { path: f.path });
     if (!f.path.endsWith(".rs") && !f.from?.endsWith(".rs")) continue;
     const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
     count(before, r.testsBefore);
@@ -481,31 +573,69 @@ function changedLines(patch: string): ChangedLine[] {
 const DEPENDENCY_KINDS: readonly TaskKind[] = ["do", "implement"];
 
 /**
- * Step 3: a changed dependency only for do and implement, and only with an allowed licence. Read from both sides of each
- * manifest, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
+ * Step 3: a changed dependency only for do and implement, and only with an allowed licence. A Rust dependency is an entry of a
+ * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
  * there. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
  * the problems of the other steps.
  */
-export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
+export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences" | "npmLicences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
   const changes = input.diff.flatMap((f) => {
     const m = ctx.manifests.get(f.path);
     if (!m || m === "unreadable") return [];
     const changed = onEverySide(m, (b) => dependencyChanges(b, m.after), (d) => `${d.name}\0${d.crate}\0${d.kept}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lineAt(f.patch, d.name) }));
   });
-  if (!changes.length) return [];
-  const kind = input.task.kind;
-  if (!DEPENDENCY_KINDS.includes(kind))
-    return changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, { path: c.path, ...(c.line !== undefined && { line: c.line }) }));
-  const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
-  if (!kept.length) return [];
-  const licences = await deps.licences(input, kept, db);
-  if (!(licences instanceof Map)) return [problem("dependencies", "dependency-licence", licences.failed)];
-  return kept.flatMap((crate) => {
-    const l = licences.get(crate) ?? null;
-    if (l === null) return [problem("dependencies", "dependency-licence", `${crate} names no licence`)];
-    return licenceAllowed(l) ? [] : [problem("dependencies", "dependency-licence", `${crate} is licensed ${l}, which is not on the allowed list`)];
+  const npm = input.diff.flatMap((f) => {
+    const m = ctx.lockfiles.get(f.path);
+    if (!m || m === "unreadable") return [];
+    const changed = onEverySide(m, (b) => npmDependencyChanges(b, m.after), (d) => `${d.importer}\0${d.name}\0${d.kept}\0${d.version}`);
+    return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lockLineAt(f.patch, d.name) }));
   });
+  if (!changes.length && !npm.length) return [];
+  const kind = input.task.kind;
+  if (!DEPENDENCY_KINDS.includes(kind)) {
+    const at = (c: { path: string; line?: number }) => ({ path: c.path, ...(c.line !== undefined && { line: c.line }) });
+    return [
+      ...changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, at(c))),
+      ...npm.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.name}${c.importer === "." ? "" : ` of ${c.importer}`}; a ${kind} task may change only the locked versions of indirect packages`, at(c))),
+    ];
+  }
+  const out: GateProblem[] = [];
+  const judge = (name: string, l: string | null) => {
+    if (l === null) out.push(problem("dependencies", "dependency-licence", `${name} names no licence`));
+    else if (!licenceAllowed(l)) out.push(problem("dependencies", "dependency-licence", `${name} is licensed ${l}, which is not on the allowed list`));
+  };
+  const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
+  if (kept.length) {
+    const licences = await deps.licences(input, kept, db);
+    if (!(licences instanceof Map)) return [problem("dependencies", "dependency-licence", licences.failed)];
+    for (const crate of kept) judge(crate, licences.get(crate) ?? null);
+  }
+  // A workspace package (`link:`) is the repository's own code, under its own licence.
+  const added: NpmLicenceTarget[] = npm.filter((c) => c.kept && c.version !== null && !c.version.startsWith("link:"))
+    .map((c) => ({ dir: c.path.slice(0, -"pnpm-lock.yaml".length).replace(/\/$/, "") || ".", importer: c.importer, name: c.name, version: c.version!, optional: c.optional }));
+  if (added.length) {
+    const licences = await deps.npmLicences(input, added, db);
+    if (!(licences instanceof Map)) return [...out, problem("dependencies", "dependency-licence", licences.failed)];
+    for (const name of new Set(added.map((p) => p.name))) if (licences.has(name)) judge(name, licences.get(name) ?? null);
+  }
+  return out;
+}
+
+/** The file line of the first changed line of a package.json patch that holds `key` (a script by its name) as a JSON key, added lines first. */
+function pkgLineAt(patch: string, key: string): { line?: number } {
+  const k = new RegExp(`^\\s*"${escape(key.startsWith("scripts.") ? key.slice("scripts.".length) : key)}"\\s*:`);
+  const lines = changedLines(patch);
+  const hit = lines.find((l) => l.added && k.test(l.text)) ?? lines.find((l) => k.test(l.text));
+  return hit ? { line: hit.line } : {};
+}
+
+/** The file line of the first added line of a pnpm-lock.yaml patch that names package `name` as a key. */
+function lockLineAt(patch: string, name: string): { line?: number } {
+  const k = escape(name);
+  const key = new RegExp(`^\\s*(?:'${k}'|"${k}"|${k}):`);
+  const hit = changedLines(patch).find((l) => l.added && key.test(l.text));
+  return hit ? { line: hit.line } : {};
 }
 
 /** The licences a new dependency may carry (SPDX identifiers): permissive licences only. */

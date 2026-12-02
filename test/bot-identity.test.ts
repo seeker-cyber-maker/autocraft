@@ -4,8 +4,6 @@
 // model call. GitHub and git are faked.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
-import { AUTO_RULE } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { endRun, insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
 import { infraLayerOf } from "../src/effects/infra.ts";
@@ -38,42 +36,6 @@ async function appWorld() {
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   return w;
 }
-
-test("under the app identity a batch is built and opened as the app's bot, with no user account", async () => {
-  const w = await appWorld();
-  installFactsDeps({ freshness: async () => ({ fresh: false, why: "main moved" }), sensitive: async () => [] });
-  for (const n of [2, 3]) {
-    await w.pr(n);
-    await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
-    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
-      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, 'batch', ?, ?)`).run(n, AUTO_RULE, T0, `sha${n}`, T0, `sha${n}`, T0, T0);
-    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
-      VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, `sha${n}`, T0, T0);
-  }
-  const base = w.gh.batchDeps();
-  const authors: string[] = [], pushes: string[] = [];
-  let userReads = 0;
-  const exec: Exec = async (cmd, args, opts) => {
-    if (cmd === "gh" && args[0] === "api" && args[1] === "user") { userReads++; return forbidden; }
-    const a = own(args);
-    if (cmd === "git" && a[0] === "commit-tree") authors.push(opts?.env?.GIT_AUTHOR_EMAIL ?? "");
-    if (cmd === "git" && a[0] === "push") pushes.push(a.find((x) => x.startsWith("https://")) ?? "");
-    return base.exec(cmd, args, opts);
-  };
-  const events: MergeEvent[] = [];
-  await runQueue(w.db, "app", { id: 1, resumes: 0 }, {
-    merge: w.gh.mergeDeps(), batch: { ...base, exec, bot, writer: appLane(w.gh.querier) }, log: () => {}, apply: async (e) => { events.push(e); },
-  });
-
-  const joined = events.filter((e) => e.kind === "joined-batch").map((e) => e.item.number).sort();
-  assert.deepEqual(joined, [2, 3], "both PRs join the batch");
-  assert.ok(authors.length >= 2 && authors.every((a) => a === BOT_EMAIL), "every merge commit is the bot's");
-  assert.deepEqual(pushes, [`https://github.com/${slugOf("app")}.git`], "the batch branch goes to the repo itself, the app has no fork");
-  assert.ok(w.gh.writesOf("pr").length > 0, "the batch PR opens");
-  assert.equal(w.gh.writesOf("assign").length, 0, "the bot is assigned nothing");
-  assert.equal(userReads, 0, "no user account is asked for");
-  assert.equal(await pipelineLogin(w.db), "", "the bot is not recorded as the pipeline login");
-});
 
 test("an implement try whose push failed is pushed again by the next try with no model call", async () => {
   const w = await appWorld();

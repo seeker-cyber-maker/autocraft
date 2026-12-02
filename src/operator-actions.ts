@@ -1,7 +1,7 @@
-// The operator release of a PR held by a failed single-PR integration batch: the batch is set aside so the merge queue
-// considers the PR again. It changes only local tables, is audited and writes nothing to GitHub.
+// The operator release of a PR the merge train ejected from a car at its head: the ejection is set aside so the merge queue considers
+// the PR again. It changes only local tables, is audited and writes nothing to GitHub.
 import { loadPrMirror } from "./data/mirror/index.ts";
-import { supersedeFailedBatch } from "./data/merge/index.ts";
+import { loadEjectionsAt, releaseEjection } from "./data/merge/index.ts";
 import { headOf } from "./core/rules.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
@@ -32,25 +32,22 @@ async function openItem(db: Db, repo: string, n: number): Promise<Item> {
   return r;
 }
 
-/** Marks the failed batch that holds the PR's current head superseded, keeping its summary, so the merge queue considers the PR again. */
+/** Sets aside the ejection that holds the PR's current head, so the merge queue considers the PR again. */
 export async function batchAgain(db: Db, by: string, repo: string, n: number): Promise<void> {
   const it = await openItem(db, repo, n);
   if (it.kind !== "pr") throw new ActionError(409, `${repo}#${n} is not a pull request`);
-  if (!it.head) throw new ActionError(409, `${repo}#${n} is not held by a failed batch at its current head`);
-  let batch: number;
-  try {
-    batch = (await supersedeFailedBatch(db, by, { repo, number: n, head: it.head })).id;
-  } catch (e) {
-    throw new ActionError(409, (e as Error).message);
-  }
+  const ejection = it.head ? (await loadEjectionsAt(db, [{ repo, number: n, head: it.head }])).get(`${repo}#${n}@${it.head}`) : undefined;
+  if (!it.head || !ejection) throw new ActionError(409, `${repo}#${n} is not held by a merge-car ejection at its current head`);
+  const why = `${by} set the ejection aside`;
+  await releaseEjection(db, by, { repo, number: n, head: it.head }, ejection.car, why);
   // The core re-reads the item at once: nothing else it waits on marks the release.
   const item = { repo, number: n };
-  await emit(db, { item, at: new Date().toISOString(), key: `batch-again:${batch}`, kind: "merge-event", event: { kind: "left-batch", item, batch, reason: `${by} set the failed batch aside` } });
+  await emit(db, { item, at: new Date().toISOString(), key: `batch-again:${ejection.car}`, kind: "merge-event", event: { kind: "left-car", item, car: ejection.car, reason: why } });
 }
 
 export const commands = {
   item: {
-    summary: "item batch-again REPO NUMBER --by LOGIN: release a PR held by a failed integration batch",
+    summary: "item batch-again REPO NUMBER --by LOGIN: release a PR held by a merge-car ejection",
     async run(args: string[]): Promise<void> {
       const [sub, repo, num] = args;
       const by = args[args.indexOf("--by") + 1];
@@ -61,7 +58,7 @@ export const commands = {
       const db = await openDb();
       try {
         await batchAgain(db, by, repo, Number(num));
-        console.log(`${repo}#${num}: released from its failed batch`);
+        console.log(`${repo}#${num}: released from its ejection`);
       } catch (e) {
         if (!(e instanceof ActionError) && typeof (e as { status?: unknown }).status !== "number") throw e;
         console.error((e as Error).message);

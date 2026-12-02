@@ -20,6 +20,7 @@ import { loadLabeledNotes } from "../data/stages/index.ts";
 import { classifyRun, loadTriageFacts } from "../data/triage/index.ts";
 import type { ClsRow } from "../data/triage/types.ts";
 import type { Db } from "../db/index.ts";
+import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 export type TriageKind = "classify" | "referee" | "prioritize" | "embed" | "dupes" | "dupes-compare" | "label";
 export type TriageAction = { kind: TriageKind; params?: Record<string, unknown> };
@@ -256,7 +257,7 @@ export function runnable(due: readonly TriageDue[], by: By): { may: TriageDue[];
 
 type ItemRowIn = { repo: string; number: number; kind: string; title: string | null; body: string | null; additions: number | null; deletions: number | null; changed_files: number | null; author_association: string | null };
 const itemOfRow = (r: ItemRowIn): Item => ({
-  repo: r.repo, number: Number(r.number), kind: r.kind === "pr" ? "pr" : "issue", title: r.title ?? "", body: r.body ?? "",
+  repo: r.repo, number: Number(r.number), kind: r.kind === "pr" ? "pr" : "issue", title: r.title ?? "", body: withoutBotBlocks(r.body),
   lines_changed: r.additions === null || r.deletions === null ? null : Number(r.additions) + Number(r.deletions), files_changed: r.changed_files === null ? null : Number(r.changed_files), author_association: r.author_association,
 });
 

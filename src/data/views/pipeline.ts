@@ -15,7 +15,7 @@ export async function loadPipelineOverview(db: Db, o: { steps: string[]; stages:
   const [lastJobs, stageStates, counts, syncRuns, values] = await db.together(() => Promise.all([
     loadLastJobPerStep(db, o.steps, o.hidden),
     loadStageStates(db, o.stages),
-    countJobs(db, ["queued", "running"], o.hidden),
+    countJobs(db, ["queued", "running", "waiting"], o.hidden),
     loadSyncRuns(db, o.syncRuns),
     settings(db, o.settingKeys),
   ]));

@@ -1,6 +1,8 @@
 // Reads and writes of the effects outbox (design 3.6), on SQLite and Postgres. T1.7.
 import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import type { Effect, EffectRow, EffectState } from "../../effects/contract.ts";
 
 type Raw = { id: number; payload: string; state: string; tries: number; next_at: string; created_at: string; done_at: string | null; error: string | null; result: string | null };
@@ -10,62 +12,104 @@ const rowOf = (r: Raw): EffectRow => ({
   createdAt: r.created_at, doneAt: r.done_at, error: r.error, result: r.result === null ? null : JSON.parse(r.result),
 });
 
-/** Inserts the effects as pending and returns the ids of those added; an effect whose key exists already is skipped (id 0 is never returned). */
+/** Kinds of which an item keeps one pending effect: a newer one settles the older ones still pending as superseded. */
+const ONE_PENDING: readonly Effect["kind"][] = ["status-comment", "merge-check"];
+
+/**
+ * Inserts the effects as pending, in their order (ids grow with it), and returns the ids of those added; an effect whose key
+ * exists already is skipped (id 0 is never returned). One status comment and one merge check per item: an older one still
+ * waiting would overwrite the new state with a stale one, so it is settled as superseded. 2 statements per 1,000 effects.
+ */
 export async function insertEffects(db: Db, effects: Effect[], at: string): Promise<number[]> {
+  if (!effects.length) return [];
   const q = queryDb(db);
   const ids: number[] = [];
-  for (const e of effects) {
-    const res = await q.get(q.k.insertInto("main.effects").values({
-      repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: e.as,
-      state: "pending", tries: 0, next_at: at, created_at: at,
-    }).onConflict((oc) => oc.doNothing()).returning("id"));
-    if (res) {
-      ids.push(res.id);
-      // One status comment per item: an older one still waiting would overwrite this state line with a stale one.
-      if (e.kind === "status-comment") {
-        await q.run(q.k.updateTable("main.effects").set({ state: "done", done_at: at, result: JSON.stringify({ superseded: res.id }) })
-          .where("repo", "=", e.item.repo).where("number", "=", e.item.number).where("kind", "=", "status-comment")
-          .where("state", "=", "pending").where("id", "<", res.id));
+  const newest = new Map<string, { repo: string; number: number; kind: string; id: number }>();
+  await db.write(async () => {
+    for (const part of kx.batches(effects)) {
+      const rows = await q.all(q.k.insertInto("main.effects").values(part.map((e) => ({
+        repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: e.as,
+        state: "pending", tries: 0, next_at: at, created_at: at,
+      }))).onConflict((oc) => oc.doNothing()).returning(["id", "repo", "number", "kind"]));
+      for (const r of rows) {
+        const id = Number(r.id);
+        ids.push(id);
+        const key = `${r.kind}\t${r.repo}#${Number(r.number)}`;
+        if (ONE_PENDING.includes(r.kind as Effect["kind"]) && id > (newest.get(key)?.id ?? 0)) newest.set(key, { repo: r.repo, number: Number(r.number), kind: r.kind, id });
       }
     }
-  }
-  return ids;
+    const k = q.k as any;
+    for (const part of kx.chunks([...newest.values()].map((n) => ({ ...n, result: JSON.stringify({ superseded: n.id }) })))) {
+      const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", kind: "text", id: "bigint", result: "text" }, "v");
+      await q.run(k.updateTable("main.effects").from(v)
+        .set((eb: any) => ({ state: "done", done_at: at, result: eb.ref("v.result") }))
+        .where((eb: any) => eb.and([eb("effects.repo", "=", eb.ref("v.repo")), eb("effects.number", "=", eb.ref("v.number")), eb("effects.kind", "=", eb.ref("v.kind")),
+          eb("effects.state", "=", "pending"), eb("effects.id", "<", eb.ref("v.id"))])));
+    }
+  });
+  return ids.sort((a, b) => a - b);
 }
 
-/** Pending effects due at `now`, oldest first. */
+/** Kinds that must not be sent while an older one of the item is backing off (a stale state line must not overwrite a newer one). */
+export const ORDERED_KINDS: readonly Effect["kind"][] = ["status-comment", "comment-edit", "merge-check"];
+
+/**
+ * Pending effects due at `now`, oldest first, that may be sent now: none while an older effect of its item is claimed by a
+ * run (so an item's effects go out in order, one at a time), and an ordered kind (ORDERED_KINDS) not while an older one of
+ * its kind on the item is waiting to be tried again. 1 statement.
+ */
 export async function dueEffects(db: Db, now: string, limit: number): Promise<EffectRow[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
-    .where("state", "=", "pending").where("next_at", "<=", now).orderBy("id").limit(limit));
+  const rows = await q.all(q.k.selectFrom("main.effects as e").select(["e.id", "e.payload", "e.state", "e.tries", "e.next_at", "e.created_at", "e.done_at", "e.error", "e.result"])
+    .where("e.state", "=", "pending").where("e.next_at", "<=", now)
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("main.effects as o").select("o.id")
+      .whereRef("o.repo", "=", "e.repo").whereRef("o.number", "=", "e.number").whereRef("o.id", "<", "e.id").where("o.state", "=", "pending")
+      .where((ob) => ob.or([ob("o.leased_until", ">", now), ob.and([ob("e.kind", "in", [...ORDERED_KINDS]), ob("o.kind", "=", ob.ref("e.kind")), ob("o.next_at", ">", now)])])))))
+    .orderBy("e.id").limit(limit));
   return rows.map(rowOf);
 }
 
 /**
- * Claims a due effect before it is sent: moves its next_at to the end of a lease, only if it is still pending at the next_at the
- * caller read. False when another worker claimed or settled it first. A row whose worker died is due again when the lease ends.
+ * Claims due effects before they are sent: moves next_at and leased_until to the end of a lease, only for the rows still
+ * pending and due at `now`. Returns the ids claimed; one another run claimed or settled first is left out. A row whose run
+ * died is due again when the lease ends. One statement that takes only its row locks.
  */
-export async function claimEffect(db: Db, id: number, readNextAt: string, leaseUntil: string): Promise<boolean> {
+export async function claimEffects(db: Db, ids: readonly number[], now: string, leaseUntil: string): Promise<Set<number>> {
+  if (!ids.length) return new Set();
   const q = queryDb(db);
-  const r = await q.run(q.k.updateTable("main.effects").set({ next_at: leaseUntil }).where("id", "=", id).where("state", "=", "pending").where("next_at", "=", readNextAt));
-  return r.changes > 0;
+  const rows = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.effects").set({ next_at: leaseUntil, leased_until: leaseUntil })
+    .where((eb) => kx.inList(db, eb.ref("id"), ids, "bigint")).where("state", "=", "pending").where("next_at", "<=", now).returning("id"))));
+  return new Set(rows.map((r) => Number(r.id)));
 }
 
-/** Whether an earlier effect of the same kind on the item is still pending and not due (backing off or leased): this one waits for it. */
-export async function hasEarlierPending(db: Db, row: EffectRow, now: string): Promise<boolean> {
+/** Gives back claimed effects that were not sent: each due again at the next_at it had, while the lease is still this one. */
+export async function releaseEffects(db: Db, rows: readonly { id: number; nextAt: string }[], leaseUntil: string): Promise<void> {
+  if (!rows.length) return;
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.effects").select("id").where("repo", "=", row.effect.item.repo).where("number", "=", row.effect.item.number)
-    .where("kind", "=", row.effect.kind).where("state", "=", "pending").where("id", "<", row.id).where("next_at", ">", now).limit(1));
-  return !!r;
+  const k = q.k as any;
+  const v = kx.valuesTable(db, rows.map((r) => ({ id: r.id, next_at: r.nextAt })), { id: "bigint", next_at: "text" }, "v");
+  await retryRows(db, () => atomically(db, 1, () => q.run(k.updateTable("main.effects").from(v).set((eb: any) => ({ next_at: eb.ref("v.next_at"), leased_until: null }))
+    .where((eb: any) => eb.and([eb("effects.id", "=", eb.ref("v.id")), eb("effects.state", "=", "pending"), eb("effects.leased_until", "=", leaseUntil)])))));
 }
 
-/** Moves a pending effect; false when it was not pending any more (another worker took it). */
+/** The items (`repo#number`) with a pending effect of `kind`. 1 statement. */
+export async function pendingEffectItems(db: Db, kind: Effect["kind"]): Promise<Set<string>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["repo", "number"]).where("state", "=", "pending").where("kind", "=", kind));
+  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
+}
+
+/**
+ * Moves a pending effect and ends its claim; false when it was not pending any more (another worker took it). One statement
+ * that takes only its row lock; inside a transaction it joins it.
+ */
 export async function settleEffect(db: Db, id: number, patch: { state: EffectState; tries: number; nextAt?: string; doneAt?: string | null; error?: string | null; result?: unknown }): Promise<boolean> {
   const q = queryDb(db);
-  const set: Record<string, unknown> = { state: patch.state, tries: patch.tries, error: patch.error ?? null };
+  const set: Record<string, unknown> = { state: patch.state, tries: patch.tries, error: patch.error ?? null, leased_until: null };
   if (patch.nextAt !== undefined) set.next_at = patch.nextAt;
   if (patch.doneAt !== undefined) set.done_at = patch.doneAt;
   if (patch.result !== undefined) set.result = JSON.stringify(patch.result);
-  const r = await q.run(q.k.updateTable("main.effects").set(set).where("id", "=", id).where("state", "=", "pending"));
+  const r = await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.effects").set(set).where("id", "=", id).where("state", "=", "pending"))));
   return r.changes > 0;
 }
 

@@ -19,6 +19,8 @@ export type CommentRequest = {
   canWrite: boolean;
   /** The pull request's head the comment was written at. */
   head?: string;
+  /** When the comment was written (its created_at): the time the person's command is recorded at. */
+  at?: string;
   now?: () => string;
 };
 
@@ -32,6 +34,7 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
     via: "github",
     replyTo: `comment:${o.commentId}`,
     ...(o.head ? { head: o.head } : {}),
+    ...(o.at ? { at: o.at } : {}),
   // A comment's reading runs while the comment queue waits, with the longer wait nobody is held by; a `do` waits on the item
   // for the sender's runner.
   }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, readWaitMs: READ_BACKGROUND_WAIT_MS, ...(o.now ? { now: o.now } : {}) });

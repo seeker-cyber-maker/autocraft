@@ -19,13 +19,17 @@ import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-err
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
 import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
+import { itemDomain } from "./db/domains.ts";
+import { domainWrite } from "./db/domain-write.ts";
+import { formalReviews, gateRow, writerReviews } from "./merge/writer-reviews.ts";
+import { readGate } from "./merge/changes-requested.ts";
 import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
 import { effect } from "./db/effects.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, finishSyncRun, listItems, loadItemReads, loadRepos, loadSyncPlan,
-  markReposReconciled, markReposRead, markReposSyncedByError, saveItems, saveRepoList, saveSyncState, startSyncRun,
+  markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
   type CommentInsert, type ItemEntry, type ItemRowInput, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
 
@@ -45,7 +49,7 @@ export const REPOS_QUERY = `
 query($login: String!, $after: String) {
   rateLimit { cost remaining resetAt }
   repositoryOwner(login: $login) {
-    repositories(first: 100, after: $after, isArchived: false) {
+    repositories(first: 25, after: $after, isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
         name visibility defaultBranchRef { name }
@@ -63,9 +67,12 @@ export const COMMENTS = "comments(last: 20) { nodes { id author { login __typena
 export const PR_EXTRA = `isDraft mergedAt mergedBy { login } additions deletions changedFiles
   headRefName headRefOid headRepository { nameWithOwner } baseRefName
   closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } } }`;
+/** Writer opinions the sync reads per PR: a PR with more keeps its last complete reading (the landing reads up to 100 live). */
+const MIRRORED_OPINIONS = 20;
 export const PR_FULL = `maintainerCanModify mergeable reviewDecision
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt body url state commit { oid } comments { totalCount } } }`;
+  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt body url state commit { oid } comments { totalCount } } }
+  ${formalReviews(MIRRORED_OPINIONS)}`;
 
 export function itemsQuery(kind: Kind, detail: Detail): string {
   const [conn, stateType] = kind === "issue" ? ["issues", "IssueState"] : ["pullRequests", "PullRequestState"];
@@ -353,15 +360,15 @@ type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When t
  * `readAt` is when the read of these nodes started (before its first GitHub request), stored as `item_reads.synced_at`, so a
  * read that began before a change never passes for one made after it (src/github/commands.ts compares it with a comment's time).
  */
-async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes: Node[], force = false, readAt: string = iso(new Date())): Promise<void> {
-  await writeNodes(db, nodes.map((n) => ({ repo, kind, detail, n })), { force, readAt });
+async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes: Node[], force = false, readAt: string = iso(new Date()), client?: Querier): Promise<void> {
+  await writeNodes(db, nodes.map((n) => ({ repo, kind, detail, n })), { force, readAt, client });
 }
 
 /**
  * Writes items of any repos, kinds and detail levels in one write transaction. `inside` runs last in that transaction, also
  * when nothing needed writing, so what it records commits with the items or not at all.
  */
-async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void> } = {}): Promise<void> {
+async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
   const readAt = opts.readAt ?? iso(new Date());
   const live = appSlug();
   if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
@@ -372,13 +379,39 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
   }));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
+  // Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them; a PR with more than the page
+  // carries keeps its stored reading until a targeted read of it (after this write) stores the complete one.
+  const truncated: { repo: string; number: number }[] = [];
+  const gates = nodes.flatMap((w) => {
+    const o = w.kind === "pr" && w.detail === "full" ? w.n.latestOpinionatedReviews : null;
+    if (!o || !Array.isArray(o.nodes)) return [];
+    if ((o.totalCount ?? 0) > o.nodes.length) { truncated.push({ repo: w.repo, number: w.n.number }); return []; }
+    return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
+  });
   // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
-  await db.write(async () => {
+  // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
+  // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
+  // ends are withdrawn in it, by compare-and-sets on their state, as the item core's steps withdraw theirs.
+  const write = async (): Promise<void> => {
     const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
+    if (gates.length) await saveGates(db, gates);
     if (opts.inside) await opts.inside();
     await emitMirrorChanges(db, keys, before);
-  });
+  };
+  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write);
+  else await db.write(write);
+  if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
+}
+
+/** One targeted read of a PR whose writer opinions did not fit the sync's page, with the landing's selection (up to 100). A failed read counts like the landing's. */
+async function readTruncatedGate(db: Db, client: Querier, repo: string, number: number): Promise<void> {
+  try {
+    await readGate(db, client, repo, number, (line) => console.warn(line), new Date().toISOString());
+  } catch (e) {
+    if (isFenced(e)) throw e;
+    console.warn(`  ${repo}#${number}: its reviews were not stored: ${(e as Error).message}`);
+  }
 }
 
 // `repositoryOwner` serves organizations and users alike.
@@ -403,16 +436,17 @@ const iso = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 
 // Reads a repo's items, newest first, down to `cutoff` (everything when null). Moves no high water.
 async function readRepoSince(db: Db, client: Querier, name: string, cutoff: string | null): Promise<{ count: number; newest: string }> {
-  // Before the first request: every page of this read counts as read from here on (never later than its own request).
-  const startedAt = iso(new Date());
   let newest = "";
   let count = 0;
   for (const kind of ["issue", "pr"] as const) {
     const passes: [Detail, string[]][] = [["full", ["OPEN"]], ["light", kind === "issue" ? ["CLOSED"] : ["CLOSED", "MERGED"]]];
     for (const [detail, states] of passes) {
+      // Each page is stored with the time before its own request: a reading never passes for one made after it.
+      let sentAt = iso(new Date());
       for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states), cutoff)) {
         await noteMissed(db, nodes.map((n: Node) => ({ repo: name, n })));
-        await writePage(db, name, kind, detail, nodes, false, startedAt);
+        await writePage(db, name, kind, detail, nodes, false, sentAt, client);
+        sentAt = iso(new Date());
         count += nodes.length;
         for (const n of nodes) if (n.updatedAt > newest) newest = n.updatedAt;
       }
@@ -592,7 +626,7 @@ export type SearchResult = { count: number; newest: string | null; slices: numbe
  * Writes the items in one transaction. When it fails for another reason than the fence, they are written one by one, so every item that
  * can be stored is, and the first error is thrown after.
  */
-async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; inside?: () => Promise<void> } = {}): Promise<void> {
+async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
   try {
     await writeNodes(db, items, o);
   } catch (e) {
@@ -600,7 +634,7 @@ async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; insid
     console.warn(`  ${items.length} items failed to write in one transaction (${(e as Error).message}): writing them one by one`);
     let first: unknown = null;
     for (const w of items) {
-      try { await writeNodes(db, [w], { readAt: o.readAt }); } catch (e1) {
+      try { await writeNodes(db, [w], { readAt: o.readAt, client: o.client }); } catch (e1) {
         if (isFenced(e1)) throw e1;
         first ??= e1;
         console.warn(`  ${w.repo}#${w.n.number}: not stored: ${(e1 as Error).message}`);
@@ -657,7 +691,7 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     out.mark = null;
     const inside = settled && progress ? () => progress(settled) : undefined;
     await noteMissed(db, items);
-    await writeEach(db, items, { readAt: startedAt, inside });
+    await writeEach(db, items, { readAt: startedAt, inside, client });
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }
@@ -945,10 +979,11 @@ export async function writeItemNode(db: Db, repo: string, n: Node | null | undef
 // (no consumer reads a state other than OPEN, CLOSED and MERGED) and audited.
 export async function reconcileRepo(db: Db, client: Querier, name: string, now: Date = new Date()): Promise<{ open: number; updated: number; gone: number }> {
   const listed = new Set<string>();
-  const startedAt = iso(new Date());
   for (const kind of ["issue", "pr"] as const) {
+    let sentAt = iso(new Date());
     for await (const nodes of fetchPages(client, kind, "full", name, ["OPEN"])) {
-      await writePage(db, name, kind, "full", nodes, false, startedAt);
+      await writePage(db, name, kind, "full", nodes, false, sentAt, client);
+      sentAt = iso(new Date());
       for (const n of nodes) listed.add(`${kind}\t${n.number}`);
     }
   }
@@ -957,7 +992,7 @@ export async function reconcileRepo(db: Db, client: Querier, name: string, now: 
   const goneRefs: string[] = [];
   // Every item is stored with the time its own request was sent; a page's worth shares one write.
   const read: (NodeWrite & { readAt: string })[] = [];
-  const store = async (): Promise<void> => { if (read.length) await writeEach(db, read.splice(0)); };
+  const store = async (): Promise<void> => { if (read.length) await writeEach(db, read.splice(0), { client }); };
   let failed: unknown = null;
   const attempt = async (f: () => Promise<void>): Promise<void> => {
     try { await f(); } catch (e) {
@@ -1068,9 +1103,11 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (reached > (orgHigh as string)) closing.push(async () => void await advanceOrgHighWater(db, reached));
       const last = plan.state.search_catchup_at;
       if (!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) {
+        // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
+        // following run, which would keep each of them from reaching the chores after the poll.
+        await saveSyncState(db, { search_catchup_at: started });
         const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing);
         items += c.count;
-        state.search_catchup_at = started;
       }
       // One org-wide search covers every tracked repo, so each counts as synced now.
       // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
@@ -1091,7 +1128,14 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS) {
         // First: a repo the listing finds gone was synced until now.
         await close();
-        await refreshRepoList(db, client, tracked, plan.failing);
+        // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
+        // run goes on to the chores after the poll.
+        try {
+          await refreshRepoList(db, client, tracked, plan.failing);
+        } catch (e) {
+          if (isFenced(e)) throw e;
+          console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+        }
       }
     } else {
       syncFailures = 0;

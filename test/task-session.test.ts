@@ -184,7 +184,7 @@ test("an issue's task gets no PR diff, a CI fix whose failure logs are not serve
   const deps: ReviewContextDeps = {
     ownDiffs: async () => ({ ok: true, before: diff("y").replace("@@ -1 +1 @@", "@@ -4 +4 @@"), after }),
     merged: async () => ({ ok: false, tooLarge: false, error: "unused" }),
-    prDiff: async () => ({ ok: false, tooLarge: false, error: "unused" }),
+    prDiff: async () => ({ ok: true, text: after }),
     upstreams: async () => [],
     baseRef: async () => "main",
   };

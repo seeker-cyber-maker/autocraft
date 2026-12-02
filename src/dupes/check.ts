@@ -14,6 +14,7 @@ import { loadItems } from "../data/mirror/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { savePairVerdicts, type PairKey, type PairVerdictPut } from "../data/triage/index.ts";
 import type { Db } from "../db/index.ts";
+import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** The two items of a pair, as its call names them. */
 const pairRefs = (p: DupePair): { repo: string; number: number }[] => [{ repo: p.repo, number: p.a.number }, { repo: p.repo, number: p.b.number }];
@@ -28,7 +29,7 @@ export async function pairInputs(db: Db, keys: readonly PairKey[]): Promise<Dupe
   const item = (repo: string, n: number) => {
     const r = items.get(`${repo}#${n}`);
     if (!r) throw new Error(`${repo}#${n} is not in the database`);
-    return { number: r.number, kind: r.kind as "pr" | "issue", state: r.state, title: r.title ?? "", body: r.body ?? "" };
+    return { number: r.number, kind: r.kind as "pr" | "issue", state: r.state, title: r.title ?? "", body: withoutBotBlocks(r.body) };
   };
   return keys.map((k) => ({ ref: pairRef(k.repo, k.a, k.b), repo: k.repo, a: item(k.repo, k.a), b: item(k.repo, k.b) }));
 }

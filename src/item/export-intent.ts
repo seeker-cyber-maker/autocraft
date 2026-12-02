@@ -46,7 +46,7 @@ function oldPart(c: Command): Record<string, unknown> | null {
   switch (c.word) {
     case "review": case "backlog": case "hold": case "resume": return { word: c.word };
     case "merge": return { word: "merge" };
-    case "implement": return { word: "implement" };
+    case "implement": return { word: c.reviewFirst ? "review" : "implement" };
     case "fix": return c.parts === null ? { word: "fix-up" } : { word: "fix", part: c.parts.join(", ") };
     case "drop": return { word: "drop", part: c.part };
     case "weight": return { word: "weight", weight: c.weight };
@@ -136,6 +136,14 @@ export function foldExport(item: ItemKey, kind: ItemKind, w: OldWorkflow | null,
           break;
         }
         case "implement": {
+          // The old core has no review that goes on to implement: `review and implement` goes back as a review, which comes back
+          // to the person, so nothing is implemented without the review.
+          if (c.reviewFirst) {
+            const r = answered(live("review"));
+            row = { ...r, approvedBy: null, approvedAt: null, approvedVia: null };
+            kindOf ??= r.id === null ? "started" : "set";
+            break;
+          }
           const r = answered(live("implement"));
           row = c.thenMerge ? { ...r, approvedBy: by.login, approvedAt: by.at, approvedVia: oldVia(by.via) } : r;
           kindOf = c.thenMerge ? "approved" : kindOf ?? "started";

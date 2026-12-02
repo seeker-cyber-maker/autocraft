@@ -13,6 +13,7 @@ import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
+import { MergeTrain } from "./MergeTrain";
 import { labelText, StateLine } from "./StateLine";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
@@ -23,15 +24,16 @@ const Empty = ({ text }: { text: string }) => <EmptyState className="px-0 py-0 t
 export function HomeV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:home", (a) => a.v2.home());
   if (!d) return <Pending error={error} />;
-  const calls = d.runners.reduce((n, r) => n + r.runs, 0);
-  const runnerLine = d.runners.length === 0
+  // A server of the release before runnerCount sends only the logins with runs.
+  const { connected, runs: calls } = d.runnerCount ?? { connected: d.runners.length, runs: d.runners.reduce((n, r) => n + r.runs, 0) };
+  const runnerLine = connected === 0
     ? t("0 Task Runners connected")
-    : d.runners.length === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: d.runners.length, n: calls });
+    : connected === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: connected, n: calls });
   return (
     <Page narrow title={t("Home")}>
       <Link to="/runner" className="flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
-        <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", d.runners.length ? "bg-ok" : "bg-bad")} />
-        <span className="min-w-0 flex-1">{runnerLine}{d.runners.length === 0 && <span className="font-semibold text-accent-ink"> · {t("Set up a Task Runner")}</span>}</span>
+        <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", connected ? "bg-ok" : "bg-bad")} />
+        <span className="min-w-0 flex-1">{runnerLine}{connected === 0 && <span className="font-semibold text-accent-ink"> · {t("Set up a Task Runner")}</span>}</span>
       </Link>
       <Section title={t("Needs your answer")}>
         {d.inbox.length === 0 ? <Empty text={t("Nothing waits for you.")} /> : (
@@ -87,25 +89,18 @@ export function QueueV2View(_: ViewProps) {
   const agents = useQuery("v2:agents", (a) => a.v2.agents()).data;
   if (!d) return <Pending error={error} />;
   const live = [...(agents?.running ?? []), ...(agents?.queued ?? [])];
+  const queued = d.repos.filter((r) => r.entries.length > 0);
+  const idle = d.repos.filter((r) => r.entries.length === 0).map((r) => r.repo);
   return (
     <Page narrow title={t("Work queue")}>
       {live.length > 0 && <Section title={t("Tasks")}><TaskRows tasks={live} /></Section>}
-      {d.repos.map((r) => (
-        <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`}>
-          {r.entries.length === 0 ? <Empty text={t("Nothing is queued to merge.")} /> : (
-            <Rows>{r.entries.map((e) => (
-              <li key={ref(e.item)} className="flex flex-col gap-1 px-3 py-2.5">
-                <div className="flex flex-wrap items-baseline gap-x-3 text-sm">
-                  <span className="num text-ink/60">#{e.place}</span><ItemLink k={e.item} title={e.title} />
-                  <span className="text-ink/60">{e.mode === "batch" ? t("batch {n}", { n: e.batch ?? 0 }) : e.mode === "direct" ? t("direct") : ""}{e.fresh ? ` · ${t("CI fresh")}` : ""}{e.redMain ? ` · ${t("red main")}` : ""}</span>
-                </div>
-                <StateLine s={e} />
-                {e.refused && <p className="text-sm text-warn">{e.refused}</p>}
-              </li>
-            ))}</Rows>
-          )}
+      {queued.map((r) => (
+        <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`} count={r.entries.length}>
+          <MergeTrain r={r} />
         </Section>
       ))}
+      {queued.length === 0 && <Empty text={t("Nothing is queued to merge.")} />}
+      {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
     </Page>
   );
 }

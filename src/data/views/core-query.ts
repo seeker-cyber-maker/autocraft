@@ -40,10 +40,13 @@ export function coreFacts(db: Db, repos: readonly string[], r: QueryReader, inne
     .leftJoin(mentions.as("dm"), (j: any) => j.onRef("dm.repo", "=", "s.repo").onRef("dm.number", "=", "s.number"))
     .leftJoin(closers.as("cl"), (j: any) => j.onRef("cl.repo", "=", "s.repo").onRef("cl.issue", "=", "s.number"))
     .leftJoin("main.item_areas as ia", (j: any) => j.onRef("ia.repo", "=", "s.repo").onRef("ia.number", "=", "s.number"))
+    .leftJoin("main.merge_checks as mc", (j: any) => j.onRef("mc.repo", "=", "s.repo").onRef("mc.number", "=", "s.number"))
+    .leftJoin("main.pr_checks as pc", (j: any) => j.onRef("pc.repo", "=", "s.repo").onRef("pc.number", "=", "s.number"))
     .where((eb: any) => eb.and([inRepos("s.repo"), ...inner(eb)]))
     .select((eb: any) => [
       "s.repo", "s.number", "s.kind", "s.state", "s.goal", "s.wait_kind", "s.parked_kind", "s.started_by", "s.approved_by", "s.parked_by", "s.author_ask_by",
-      "s.weight", "s.parts", "s.pr_number", "s.merge_mode", "s.updated_at", "i.is_draft", "i.title", "i.author", "i.labels", "i.ci_state", "i.head_oid", "r.score", "ia.area",
+      "s.weight", "s.parts", "s.pr_number", "s.merge_mode", "s.updated_at", "i.is_draft", "i.title", "i.author", "i.labels", "i.head_oid", "r.score", "ia.area",
+      ciWithoutOwnCheck(eb).as("ci_state"),
       eb.ref("i.state").as("gh_state"), eb.ref("i.created_at").as("gh_created"), eb.ref("i.updated_at").as("gh_updated"),
       // As the pipeline judges authors: the repo's collaborators are the team, bots aside.
       eb.case().when(eb.and([eb("i.author", "is not", null), eb(eb.fn.coalesce("i.author_association", eb.val("")), "not in", MAINTAINER_ASSOCIATIONS), eb.not(bot(eb))])).then(1).else(0).end().as("outside"),
@@ -52,11 +55,29 @@ export function coreFacts(db: Db, repos: readonly string[], r: QueryReader, inne
       eb.fn.coalesce("dm.n", eb.lit(0)).as("discord"),
       // Staff see the level with the security raise; others the rated level, which says nothing about security findings.
       eb.case().when(rank("$.rated"), "is", null).then(null).else(r.staff ? rank("$.level") : rank("$.rated")).end().as("priority"),
-      eb.case().when(rank("$.sizeSource"), "=", "lines").then(rank("$.size")).else(null).end().as("size"),
+      eb.case().when(rank("$.sizeSource"), "in", ["lines", "plan"]).then(rank("$.size")).else(null).end().as("size"),
       rank("$.type").as("classified"),
       eb.case().when("s.kind", "=", "pr").then(kx.jsonNum(db, "i.closing_issues", "$[0]")).else(eb.fn.coalesce("s.pr_number", "cl.pr")).end().as("linked"),
     ]);
 }
+
+/**
+ * The PR's CI rollup without AutoCraft's own "AutoCraft merge" check (src/merge/check.ts). While that check is in progress at the
+ * head, GitHub's rollup reads PENDING whatever the other checks do; the stored checks at the head, which leave it out, say what they
+ * do. Stored checks that all ran SKIPPED or NEUTRAL roll up to SUCCESS; none at all is no CI.
+ */
+const ciWithoutOwnCheck = (eb: any) => {
+  const lit = kx.literal;
+  return eb.case()
+    .when(eb.and([eb("i.ci_state", "=", lit("PENDING")), eb("mc.status", "=", lit("in_progress")), eb("mc.head", "=", eb.ref("i.head_oid")), eb("pc.head_oid", "=", eb.ref("i.head_oid"))]))
+    .then(eb.case()
+      .when("pc.overall", "=", lit("success")).then(lit("SUCCESS"))
+      .when("pc.overall", "=", lit("failure")).then(lit("FAILURE"))
+      .when("pc.overall", "=", lit("pending")).then(lit("PENDING"))
+      .when(eb.and([eb("pc.overall", "=", lit("none")), eb("pc.checks", "<>", lit("[]"))])).then(lit("SUCCESS"))
+      .end())
+    .else(eb.ref("i.ci_state")).end();
+};
 
 /** The labels of `x` include one of `names`, case-insensitively. */
 const hasLabel = (db: Db, eb: kx.AnyEb, names: string[]) =>

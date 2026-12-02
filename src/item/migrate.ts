@@ -27,9 +27,9 @@ import type { Command } from "../commands/contract.ts";
 import { AUTO_RULE, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, itemId, type Ask, type AuthorAsk, type By, type Goal, type ItemKey, type ItemKind, type ItemRow, type Parked, type Part, type Reduced, type RunnerFacts, type State, type Surface, type Via } from "./contract.ts";
 import { loadRouteView, ruleTakesUp, runnerRoute } from "../runner/core-route.ts";
 import { reduceItem } from "./reduce.ts";
-import { prefetchFreshness } from "./facts.ts";
 import { ask } from "./questions.ts";
 import { view } from "./view.ts";
+import { itemDomain } from "../db/domains.ts";
 
 /** The event key of the migration's one event per item: its presence marks the item migrated. */
 export const MIGRATE_EVENT = "core-v2-migrate";
@@ -329,8 +329,6 @@ export type MigrateDeps = {
   ruleCheck: (db: Db, now: string) => Promise<RuleCheck>;
   /** Releases a workspace of an ended fix session. */
   endWorkspace: (db: Db, id: number) => Promise<boolean>;
-  /** Reads a PR's freshness from git into the loader's cache, before the item's transaction (no git runs inside one). */
-  prefetchFreshness: (db: Db, item: ItemKey, o: { mayMerge: boolean }) => Promise<unknown>;
 };
 
 export const migrateDeps: MigrateDeps = {
@@ -343,7 +341,6 @@ export const migrateDeps: MigrateDeps = {
     return (o) => ruleWhyOf(o, (repo) => tracked.get(repo)?.on ?? false, (repo) => runnerRoute(route, { row: null, repo, kind: "review" }));
   },
   endWorkspace: (db, id) => endWorkspace(db, id),
-  prefetchFreshness: (db, item, o) => prefetchFreshness(db, item, o),
 };
 
 const PAGE = 500;
@@ -429,10 +426,8 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
     };
     try {
       let got: Done | "already";
-      // The row's goal is written inside the item's transaction, so it is named here; the automatic rule's event sets merge.
-      if (i.kind === "pr" && (i.row.goal === "merge" || i.event === "auto-eligible")) await deps.prefetchFreshness(db, i.item, { mayMerge: true });
       try {
-        got = await db.write(one);
+        got = await db.write(one, { locks: [itemDomain(i.item)] });
       } catch (e) {
         if (!(e instanceof DryRun)) throw e;
         got = e.result;

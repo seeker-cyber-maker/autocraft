@@ -8,9 +8,10 @@ import { rankOf, sizeOfLines, type RankBreakdown, type RankInput, type Size } fr
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
-/** Size of an item: the changed lines for a PR; an issue has no size input (default). */
-export function sizeOfItem(kind: string, lines: number | null): Pick<RankInput, "size" | "sizeSource"> {
-  if (kind === "issue" || lines === null) return { size: null, sizeSource: "default" };
+/** Size of an item: the changed lines for a PR; for an issue its newest plan's estimate (default without one). */
+export function sizeOfItem(kind: string, lines: number | null, planSize: Size | null = null): Pick<RankInput, "size" | "sizeSource"> {
+  if (kind === "issue") return planSize ? { size: planSize, sizeSource: "plan" } : { size: null, sizeSource: "default" };
+  if (lines === null) return { size: null, sizeSource: "default" };
   return { size: sizeOfLines(lines), sizeSource: "lines" };
 }
 
@@ -24,7 +25,7 @@ export async function runRank(db: Db, nowMs: number = Date.now()): Promise<{ ite
   for (const r of items) {
     const k = `${r.repo}#${r.number}`;
     const s = settled.get(k);
-    const { score, breakdown } = rankOf({ level: r.level, reach: r.reach, label: s?.label ?? null, security: s?.flags.includes("security") ?? false, ...sizeOfItem(r.kind, r.lines) });
+    const { score, breakdown } = rankOf({ level: r.level, reach: r.reach, label: s?.label ?? null, security: s?.flags.includes("security") ?? false, ...sizeOfItem(r.kind, r.lines, r.planSize) });
     keep.add(k);
     const prev = old.get(k);
     if (prev && prev.score === score && JSON.stringify(prev.breakdown) === JSON.stringify(breakdown)) continue;

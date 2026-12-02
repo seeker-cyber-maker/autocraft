@@ -120,6 +120,9 @@ test("the gate's extra checkouts are set to the old mtime", (t) => {
 test("the split copy of a tree matches cp -a, keeps large hard links inside the copy only, and keeps what the target holds", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "warm-cp-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  // Under a set-group-ID temp dir (a pod volume with fsGroup) cp -a keeps the bit its new directories inherit and the
+  // reference would differ from the source; clearing it here keeps the source, the copy and the reference comparable.
+  chmodSync(root, 0o700);
   const from = join(root, "from"), to = join(root, "to"), ref = join(root, "ref");
   const deep = join(from, "debug", "deps", "u1", "a", "b", "c");
   mkdirSync(deep, { recursive: true });
@@ -147,7 +150,8 @@ test("the split copy of a tree matches cp -a, keeps large hard links inside the 
   execFileSync("cp", ["-a", `${from}/.`, `${ref}/`]);
   rmSync(join(ref, "debug", "deps", "u1", "a", "b", "c", ".cargo-lock"));
   execFileSync("touch", ["-r", deep, join(ref, "debug", "deps", "u1", "a", "b", "c")]);
-  const listing = (d: string) => execFileSync("find", [d, "-printf", "%P %y %m %T@ %l %s\\n"]).toString().split("\\n").sort().join("\\n");
+  // A directory's size is file-system metadata cp -a does not copy: on XFS it follows the inode numbers its entries got.
+  const listing = (d: string) => execFileSync("find", [d, "-type", "d", "-printf", "%P %y %m %T@\\n", "-o", "-printf", "%P %y %m %T@ %l %s\\n"]).toString();
   const [x, y] = [listing(to).split("\n"), listing(ref).split("\n")];
   assert.equal(x.length, y.length);
   assert.deepEqual(x.filter((l) => !y.includes(l)), y.filter((l) => !x.includes(l)));

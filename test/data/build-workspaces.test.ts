@@ -27,7 +27,7 @@ async function seedEnv(db: Db, id = "kube", settings: object = {}): Promise<void
   await q.run(q.k.insertInto("main.build_envs").values({ id, label: id, kind: "kubernetes", slots: 1, key_hash: "x", created_at: AT, settings: JSON.stringify(settings) }));
 }
 
-const req = (repo: string, over: object = {}) => ({ repo, baseSha: SHA, envId: "kube", owner: "me", ciCheckout: false, ...over });
+const req = (repo: string, over: object = {}) => ({ repo, baseSha: SHA, envId: "kube", owner: "me", ciCheckout: false, toolchain: "rust-stable", ...over });
 
 async function ready(db: Db, ids: number[]): Promise<void> {
   await moveWorkspaces(db, ids.map((id) => ({ id, from: ["requested"], to: "ready" as const })), AT);
@@ -229,8 +229,8 @@ both("workspace calls: a claim takes only the live lease's queued calls, refusal
     { workspace_id: w!, tool: "seed", args: "{}", state: "done", created_at: AT, run_id: 7, n: null, result: null, started_at: null, deadline_at: null, finished_at: null },
     { workspace_id: w!, tool: "shell", args: "{}", state: "queued", created_at: LATER, run_id: 8, n: null, result: null, started_at: null, deadline_at: null, finished_at: null },
   ]);
-  assert.deepEqual(await claimQueuedCalls(db, w!, ended), [], "a call with no live lease claims nothing");
-  assert.deepEqual(await claimQueuedCalls(db, w!, leased), [{ id: mine, tool: "shell", args: '{"cmd":"ls"}', runId: 7 }]);
+  assert.deepEqual(await claimQueuedCalls(db, w!, ended, "test:1"), [], "a call with no live lease claims nothing");
+  assert.deepEqual(await claimQueuedCalls(db, w!, leased, "test:1"), [{ id: mine, tool: "shell", args: '{"cmd":"ls"}', runId: 7 }]);
   assert.deepEqual((await loadRunningCalls(db, w!, leased)).map((r) => r.id), [mine]);
   assert.deepEqual(await refuseQueuedCalls(db, w!, ended, '{"text":"over"}'), [other]);
   assert.equal((await loadCallResult(db, other!, w!))!.state, "failed");

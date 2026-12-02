@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { exprOf, inList, ref, schemaEb, type AnyEb, type Eb, type Ex } from "../../db/kx.ts";
 
-import { earlierRunCall as jobsEarlierRunCall, resumingJobs } from "../jobs/fragments.ts";
+import { earlierRunCall as jobsEarlierRunCall, openRunCall, resumingJobs } from "../jobs/fragments.ts";
 
 const MANUAL_ONLY_KEY = "manual_only";
 
@@ -16,6 +16,23 @@ export function leasedRunOf(db: Db, callId: number): SelectQueryBuilder<any, any
 /** leasedRunOf for several calls. */
 export function leasedRunsOf(db: Db, callIds: number[]): SelectQueryBuilder<any, any, { run_id: number | null }> {
   return queryDb(db).k.selectFrom("remote_calls").select("run_id").where(inList(db, "id", callIds, "bigint")).where("state", "=", "leased");
+}
+
+/** The runs of every live lease: a workspace's host serves the calls queued under any of them. */
+export function leasedRuns(db: Db): SelectQueryBuilder<any, any, { run_id: number | null }> {
+  return queryDb(db).k.selectFrom("remote_calls").select("run_id").where("state", "=", "leased").where("run_id", "is not", null);
+}
+
+/**
+ * The `remote_calls` rows bound to workspace `workspaceId` (callWorkspaceId's rule), with `id`, `state` and `run_id`: its read-only
+ * siblings (remote_calls.workspace_id) and the call workspaces.remote_call_id names when that call names no workspace of its own.
+ */
+export function boundCallsOf(db: Db, workspaceId: number): SelectQueryBuilder<any, any, { id: number; state: string; run_id: number | null }> {
+  const k = queryDb(db).k;
+  return k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where((eb) => eb.or([
+    eb("workspace_id", "=", workspaceId),
+    eb.and([eb("workspace_id", "is", null), eb("id", "in", k.selectFrom("main.workspaces").select("remote_call_id").where("id", "=", workspaceId))]),
+  ]));
 }
 
 /** The run of the call in any state: what its last lease ran under. */
@@ -31,10 +48,13 @@ export function adoptableCall(eb: Eb): Expression<SqlBool> {
 /** A `remote_calls` row (unaliased) of an earlier run of a resumed job that has not ended: it waits for adoption with no caller. */
 export const earlierRunCall = jobsEarlierRunCall;
 
-/** Agent run ids of adoptable calls of resuming jobs: they stay running until the resumed run reads the reply or the job ends. */
+/**
+ * Agent run ids of adoptable calls of resuming jobs and of open task runs (openRunCall): they stay running until the resumed run or
+ * the task's next job reads the reply, or the job or the task run ends.
+ */
 export function keptRuns(db: Db): SelectQueryBuilder<any, any, { run_id: number | null }> {
   return queryDb(db).k.selectFrom("remote_calls").select("run_id").where("run_id", "is not", null)
-    .where((eb) => adoptableCall(eb)).where("job_id", "in", resumingJobs(db));
+    .where((eb) => adoptableCall(eb)).where((eb) => eb.or([eb("job_id", "in", resumingJobs(db)), openRunCall(db, eb, "remote_calls.id")]));
 }
 
 /** Scalar subquery: when the call was queued (`since`, ms). */

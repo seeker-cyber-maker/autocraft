@@ -3,7 +3,7 @@
 // asks failed-twice instead of the same task starting forever (a ci-fix "not the PR's" ends so too).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { itemId, type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
+import { type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
 import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
@@ -28,7 +28,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
   const row: ItemRow = {
     item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: null, weight: 5,
     parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
-    wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 0, updatedAt: T0,
+    wait: null, parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 0, updatedAt: T0,
   };
   const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[] };
   let ids = 0;
@@ -72,10 +72,10 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
         kind: "pr", item, row: structuredClone(s.row), now, question: null,
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: [] },
         tries: { [kind]: { head: HEAD, since: null, work: counted.length, infra: 0 } }, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } as unknown as Facts;
     },
     next,
@@ -88,7 +88,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
     enqueue: async (_db, effects) => effects.map(() => 0),
     followUpEffects: async () => [],
     postMergeReviewDue: async () => false,
-    onMainCi: async () => {},
+    onMainCi: async () => null,
     emit: async () => {},
   };
   return { s, deps, add, spec };
@@ -182,7 +182,7 @@ test("fix: a push marks the trigger's parts; a fix that finds them already made 
   }
 });
 
-test("ci-fix: a push ends pushed; a failure that is not the PR's counts as a try while CI stays red", async () => {
+test("ci-fix: a push ends pushed; a failure that is not the PR's is no failed try, so its ends ask nobody", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   try {
@@ -199,9 +199,8 @@ test("ci-fix: a push ends pushed; a failure that is not the PR's counts as a try
 
     const { ends, w: w2 } = await nothingTwice(db, ciFixKind, trigger, { outcome: "nothing-to-do", summary: "The default branch fails the same test", notThePrs: true });
     assert.ok(ends.every((e) => e.end === "outcome" && e.outcome === "nothing-to-do" && e.result.notThePrs === true));
-    assert.equal(w2.s.asked.length, 1);
-    assert.equal(w2.s.asked[0]!.kind, "failed-twice");
-    assert.ok(itemId(w2.s.asked[0]!.item) === itemId(item));
+    // next() goes on from such ends (an update, a rerun) and asks only after both (test/item-next.test.ts).
+    assert.equal(w2.s.asked.length, 0, "no failed-twice question");
   } finally {
     await t.close();
   }
@@ -233,6 +232,16 @@ test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merg
     });
     assert.equal(seed?.commit, MERGED, "the batch's failure is reproduced on a merge, not at the bare head");
     assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the commit the batch was built on");
+
+    // A red-main PR whose own CI does not show the failures: seeded at its head merged with the red default-branch head they were read at.
+    parents.length = 0;
+    const redMain: Task = { ...task, trigger: { failingChecks: ["gate / test"], failingTests: ["decode_empty"], ciAt: BASE, redMain: true } };
+    await mergedSeed(db, redMain, {
+      source: async () => ({ git, head: HEAD, defaultBranch: "main", defaultHead: MAIN }),
+      tested: async () => { throw new Error("a default-branch failure reads no pull_request run"); },
+      identity: async () => ({ name: "AutoCraft", email: "autocraft@example.invalid" }),
+    });
+    assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the red default-branch head");
   } finally {
     await t.close();
   }

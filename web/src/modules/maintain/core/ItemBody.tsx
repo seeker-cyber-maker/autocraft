@@ -37,12 +37,18 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   const urlTab = params.get("tab");
   const tab: "main" | DockSide = urlTab === "github" || urlTab === "events" ? urlTab : "main";
   const focus = params.get("event");
-  // A running try's progress line comes from its model call: the log follows call changes only while a try of the item runs.
+  // A running try's progress line comes from its model call: the log follows call changes only while a try of the item runs, and
+  // workspace changes while a try's workspace is being prepared or its model call has shown nothing yet.
   const [running, setRunning] = useState(false);
-  const log = usePagedQuery(`v2:events:${repo}#${number}`, (a, before) => a.v2.events(repo, number, before), (p) => p.older, { keepPageMs: EARLIER_PAGE_KEEP_MS, ...(running && { moreTopics: ["remote-calls"] }) });
+  const [preparing, setPreparing] = useState(false);
+  const more = [...(running ? ["remote-calls" as const] : []), ...(preparing ? ["workspaces" as const] : [])];
+  const log = usePagedQuery(`v2:events:${repo}#${number}`, (a, before) => a.v2.events(repo, number, before), (p) => p.older, { keepPageMs: EARLIER_PAGE_KEEP_MS, ...(more.length > 0 && { moreTopics: more }) });
   const entries = entriesOf(log.pages);
-  const runs = entries.some((e) => e.kind === "task" && e.runs.some((r) => r.endedAt === null));
+  const live = entries.flatMap((e) => (e.kind === "task" ? e.runs.filter((r) => r.endedAt === null) : []));
+  const runs = live.length > 0;
+  const prep = live.some((r) => r.preparing !== null || (r.turns === 0 && r.progress === null));
   useEffect(() => setRunning(runs), [runs]);
+  useEffect(() => setPreparing(prep), [prep]);
   const cost = log.pages?.[0]?.cost ?? 0, costUnreported = log.pages?.[0]?.costUnreported;
   const [draft, setDraft] = useState("");
   const items = useMemo(() => [d.item], [d.item.repo, d.item.number]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -74,10 +80,22 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
     return r.ok;
   };
 
+  const withdraw = async (key: string): Promise<string | null> => {
+    try {
+      await api.v2.withdraw(repo, number, key);
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    } finally {
+      onChange();
+      log.refetch();
+    }
+  };
+
   const chat = (
     <ItemChat d={d} entries={entries} sent={req.sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
       onNotesSeen={() => void api.v2.notesRead(repo, number).catch(() => undefined)}
-      onShow={(v, event) => select(v, event)} onDismiss={req.dismiss} visible={!narrow || tab === "main"}
+      onShow={(v, event) => select(v, event)} onDismiss={req.dismiss} onWithdraw={withdraw} visible={!narrow || tab === "main"}
       composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
   );
   const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;

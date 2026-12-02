@@ -5,7 +5,7 @@ import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
-import { loadBatchMembership, loadBatchRun, loadBatches, updateBatches, setBatchSize, loadBatchSizes } from "../../src/data/merge/index.ts";
+import { loadActiveBatches, loadBatchMembership, loadBatches, updateBatches } from "../../src/data/merge/index.ts";
 
 const T0 = "2026-01-01T00:00:00.000Z";
 
@@ -45,10 +45,9 @@ both("batch membership finds members whose repo column is empty, and loadBatches
   const m = await loadBatchMembership(db, refs(3));
   assert.deepEqual([...m.keys()].sort(), ["app#1", "app#2", "app#3"]);
   assert.equal(m.get("app#1")!.prNumber, 1000);
-  const run = await loadBatchRun(db, "app");
-  assert.deepEqual(run.active[0]!.members.map((x) => x.number), [1, 2, 3]);
-  assert.ok(run.size > 0);
-  assert.deepEqual([...(await loadBatches(db, run.active.map((b) => b.id))).keys()], run.active.map((b) => b.id));
+  const active = (await loadActiveBatches(db)).filter((b) => b.repo === "app");
+  assert.deepEqual(active[0]!.members.map((x) => x.number), [1, 2, 3]);
+  assert.deepEqual([...(await loadBatches(db, active.map((b) => b.id))).keys()], active.map((b) => b.id));
 });
 
 test("batch membership issues the same number of statements at 2 and 12 PRs", async () => {
@@ -61,16 +60,12 @@ test("batch membership issues the same number of statements at 2 and 12 PRs", as
   await expectFlat(unit((db, n) => loadBatchMembership(db, refs(n))), 2, 12);
 });
 
-both("updateBatches: compare-and-set holds, and size follows the changed batches", async (db) => {
+both("updateBatches: compare-and-set holds", async (db) => {
   await seed(db, 2);
-  const id = (await loadBatchRun(db, "app")).active[0]!.id;
-  assert.equal(await setBatchSize(db, "app", 10), 10);
-  // The batch is open, so a row that expects it checking changes nothing and does not grow the size.
-  assert.deepEqual(await updateBatches(db, [{ id, at: T0, set: { state: "failed", summary: "x" }, onlyIf: ["checking"], size: "shrink" }]), []);
-  assert.equal((await loadBatchSizes(db, ["app"])).get("app"), 10);
-  assert.deepEqual(await updateBatches(db, [{ id, at: T0, set: { state: "failed", summary: "x", retries: 2 }, onlyIf: ["open"], size: "shrink" }]), [id]);
-  assert.equal((await loadBatchSizes(db, ["app", "other"])).get("app"), 5);
-  assert.equal((await loadBatchSizes(db, ["other"])).get("other"), 20);
+  const id = (await loadActiveBatches(db)).find((b) => b.repo === "app")!.id;
+  // The batch is open, so a row that expects it checking changes nothing.
+  assert.deepEqual(await updateBatches(db, "app", [{ id, at: T0, set: { state: "failed", summary: "x" }, onlyIf: ["checking"] }]), []);
+  assert.deepEqual(await updateBatches(db, "app", [{ id, at: T0, set: { state: "failed", summary: "x", retries: 2 }, onlyIf: ["open"] }]), [id]);
   const b = (await loadBatches(db, [id])).get(id)!;
   assert.equal(b.state, "failed");
   assert.equal(b.retries, 2);

@@ -11,6 +11,7 @@
 //
 // item_changes rows are inserted by the row triggers themselves; the old core's planner consumes them by key (src/db/plan-triggers.ts).
 // The bulk marker is the transaction-local setting `ac.bulk` (PG_BULK).
+import { widenTaskKindsPg } from "./task-kinds.ts";
 import { createHash } from "node:crypto";
 import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_TOPICS, TOPICS } from "./live.ts";
 import { blockerFill, blockerSync, PG_BULK, PLAN_TABLES, planTriggers } from "./plan-triggers.ts";
@@ -25,10 +26,12 @@ import { switchOffUnapprovedPg, SWITCH_OFF_VERSION } from "./switch-off-unapprov
 import { runsRecheckPg, RUNS_RECHECK_VERSION } from "./runs-recheck.ts";
 import { ownersExplicitPg, OWNERS_EXPLICIT_VERSION } from "./owners-explicit.ts";
 import { linksOnRowsPg, LINKS_ON_ROWS_VERSION } from "./links-on-rows.ts";
+import { weightAutoPg, WEIGHT_AUTO_VERSION } from "./weight-auto.ts";
+import { runnerMaxCallsPg, RUNNER_MAX_CALLS_VERSION } from "./runner-max-calls.ts";
 import { backfillRefusalsPg } from "./refused-runs.ts";
 import { backfillRunTokensPg } from "./run-tokens.ts";
 import { PG_SCHEMA_GENERATION } from "./pg-generation.ts";
-import { builtAfterCopy, copyStatePg } from "./state-copy.ts";
+import { builtAfterCopy, copyStatePg, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE } from "./state-copy.ts";
 
 const OPS = ["INSERT", "UPDATE", "DELETE"] as const;
 type Op = (typeof OPS)[number];
@@ -190,7 +193,7 @@ const retired = (name: keyof typeof RETIRED_MIGRATIONS): string => `${name} ${RE
 /** The schema stamp a migrated Postgres database stores in settings: the schema file's stamp and the trigger and view generators. */
 export function pgStamp(): string {
   return stamp ??= createHash("sha256").update(pgSchemaStamp()).update(pgTriggerSql()).update(JSON.stringify(pgScopeViews("app"))).update(PIN_SEARCH_PATH)
-    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).digest("hex").slice(0, 16);
+    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).update(`weight-auto ${WEIGHT_AUTO_VERSION}`).update(`runner-max-calls ${RUNNER_MAX_CALLS_VERSION}`).digest("hex").slice(0, 16);
 }
 
 export type { PgClient };
@@ -268,9 +271,14 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "recheck refused CI runs", table: "ci_run_approvals", run: () => runsRecheckPg(client) });
     await m.step({ label: "explicit repo owners", table: "repos", run: () => ownersExplicitPg(client) });
     await m.step({ label: "ignores on item rows", table: "item_links", run: () => linksOnRowsPg(client) });
+    await m.step({ label: "automatic work weight", table: "item_state", run: () => weightAutoPg(client) });
+    await m.step({ label: "Max calls at once per Task Runner", table: "remote_helpers", run: () => runnerMaxCallsPg(client) });
+    await m.step({ label: "plan task kind", table: "tasks", run: () => widenTaskKindsPg(client) });
     // A table made before owners were explicit keeps the column's old default; an insert must name the owner.
     await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });
     await copyStatePg(client, m);
+    await m.step({ label: "retired batch_size settings", table: "settings", sql: [RETIRED_BATCH_SIZE_DELETE("")] });
+    await m.step({ label: "failed-alone holds as ejections", table: "merge_ejections", sql: [FAILED_ALONE_EJECTIONS("")] });
     await m.ddl(schema.filter(builtAfterCopy).join("\n"), "after the copy");
     await m.step({ label: "stamp", run: async () => void (await client.query(`INSERT INTO settings (key, value) VALUES ('schema_stamp', $1), ('schema_generation', $2)
       ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [stamp, String(PG_SCHEMA_GENERATION.generation)])) });

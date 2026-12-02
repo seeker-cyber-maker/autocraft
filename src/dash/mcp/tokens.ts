@@ -16,8 +16,10 @@ export const MCP_TOKEN_TTL = 90 * DAY;
 export const MCP_ANSWER_TOKEN_TTL = 7 * DAY;
 /** A Task Runner credential lasts this long after its last use, whatever its scopes. */
 export const RUNNER_TOKEN_TTL = 90 * DAY;
-/** Per login and kind: five connectors and five runners. */
-export const MCP_TOKENS_PER_LOGIN = 5;
+/** Live Connector tokens per login. */
+export const MCP_TOKENS_PER_LOGIN = access.TOKENS_PER_LOGIN.connector;
+/** Live Task Runner credentials per login. */
+export const RUNNERS_PER_LOGIN = access.TOKENS_PER_LOGIN.runner;
 export const MCP_TOKEN_PREFIX = "acmcp_";
 export const RUNNER_TOKEN_PREFIX = "acrun_";
 const LABEL_MAX = 60;
@@ -27,7 +29,7 @@ export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; c
 /**
  * `canAnswer`: the credential may send commands, while `role` may act at the time of the call. `canAgent`: the credential may use /mcp (always for a connector).
  */
-export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; kind: TokenKind };
+export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; expiresAt: string };
 
 type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at">;
 const toRow = (r: Raw): McpTokenRow =>
@@ -46,15 +48,20 @@ export async function listTokens(db: Db, login: string, kind?: TokenKind): Promi
 
 export type Scopes = { agent: boolean; answer: boolean };
 
-async function insert(db: Db, login: string, hash: string, label: string | null, kind: TokenKind, scopes: Scopes, machine: string | null, helperVersion: string | null = null): Promise<McpTokenRow> {
+/** The token that makes another: its id and expiry cap the new token's. */
+export type TokenParent = { id: number; expiresAt: string };
+
+async function insert(db: Db, login: string, hash: string, label: string | null, kind: TokenKind, scopes: Scopes, machine: string | null, helperVersion: string | null = null, parent: TokenParent | null = null): Promise<McpTokenRow> {
   const ttl = kind === "runner" ? RUNNER_TOKEN_TTL : scopes.answer ? MCP_ANSWER_TOKEN_TTL : MCP_TOKEN_TTL;
+  // A token made by another token never outlives it.
+  const ends = Math.min(Date.now() + ttl, parent ? Date.parse(parent.expiresAt) : Infinity);
   const row = await db.write(async () => {
-    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent }, expiresAt: new Date(Date.now() + ttl).toISOString() });
+    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent }, expiresAt: new Date(ends).toISOString(), parentId: parent?.id ?? null });
     // The helper row carries the machine the device login reported, so it is known before the first status report.
     if (added && machine) await runners.addHelper(db, { tokenId: Number(added.id), login, machine: JSON.parse(machine) as runners.Machine, helperVersion });
     return added;
   });
-  if (!row) throw new HttpError(409, kind === "runner" ? `you have ${MCP_TOKENS_PER_LOGIN} Task Runners; remove one first` : `you have ${MCP_TOKENS_PER_LOGIN} tokens; revoke one first`);
+  if (!row) throw new HttpError(409, kind === "runner" ? `you have ${RUNNERS_PER_LOGIN} Task Runners; remove one first` : `you have ${MCP_TOKENS_PER_LOGIN} tokens; revoke one first`);
   return toRow(row);
 }
 
@@ -63,10 +70,10 @@ async function insert(db: Db, login: string, hash: string, label: string | null,
  * a runner credential made here (server CLI, tests, benchmarks) skips the device login. The caller checks who may make an
  * answering credential. `canAgent` applies to runners only.
  */
-export async function createToken(db: Db, login: string, rawLabel: unknown, opts: { kind?: TokenKind; canAnswer?: boolean; canAgent?: boolean } = {}): Promise<{ token: string; row: McpTokenRow }> {
+export async function createToken(db: Db, login: string, rawLabel: unknown, opts: { kind?: TokenKind; canAnswer?: boolean; canAgent?: boolean; parent?: TokenParent } = {}): Promise<{ token: string; row: McpTokenRow }> {
   const kind = opts.kind ?? "connector";
   const token = `${kind === "runner" ? RUNNER_TOKEN_PREFIX : MCP_TOKEN_PREFIX}${randomToken(32)}`;
-  return { token, row: await insert(db, login, sha256hex(token), cleanLabel(rawLabel), kind, { agent: opts.canAgent === true, answer: opts.canAnswer === true }, null) };
+  return { token, row: await insert(db, login, sha256hex(token), cleanLabel(rawLabel), kind, { agent: opts.canAgent === true, answer: opts.canAnswer === true }, null, null, opts.parent ?? null) };
 }
 
 /** The runner credential a device login approved: the runner holds the value, only `hash` arrives here. `machine` is its JSON. */
@@ -122,7 +129,7 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
-  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, kind: row.kind as TokenKind };
+  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: Number(row.workspaces) === 1, kind: row.kind as TokenKind, expiresAt: row.expires_at };
 }
 
 /** Ended credentials, and device logins an hour past their expiry, which their runner has had time to poll for the outcome. */

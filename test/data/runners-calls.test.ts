@@ -83,7 +83,7 @@ for (const dialect of dialects) {
     await expectFlat((n) => claim(2, n), 1, 4);
   });
 
-  test(`two claims of one call: exactly one leases it, and a login at its cap is refused (${dialect})`, async () => {
+  test(`two claims of one call: exactly one leases it, and a runner at its cap is refused (${dialect})`, async () => {
     const { t, db } = await fresh(dialect);
     try {
       const [a, b] = await runners(db, 2);
@@ -91,12 +91,12 @@ for (const dialect of dialects) {
       const source = (await loadLeaseSource(db, id!))!;
       const req = (who: { tokenId: number; login: string }, callId: number, over: Partial<LeaseRequest> = {}): LeaseRequest => ({
         id: callId, caller: { ...who, role: "maintainer" }, claim: { harness: "claude", harnessVersion: "1", requestId: `req-${who.login}` }, model: "m", now: NOW,
-        caps: { perLogin: null, interactive: null }, started: false, clearIdle: false, source, prompt: packPrompt("p", (x) => x), rewrite: null, live: () => true, ...over });
+        caps: { perRunner: null, interactive: null }, started: false, clearIdle: false, source, prompt: packPrompt("p", (x) => x), rewrite: null, live: () => true, ...over });
       const results = await Promise.all([leaseCall(db, req(a!, id!)), leaseCall(db, req(b!, id!))]);
       assert.equal(results.filter((r) => typeof r === "object" && r !== null).length, 1, "one lease");
       assert.equal(results.filter((r) => r === null).length, 1, "the other claim found the call taken");
       const winner = results.findIndex((r) => r !== null) === 0 ? a! : b!;
-      assert.equal(await leaseCall(db, req(winner, other!, { caps: { perLogin: 1, interactive: null }, source: (await loadLeaseSource(db, other!))! })), "limit");
+      assert.equal(await leaseCall(db, req(winner, other!, { caps: { perRunner: 1, interactive: null }, source: (await loadLeaseSource(db, other!))! })), "limit");
       const q = queryDb(db);
       const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "user_login"]).orderBy("id"));
       assert.deepEqual(rows.map((r) => r.state), ["leased", "queued"]);
@@ -110,7 +110,7 @@ for (const dialect of dialects) {
       const [a] = await runners(db, 1);
       const ids = await enqueueCalls(db, [call(1), call(2), call(3), call(4)], NOW);
       const lease = async (id: number, at: number) => {
-        const r = await leaseCall(db, { id, caller: { ...a!, role: "maintainer" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: at, caps: { perLogin: null, interactive: null }, started: false, clearIdle: false,
+        const r = await leaseCall(db, { id, caller: { ...a!, role: "maintainer" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: at, caps: { perRunner: null, interactive: null }, started: false, clearIdle: false,
           source: (await loadLeaseSource(db, id))!, prompt: packPrompt("p", (x) => x), rewrite: null, live: () => true });
         assert.ok(typeof r === "object" && r !== null);
         return r;
@@ -131,7 +131,7 @@ for (const dialect of dialects) {
       // Failure with an attempt left requeues; release requeues without using one; submit ends it.
       const l2 = await lease(ids[1]!, late);
       const live2 = (await loadLiveLease(db, l2.secret, late))!;
-      assert.equal(await failLease(db, live2, { error: "boom", skipLogin: true, usage: null, duration: 0 }, late), true);
+      assert.equal(await failLease(db, live2, { error: "boom", skipRunner: true, usage: null, duration: 0 }, late), true);
       const l3 = await lease(ids[2]!, late);
       assert.equal(await releaseLease(db, (await loadLiveLease(db, l3.secret, late))!, "released", late), true);
       const l4 = await lease(ids[3]!, late);
@@ -160,7 +160,7 @@ for (const dialect of dialects) {
       const q = queryDb(db);
       await q.run(q.k.insertInto("main.items").values([1, 2, 3].map((number) => ({ repo: "app", number, kind: "pr", state: "OPEN" }))));
       const [queued, running, review] = await enqueueCalls(db, [call(1), call(2), call(3)], NOW);
-      const lease = async (id: number) => await leaseCall(db, { id, caller: { ...a!, role: "maintainer" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: NOW, caps: { perLogin: null, interactive: null },
+      const lease = async (id: number) => await leaseCall(db, { id, caller: { ...a!, role: "maintainer" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: NOW, caps: { perRunner: null, interactive: null },
         started: false, clearIdle: false, source: (await loadLeaseSource(db, id))!, prompt: packPrompt("p", (x) => x), rewrite: null, live: () => true });
       const leased = await lease(running!);
       assert.ok(typeof leased === "object" && leased !== null);

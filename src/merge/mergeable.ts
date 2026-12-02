@@ -31,13 +31,6 @@ export async function loadUnknownMarks(db: Db): Promise<Map<string, UnknownMark>
   return out;
 }
 
-/** The keys of the PRs whose unknown state is stuck at their head `heads` gives. */
-export async function stuckHeads(db: Db, heads: ReadonlyMap<string, string>): Promise<Set<string>> {
-  if (!heads.size) return new Set();
-  const marks = await loadUnknownMarks(db);
-  return new Set([...heads].filter(([id, head]) => { const m = marks.get(id); return !!m && m.stuck && m.head === head; }).map(([id]) => id));
-}
-
 /** The mergeable state of a PR as GitHub's REST endpoint reports it (reading it starts GitHub's mergeability job); null while GitHub has not computed it. */
 export type RestRead = (repo: string, number: number) => Promise<string | null>;
 

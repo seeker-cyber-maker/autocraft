@@ -4,7 +4,7 @@
 import { itemId, STATES, WAIT_KINDS, type ItemId, type ItemKey, type State, type Wait, type WaitKind } from "../../src/item/contract.ts";
 import type { Violation } from "../../src/item/sweep.ts";
 import type { SimReport } from "./contract.ts";
-import type { SimState, Write } from "./world.ts";
+import type { SimState, TrainFinding, Write } from "./world.ts";
 
 /** The ref form of each wait kind (WaitRefs, src/item/contract.ts). */
 const REF_FORMS: Record<WaitKind, RegExp> = {
@@ -36,6 +36,8 @@ export type SimReportFull = SimReport & {
   unapplied: ItemKey[];
   /** For each item AutoCraft merged: milliseconds from its first command to the merge. */
   mergeMs: { item: ItemKey; ms: number }[];
+  /** The merge train's invariants (a) and (b) broken, as the fake GitHub saw it (world.ts TrainFinding). */
+  train: TrainFinding[];
 };
 
 export async function report(state: SimState, o: { maxStepMs: number }): Promise<SimReportFull> {
@@ -47,7 +49,9 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   const live = repos.length ? await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "pushes", "state", "id"]).where("repo", "in", repos).where("state", "in", ["queued", "running"])) : [];
   const runs = live.length ? await q.all(q.k.selectFrom("main.task_runs").select(["task_id"]).where("ended_at", "is", null).where("task_id", "in", live.map((t) => t.id))) : [];
   const running = new Set(runs.map((r) => r.task_id));
-  const open = repos.length ? await q.all(q.k.selectFrom("main.questions").select(["repo", "number"]).where("repo", "in", repos).where("state", "=", "open")) : [];
+  // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
+  const open = (repos.length ? await q.all(q.k.selectFrom("main.questions").select(["repo", "number", "cause"]).where("repo", "in", repos).where("state", "=", "open")) : [])
+    .filter((x) => !(JSON.parse(String(x.cause)) as { proposal?: unknown }).proposal);
   const lines = repos.length ? await q.all(q.k.selectFrom("main.item_events").select(["repo", "number", "line", "id", "kind", "state_before", "state_after"]).where("repo", "in", repos).orderBy("id")) : [];
   const count = <T extends { repo: string; number: number }>(xs: T[], pred: (x: T) => boolean = () => true) => {
     const m = new Map<ItemId, number>();
@@ -107,7 +111,7 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   });
   return {
     items, merged: writes.filter((w) => w.kind === "merge").length, stuck, violations, sweepCorrections, maxStepMs: o.maxStepMs,
-    outsideI8: state.outsideI8.map((w) => ({ ...w })), writes, events: state.emitted, unapplied, mergeMs,
+    outsideI8: state.outsideI8.map((w) => ({ ...w })), writes, events: state.emitted, unapplied, mergeMs, train: state.trainFindings.map((f) => ({ ...f })),
   };
 }
 
@@ -123,7 +127,8 @@ export const RUNNER_IDLE_BOUND_MS = 10 * 60_000;
  * - G4: a red-main PR's first task is its CI fix, not a review.
  * - G9: no merge AutoCraft made turns the default branch red.
  * - G10: a Task Runner with free slots takes a waiting call within RUNNER_IDLE_BOUND_MS.
- * - G11: a PR that failed alone in a batch joins no batch again before a new head or a CI fix.
+ * - G11: a PR that failed alone in a batch joins no batch again before a new head or a CI fix; a PR the train ejected joins no car
+ *   again at the head it was ejected at.
  * - G12: a CI fix for a failure that shows only merged with the default branch is seeded where that failure reproduces.
  */
 export async function classFindings(state: SimState): Promise<ClassFinding[]> {
@@ -157,13 +162,22 @@ export async function classFindings(state: SimState): Promise<ClassFinding[]> {
     const first = tasksOf.get(itemId(it.key))?.[0];
     if (first && first.kind !== "ci-fix") out.push({ check: "G4", item: it.key, at: first.created_at, detail: `the red-main PR's first task is ${first.kind}${first.scope ? ` ${first.scope}` : ""}, not ci-fix` });
   }
-  // G11: after a failed-alone line, a joined-batch line with no new head and no ci-fix task created in between.
+  // G11: after a failed-alone line, a joined-batch line with no new head and no ci-fix task created in between; after an ejected
+  // line, a joined-car line at the ejected head, unless the train found that ejection wrong (it went back to the queue).
+  const wrong = new Set((await q.all(q.k.selectFrom("main.merge_ejections").select(["repo", "number", "head"]).where("repo", "in", repos).where("outcome", "=", "wrong")))
+    .map((e) => `${e.repo}#${e.number}@${e.head}`));
   for (const [id, ls] of linesOf) {
     let failedAt: string | null = null;
+    let ejected: { head: string; at: string } | null = null;
     for (const l of ls) {
-      const ev = l.kind === "merge-event" && l.data ? (JSON.parse(l.data) as { event?: { kind?: string; batch?: number } }).event : undefined;
+      const ev = l.kind === "merge-event" && l.data ? (JSON.parse(l.data) as { event?: { kind?: string; batch?: number; car?: number; head?: string } }).event : undefined;
+      if (ev?.kind === "ejected" && ev.head && !wrong.has(`${id}@${ev.head}`)) ejected = { head: ev.head, at: l.at };
+      else if (ev?.kind === "joined-car" && ejected && ev.head === ejected.head) {
+        out.push({ check: "G11", item: state.items.get(id)!.key, at: l.at, detail: `ejected at ${ejected.at.slice(11, 19)}, then joined car ${ev.car} at ${l.at.slice(11, 19)} at the same head ${ejected.head.slice(0, 7)}` });
+        ejected = null;
+      }
       if (ev?.kind === "failed-alone") failedAt = l.at;
-      else if (l.kind === "head-moved") failedAt = null;
+      else if (l.kind === "head-moved") { failedAt = null; ejected = null; }
       else if (ev?.kind === "joined-batch" && failedAt !== null) {
         const since = failedAt;
         const fixed = (tasksOf.get(id) ?? []).some((t) => t.kind === "ci-fix" && t.created_at >= since && t.created_at <= l.at);

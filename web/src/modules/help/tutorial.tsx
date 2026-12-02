@@ -101,12 +101,11 @@ function RunnerStep({ done }: { done?: boolean }) {
               <Term term={t("Manual only")}>{t("only what you start or pick")}</Term>
               <Term term={t("My repos, task kinds")}>{t("narrow the other work")}</Term>
               <Term term={t("Keep free")}>{t("plan usage it leaves unused, 5-hour and weekly")}</Term>
-              <Term term={t("Max calls at once")}>{t("calls all your runners run together")}</Term>
             </Bullets>
           </div>
         </li>
         <li>
-          {t("Rename it on its row on the")} <A to="/connect">{t("Connect page")}</A>.
+          {t("Rename it and set its Max calls at once on its row on the")} <A to="/connect">{t("Connect page")}</A>.
         </li>
       </Steps>
       <Bullets>
@@ -228,7 +227,7 @@ function WhereStep({ mention }: { mention: string }) {
         <Term term="Discord">
           <Code>/autocraft do</Code> {t("(private reply) or")} <Code>@AutoCraft</Code> {t("(reply in a thread)")}
         </Term>
-        <Term term="AutoCraft">{t("tick items on Items, or write in Tell AutoCraft on an item's page")}</Term>
+        <Term term="AutoCraft">{t("tick items on Items, or write in the message box on an item's page")}</Term>
       </Bullets>
       <div className="grid gap-4 lg:grid-cols-2">
         <CommentThreadMock
@@ -299,9 +298,9 @@ function WhereStep({ mention }: { mention: string }) {
           </div>
         </figure>
         <figure className="flex min-w-0 flex-col gap-2">
-          <figcaption className="text-sm font-semibold">{t("On an item's page: write in Tell AutoCraft")}</figcaption>
+          <figcaption className="text-sm font-semibold">{t("On an item's page: write in the message box")}</figcaption>
           <div className="flex flex-col gap-2 rounded-md border border-line p-3">
-            <MessageSample note={t("{who}, in Tell AutoCraft", { who: WHO })}>
+            <MessageSample note={t("{who}, on the item's page", { who: WHO })}>
               <span className="code">{SAID}</span>
             </MessageSample>
             <MessageSample tone="ok" note={t("AutoCraft's confirmation")}>{one}</MessageSample>
@@ -318,9 +317,9 @@ function TalkStep({ mention }: { mention: string }) {
   return (
     <TutorialStep id="talk" n={7} title={t("Ask the model about an item")} refs={[{ to: "/help/roles", label: t("Who can do what") }]}>
       <Bullets>
-        <li>{t("Write ask and your question in Tell AutoCraft on the item's page.")}</li>
+        <li>{t("Write ask and your question in the message box on the item's page.")}</li>
         <li>{t("The model reads the item, its earlier turns and the repository's code in the item's session; it changes nothing.")}</li>
-        <li>{t("It runs on your own Task Runner, which must be ready.")}</li>
+        <li>{t("It runs on a free Interactive slot of a maintainer who opted in, else on your own Task Runner.")}</li>
         <li>{t("Everyone who can see the repository reads the answer.")}</li>
         <li>{t("It may recommend a command; nothing runs until someone sends it.")}</li>
         <li>
@@ -330,7 +329,7 @@ function TalkStep({ mention }: { mention: string }) {
       <figure className="flex min-w-0 flex-col gap-2">
         <figcaption className="text-sm font-semibold">{t("A question and the model's answer")}</figcaption>
         <div className="flex flex-col gap-2 rounded-md border border-line p-3">
-          <MessageSample note={t("{who}, in Tell AutoCraft", { who: WHO })}>
+          <MessageSample note={t("{who}, on the item's page", { who: WHO })}>
             <span className="code">{question}</span>
           </MessageSample>
           <MessageSample tone="ok" note={t("AutoCraft's reply")}>{answer}</MessageSample>
@@ -345,13 +344,13 @@ function FollowStep() {
   return (
     <TutorialStep id="follow" n={8} title={t("Follow the work")} refs={[{ to: "/help/after", label: t("After a command") }]}>
       <Bullets>
-        <Term term={<A to="/">{t("Home")}</A>}>{t("questions for you, items that wait longer than expected, and what runs now")}</Term>
+        <Term term={<A to="/">{t("Home")}</A>}>{t("questions and notes for you, items that wait longer than expected, and what runs now")}</Term>
         <Term term={<A to="/items">{t("Items")}</A>}>
           {view("Needs answer")}, {view("Working")}, {view("Waiting")}, {view("Waiting for author")}, {view("On hold")}
         </Term>
         <Term term={<A to="/queue">{t("Work queue")}</A>}>{t("the tasks running and waiting, and each repo's merge queue")}</Term>
         <Term term={<A to="/agents">{t("Agents")}</A>}>{t("tasks running, waiting and finished, and on which Task Runner")}</Term>
-        <Term term={t("An item's page")}>{t("its state line, the open question, the findings, its history and tasks; a GitHub tab beside them")}</Term>
+        <Term term={t("An item's page")}>{t("its state line and the chat with AutoCraft, with the open question last; GitHub and Events beside them")}</Term>
       </Bullets>
     </TutorialStep>
   );

@@ -61,3 +61,31 @@ test("a security fix session's workspace is left out of a viewer's list and is 4
   assert.deepEqual((await list(db, { ...as("maintainer"), ...all })).workspaces.map((w) => [w.id, w.repo]), [[2, securityRepo("app")], [1, "app"]]);
   assert.equal((await detail(db, as("maintainer", { id: "2" }))).repo, securityRepo("app"));
 });
+
+test("an agent workspace's calls, output and screenshots are its starter's; another maintainer gets 404, an operator's read is audited", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "ws-")), "t.db"));
+  const at = "2026-01-01T00:00:00Z";
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at, pipeline: 1 }));
+  await db.run(db.k.insertInto("workspaces").values({ id: 1, repo: "app", base_sha: "a".repeat(40), env_id: "cluster", state: "ready", state_at: at, owner: "agent:Alice", created_at: at, updated_at: at }));
+  const png = Buffer.from("png").toString("base64");
+  await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: 1, n: 1, tool: "shell", args: JSON.stringify({ command: "ls" }), state: "done", result: JSON.stringify({ text: "out", images: [{ data: png, mimeType: "image/png" }], acct: { images: 1 } }), created_at: at }));
+  const as = (login: string, role: "operator" | "maintainer", params: Record<string, string> = {}): Req =>
+    ({ params, query: new URLSearchParams("state=all"), user: { login, role, canRead: async () => true, canWrite: async () => true } }) as unknown as Req;
+  const audits = async () => (await db.prepare("SELECT login FROM audit WHERE action = 'mcp-workspace-override'").all() as { login: string }[]).map((r) => r.login);
+
+  const other = (params: Record<string, string>) => as("bob", "maintainer", params);
+  assert.deepEqual((await list(db, other({}))).workspaces, []);
+  await assert.rejects(calls(db, other({ id: "1" })), /no such workspace/);
+  await assert.rejects(output(db, other({ id: "1", call: "1" })), /no such workspace/);
+  assert.equal((await image(db, other({ id: "1", call: "1" }))).status, 404);
+  assert.deepEqual(await audits(), []);
+
+  const mine = as("alice", "maintainer", { id: "1" });
+  const c = (await calls(db, mine)).calls[0]!;
+  assert.equal((await output(db, { ...mine, params: { id: "1", call: String(c.id) } })).output, "out");
+  assert.deepEqual(await audits(), [], "the starter's own read is no override");
+
+  assert.equal((await list(db, as("op", "operator"))).workspaces.length, 1);
+  await calls(db, as("op", "operator", { id: "1" }));
+  assert.deepEqual(await audits(), ["op"]);
+});

@@ -1,10 +1,12 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
+import { MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
 import type { Querier } from "../mirror.ts";
 import { overallsAt, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
-import { loadRunApprovals, recordRuns } from "../data/merge/index.ts";
+import { loadPrHeadFailures, loadRunApprovals, recordRuns } from "../data/merge/index.ts";
+import { learnFlakes, passedChecks, passedSince, testsOf } from "../merge/flakes.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 
@@ -54,7 +56,10 @@ export function checksQuery(numbers: number[]): string {
 }`;
 }
 
-type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
+export type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
+
+/** AutoCraft's own "AutoCraft merge" check run (src/merge/check.ts): it says where the item is in the merge queue, never what CI found. */
+export const ownMergeCheck = (c: Ctx): boolean => c.__typename === "CheckRun" && c.name === MERGE_CHECK_NAME && !c.checkSuite?.workflowRun;
 
 /** A context as stored: a failed check run keeps its conclusion and workflow run id. */
 export function storedCheck(c: Ctx): StoredCheck {
@@ -114,7 +119,7 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
     if (!node || typeof node.number !== "number") continue;
     const head = headCommit(node);
     const ctx = head?.statusCheckRollup?.contexts?.nodes ?? [];
-    const checks = ctx.filter(Boolean).map(storedCheck);
+    const checks = ctx.filter((c) => c && !ownMergeCheck(c)).map(storedCheck);
     const suites = suitesOf(node);
     // Checks read for another commit, or workflow runs not yet finished at the head, are not "no CI": wait for them.
     const unsettled = !head || suites.some((x) => x.status !== "" && x.status !== "COMPLETED");
@@ -142,8 +147,9 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   const keys = rows.map((r) => ({ repo: r.repo, number: r.number }));
   // Read before the write lock is taken, so the lock covers only the database work.
   const recheckDenied = await githubIdentity(db) === "box";
+  let before = new Map<string, Reading>();
   await db.write(async () => {
-    const before = await readingsOf(db, keys);
+    before = await readingsOf(db, keys);
     await saveCheckRows(db, rows.map((r) => ({
       repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
       mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
@@ -156,15 +162,40 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
     const changed = rows.filter((r) => { const k = `${r.repo}#${r.number}`; return before.get(k)?.sig !== after.get(k)?.sig || reran(k); });
     await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null, read_at: at })));
   });
+  await learnFlakesAfterRerun(db, rows, before, at);
 }
+
+/**
+ * A PR's failed checks that pass at the same head after AutoCraft reran its failed jobs there (markChecksRerun) flaked: the tests and
+ * locations the head's stored log read (pr_head_failures, made before the rerun) names for them are learned as flakes of the repo
+ * (src/merge/flakes.ts). Only checks that turn passed in this reading count, so a repeated reading learns nothing.
+ */
+async function learnFlakesAfterRerun(db: Db, rows: PrChecks[], before: ReadonlyMap<string, Reading>, at: string): Promise<void> {
+  for (const r of rows) {
+    const b = before.get(`${r.repo}#${r.number}`);
+    if (!b?.rerunAt || b.head !== r.head_oid) continue;
+    const was = passedChecks(b.checks);
+    const turned = new Set([...passedChecks(r.checks)].filter((n) => !was.has(n)));
+    if (!turned.size) continue;
+    const read = await loadPrHeadFailures(db, r.repo, r.head_oid);
+    if (read?.state !== "read" || read.readAt > b.rerunAt) continue;
+    await learnFlakes(db, r.repo, r.head_oid, passedSince(testsOf(read.keys, [...turned]), turned), new Date(at));
+  }
+}
+
+const parseStored = (text: string | null | undefined): StoredCheck[] => {
+  try { const v = text ? (JSON.parse(text) as unknown) : []; return Array.isArray(v) ? (v as StoredCheck[]) : []; } catch { return []; }
+};
+
+type Reading = { sig: string; fetchedAt: string | null; rerunAt: string | null; head: string | null; checks: StoredCheck[] };
 
 /**
  * What the item facts read of each PR's stored CI: its checks row and its runs waiting for approval, without the times of
  * the reads (`sig`), when the checks were last read, and when the failed runs of the stored head were last rerun.
  */
-async function readingsOf(db: Db, keys: { repo: string; number: number }[]): Promise<Map<string, { sig: string; fetchedAt: string | null; rerunAt: string | null }>> {
+async function readingsOf(db: Db, keys: { repo: string; number: number }[]): Promise<Map<string, Reading>> {
   const [checks, runs] = await db.together(() => Promise.all([loadChecks(db, keys), loadRunApprovals(db, keys)]));
-  const out = new Map<string, { sig: string; fetchedAt: string | null; rerunAt: string | null }>();
+  const out = new Map<string, Reading>();
   for (const { repo, number } of keys) {
     const k = `${repo}#${number}`;
     const c = checks.get(k);
@@ -173,7 +204,7 @@ async function readingsOf(db: Db, keys: { repo: string; number: number }[]): Pro
       c ? [c.head_oid, c.state, c.is_draft, c.overall, c.checks, c.mergeable, c.merge_state ?? null, c.maintainer_can_modify] : null,
       a ? [a.head, a.runs, a.approved, a.reread, a.failed, a.crossRepo, a.approvedAt] : null,
     ]);
-    out.set(k, { sig, fetchedAt: c?.fetched_at ?? null, rerunAt: c?.rerun_at ?? null });
+    out.set(k, { sig, fetchedAt: c?.fetched_at ?? null, rerunAt: c?.rerun_at ?? null, head: c?.head_oid ?? null, checks: parseStored(c?.checks) });
   }
   return out;
 }

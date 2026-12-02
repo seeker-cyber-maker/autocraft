@@ -23,7 +23,7 @@ export const DONE_PARTS: { key: keyof Done; label: string; cls: string }[] = [
   { key: "closedByOthers", label: "Closed by others", cls: "bg-ink/35" },
 ];
 
-function Legend({ items }: { items: { label: string; cls: string; value?: number }[] }) {
+export function Legend({ items }: { items: { label: string; cls: string; value?: number }[] }) {
   return (
     <ul className="flex flex-wrap gap-x-4 gap-y-1.5">
       {items.map((i) => (
@@ -159,5 +159,77 @@ export function Sparkline({ values, className }: { values: number[]; className?:
     <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} className={className} aria-hidden>
       <polyline points={pts} fill="none" stroke="currentColor" strokeWidth={1.5} />
     </svg>
+  );
+}
+
+/** One column of `Columns`: stacked parts from the bottom up, an optional marker dot above it, and its hover readout. */
+export type Column = { key: string; tick: string; readout: string; parts: { key: string; value: number; fill: string }[]; mark?: boolean };
+
+/** A "nice" axis top at or above `v` whose half is a round number too; for counts at least 4 and even, so the half line is whole. */
+const niceTop = (v: number, counts: boolean) => {
+  if (v <= 0) return counts ? 4 : 1;
+  const mag = 10 ** Math.floor(Math.log10(v));
+  const top = [1, 1.5, 2, 3, 4, 5, 6, 8, 10].find((x) => x * mag >= v)! * mag;
+  if (!counts) return top;
+  const whole = Math.max(4, Math.ceil(top));
+  return whole % 2 ? whole + 1 : whole;
+};
+
+/**
+ * Columns drawn at the container's pixel width, stacked when a column has several parts (2 px surface gap between parts), with a
+ * dashed half line, tick labels thinned to fit, a red dot above a marked column, and a hover or tap readout.
+ */
+export function Columns({ cols, height = 140, ariaLabel, axis, counts }: { cols: Column[]; height?: number; ariaLabel: string; axis: (v: number) => string; counts?: boolean }) {
+  const [hover, setHover] = useState<number | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const [W, setW] = useState(320);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => setW(Math.max(200, Math.round(e.contentRect.width))));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const pad = { l: 40, r: 6, t: 12, b: 18 };
+  const top = niceTop(Math.max(0, ...cols.map((c) => c.parts.reduce((a, p) => a + p.value, 0))), !!counts);
+  const bw = (W - pad.l - pad.r) / Math.max(1, cols.length);
+  const y = (v: number) => pad.t + (height - pad.t - pad.b) * (1 - v / top);
+  const every = Math.max(1, Math.ceil(52 / bw));
+  return (
+    <div ref={box} className="relative w-full">
+      <svg width={W} height={height} className="block" role="img" aria-label={ariaLabel} onMouseLeave={() => setHover(null)}>
+        {[0, top / 2, top].map((v) => (
+          <g key={v}>
+            <line x1={pad.l} x2={W - pad.r} y1={y(v)} y2={y(v)} stroke="var(--st-line)" strokeDasharray={v === 0 ? undefined : "2 3"} />
+            <text x={pad.l - 5} y={y(v) + 3} textAnchor="end" className="fill-current text-[11px] text-ink/45">{axis(v)}</text>
+          </g>
+        ))}
+        {cols.map((c, i) => {
+          const x = pad.l + i * bw;
+          let base = 0;
+          return (
+            <g key={c.key} onMouseEnter={() => setHover(i)} onTouchStart={() => setHover(i)} opacity={hover === null || hover === i ? 1 : 0.45}>
+              <rect x={x} y={0} width={bw} height={height - pad.b} fill="transparent" />
+              {c.parts.map((p) => {
+                if (p.value <= 0) return null;
+                const y0 = y(base);
+                base += p.value;
+                const h = Math.max(1, y0 - y(base) - (base > p.value ? 2 : 0));
+                return <rect key={p.key} x={x + bw * 0.15} y={y0 - (base > p.value ? 2 : 0) - h} width={Math.max(1, bw * 0.7)} height={h} fill={p.fill} />;
+              })}
+              {c.mark && <circle cx={x + bw / 2} cy={5} r={3} className="fill-bad" />}
+              {i % every === 0 && (
+                <text x={x + bw / 2} y={height - 5} textAnchor="middle" className="fill-current text-[11px] text-ink/45">{c.tick}</text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      {hover !== null && cols[hover] && (
+        <div className="pointer-events-none absolute top-3 z-10 whitespace-nowrap rounded border border-line-strong bg-raised px-2 py-1 text-xs shadow-md" style={{ left: Math.min(Math.max(pad.l + hover * bw - 40, 0), Math.max(0, W - 220)) }}>
+          {cols[hover].readout}
+        </div>
+      )}
+    </div>
   );
 }

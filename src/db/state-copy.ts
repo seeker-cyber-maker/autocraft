@@ -79,6 +79,26 @@ export const COPIED_SETTINGS: { keys: string[]; prefixes: string[] } = {
     "pipeline_fp:", "limit_reset_at:", "dupe_drop:", "review_stale:", "review_rerun:", "review_fail:", "mergeable_unknown:", "batch_size:"],
 };
 
+/** The retired `batch_size:<repo>` settings rows, once the copy ran (it reads them); `p` is the schema prefix (`main.` on SQLite). */
+const BATCH_SIZE_KEYS = (p: string): string =>
+  `${p}settings WHERE key LIKE 'batch\\_size:%' ESCAPE '\\' AND EXISTS (SELECT 1 FROM ${p}settings d WHERE d.key = '${STATE_COPY_DONE}')`;
+export const RETIRED_BATCH_SIZE_ROWS = (p: string): string => `SELECT 1 FROM ${BATCH_SIZE_KEYS(p)} LIMIT 1`;
+export const RETIRED_BATCH_SIZE_DELETE = (p: string): string => `DELETE FROM ${BATCH_SIZE_KEYS(p)}`;
+
+/**
+ * The holds of the merge queue before the train (a failed batch of one PR, failed for a reason that concerns the PR, at the PR's
+ * open head) as merge_ejections rows, so each keeps its ci-fix (whose trigger names that batch). Idempotent. `p` is the schema
+ * prefix (`main.` on SQLite).
+ */
+export const FAILED_ALONE_EJECTIONS = (p: string): string => `INSERT INTO ${p}merge_ejections (repo, number, head, batch_id, at, source, reason, outcome)
+  SELECT b.repo, bp.number, bp.head_oid, b.id, b.updated_at, 'split', b.summary, NULL
+  FROM ${p}merge_batches b JOIN ${p}merge_batch_prs bp ON bp.batch_id = b.id
+  JOIN ${p}items i ON i.repo = b.repo AND i.number = bp.number AND i.state = 'OPEN' AND i.head_oid = bp.head_oid
+  WHERE b.state = 'failed' AND (SELECT COUNT(*) FROM ${p}merge_batch_prs q WHERE q.batch_id = b.id) = 1
+    AND COALESCE(b.summary, '') NOT LIKE 'could not open the batch PR%'
+    AND COALESCE(b.summary, '') NOT IN ('the batch PR was closed by a person', 'a maintainer requested changes on the batch PR')
+    AND NOT EXISTS (SELECT 1 FROM ${p}merge_ejections e WHERE e.repo = b.repo AND e.number = bp.number AND e.head = bp.head_oid)`;
+
 const APPROVAL = /^(merge|push|comment|fixissue|labels|mainfix|prstatus|ci)_approved:(.+)$/;
 
 /** A state table's rows as the settings rows hold them, in the order of `cols`. */

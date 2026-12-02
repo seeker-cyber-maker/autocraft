@@ -6,9 +6,11 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { REFERENCE_SERVER } from "../remote/bundle.ts";
-import { enqueueCall } from "../remote/calls.ts";
+import { enqueueCall, enqueueDomain } from "../remote/calls.ts";
+import { domainWrite } from "../db/domain-write.ts";
+import { workspaceDomain } from "../db/domains.ts";
 import { callLevel } from "../remote/level.ts";
-import { bindWorkspaceCall, loadWorkspaces, loadWorkspaceCallSince, WorkspaceError } from "../data/build/index.ts";
+import { bindWorkspaceCall, callWorkspaceId, loadWorkspaces, loadWorkspaceCallSince, WorkspaceError } from "../data/build/index.ts";
 import type { TaskBundle, Tier } from "../remote/protocol.ts";
 import { MCP_PATH, mcpTools } from "../sandbox/agents.ts";
 import { BuildError } from "./envs.ts";
@@ -55,7 +57,15 @@ export type WorkspaceCallRequest = {
    * tool at all (a turn that only corrects its reply); the tool list stays, so a resumed session's prompt cache still matches.
    */
   tools?: readonly WorkspaceToolName[];
+  /**
+   * A read-only sibling: the call shares the workspace with other siblings (a review's specialist passes) instead of holding it
+   * alone. It needs `tools` without edit and write, and binds only while no call holds the workspace alone (bindWorkspaceCall).
+   */
+  sibling?: boolean;
 };
+
+/** The workspace tools that change the tree, which a sibling call may not have. */
+const WRITING_TOOLS: readonly WorkspaceToolName[] = ["edit", "write"];
 
 /** The `claude` arguments of a workspace session: no built-in tools, only the MCP servers' tools `r.tools` allows, allowed without asking. */
 export function workspaceClaudeArgs(r: Pick<WorkspaceCallRequest, "model" | "effort" | "maxTurns" | "system" | "keepSession" | "tools">, servers: string[]): string[] {
@@ -67,32 +77,47 @@ export function workspaceClaudeArgs(r: Pick<WorkspaceCallRequest, "model" | "eff
 }
 
 /**
+ * The bundle a Task Runner receives for a workspace session call (without its call id), and the repo whose reference tools it
+ * gets. Throws for a server a workspace session may not have.
+ */
+export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<TaskBundle, "callId">; referenceRepo: string | null } {
+  const extra = [...new Set(r.servers ?? [])];
+  const bad = extra.find((s) => !extraServer(s));
+  if (bad) throw new BuildError(400, `a workspace session cannot have the ${bad} server`);
+  if (extra.includes(REFERENCE_SERVER) && !r.referenceRepo) throw new BuildError(400, "the reference server needs referenceRepo");
+  const servers = [WORKSPACE_SERVER, ...extra].sort();
+  return {
+    referenceRepo: r.referenceRepo && extra.includes(REFERENCE_SERVER) ? r.referenceRepo : null,
+    bundle: {
+      promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
+      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true,
+      ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
+      hints: { claude: { args: workspaceClaudeArgs(r, servers) } },
+    },
+  };
+}
+
+/**
  * Queues a remote call for a session in workspace `workspaceId` and binds the workspace to it, in one transaction, so no
  * Task Runner can lease the call before its tool calls have a workspace to go to. Refused while another call bound to the
  * workspace is queued or leased, unless it is the new call's parent. Returns the call id; the caller waits with
  * awaitCall, which serves the session's tool calls meanwhile.
  */
 export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promise<number> {
-  const extra = [...new Set(r.servers ?? [])];
-  const bad = extra.find((s) => !extraServer(s));
-  if (bad) throw new BuildError(400, `a workspace session cannot have the ${bad} server`);
-  if (extra.includes(REFERENCE_SERVER) && !r.referenceRepo) throw new BuildError(400, "the reference server needs referenceRepo");
-  const servers = [WORKSPACE_SERVER, ...extra].sort();
+  if (r.sibling && (!r.tools || r.tools.some((t) => WRITING_TOOLS.includes(t)))) throw new BuildError(400, "a sibling call must be read-only");
+  const { bundle, referenceRepo } = workspaceCallBundle(r);
   const level = r.level ?? await callLevel(db, r.items[0]);
-  return await db.write(async () => {
+  // Under the job's calls domain, which the insert takes, and the workspace's, so two calls queued for one workspace check its
+  // bound calls one after the other.
+  return await domainWrite(db, [enqueueDomain(r.promptId), workspaceDomain(r.workspaceId)], "another workspace's calls", async () => {
     const id = await enqueueCall(db, {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
-      ...(r.parentId !== undefined && { parentId: r.parentId }), ...(r.referenceRepo && extra.includes(REFERENCE_SERVER) && { referenceRepo: r.referenceRepo }),
+      ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
       ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }), ...(r.lane && { lane: r.lane }),
-      bundle: {
-        promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
-        stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true,
-        ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
-        hints: { claude: { args: workspaceClaudeArgs(r, servers) } },
-      },
+      bundle, workspaceId: r.workspaceId,
     });
     // Bound after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.
-    await bindWorkspaceCall(db, r.workspaceId, id, r.parentId === undefined ? {} : { parentId: r.parentId }).catch((e: unknown) => {
+    await bindWorkspaceCall(db, r.workspaceId, id, { ...(r.parentId !== undefined && { parentId: r.parentId }), ...(r.sibling && { sibling: true }) }).catch((e: unknown) => {
       throw e instanceof WorkspaceError ? new BuildError(e.status, e.message) : e;
     });
     return id;
@@ -103,13 +128,15 @@ const hhmm = (iso: string): string => `${iso.slice(11, 16)} UTC`;
 
 /**
  * A workspace session's prompt for its next lease, from `base`, the stdin as queued: with a note when an earlier lease of
- * the call already worked in the workspace (its Task Runner was lost). The note says what the workspace kept, from what the
- * last resume did, and the changes as of the last checkpoint, which the launcher takes when the call goes back to the queue.
+ * the call already worked in the workspace (its Task Runner was lost), by the tool calls of its own leases, never those of a
+ * sibling call beside it. The note says what the workspace kept, from what the last resume did, and the changes as of the last
+ * checkpoint, which the launcher takes when the call goes back to the queue.
  */
 export async function resumePrompt(db: Db, callId: number, base: string): Promise<string> {
-  const w = [...(await loadWorkspaces(db, { remoteCallIds: [callId] }, { checkpoint: true })).values()].find((x) => (LIVE_STATES as readonly string[]).includes(x.state));
-  if (!w) return base;
-  const { firstWorkAt } = await loadWorkspaceCallSince(db, w.id, callId, OWN_CALLS);
+  const id = await callWorkspaceId(db, callId);
+  const w = id === null ? undefined : (await loadWorkspaces(db, { ids: [id] }, { checkpoint: true })).get(id);
+  if (!w || !(LIVE_STATES as readonly string[]).includes(w.state)) return base;
+  const { firstWorkAt } = await loadWorkspaceCallSince(db, w.id, callId, OWN_CALLS, { own: true });
   if (firstWorkAt === null) return base;
   const worked = { created_at: firstWorkAt };
   const r = w.restored_at !== null && w.restored_at > worked.created_at ? w.restored : null;

@@ -1,0 +1,462 @@
+// One pass of a repo's train: the cut-over of cars from before the train, an outside push, a landing whose records were not written,
+// the cars' runs read to their first failed job, failure handling, the landing, the close rule, build and start, the sweep. Each step
+// is its own module; this one orders them and tells the core where each PR stands.
+//
+// Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
+// the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
+import { loadCars, loadPublishFailures, loadTrain, openBurst, updateCars } from "../../data/merge/index.ts";
+import { ACTIVE_BATCH } from "../../data/merge/types.ts";
+import type { Db } from "../../db/index.ts";
+import { exec } from "../../github/exec.ts";
+import { branchOf, mainHeadOf } from "../../github/fork.ts";
+import { fixupDir } from "../../github/git.ts";
+import { pipelineActor } from "../../github/pipeline-account.ts";
+import type { FailingTest, ItemKey } from "../../item/contract.ts";
+import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
+import { ownerOf } from "../../owners.ts";
+import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES } from "../../stages/registry.ts";
+import { BatchGit } from "../batch-git.ts";
+import { queueAuthors } from "./authors.ts";
+import { buildBurst, type BurstCar } from "./build.ts";
+import { githubCarCi, MEMBER_LEFT, NOT_GRANTED, silentCar, UNREPORTED_NOTE } from "./ci.ts";
+import { closeRule } from "./close.ts";
+import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
+import { handleFailures, type FailureOptions } from "./failure.ts";
+import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
+import { handleOutside, isOutsidePush, rebuildFrom, stackOf, stranded, type RebuildOptions } from "./outside.ts";
+import { loadParams } from "./params.ts";
+import { resolutionEvents, resolutionLookup } from "./resolve.ts";
+import { placesOf } from "./status.ts";
+import { sweep } from "./sweep.ts";
+import type { Car, CarCi, CarCiReading, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, Train, TrainDeps, Waiting } from "./types.ts";
+
+export type PassOptions = {
+  /** Applies each event as it happens and is awaited before the pass goes on; the events also come back in the result. */
+  emit?: (e: MergeEvent) => Promise<void>;
+  log?: (line: string) => void;
+  /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
+  dryRun?: boolean;
+  /** Failure handling's seams (the model read, log reads, the rebuild's builder); tests and the simulator replace them. */
+  failure?: FailureOptions;
+};
+
+/** The closing comment of the cars the code before the train built: the first pass supersedes them. */
+export const CUTOVER_NOTE = "the merge queue moved to the train";
+/** The summary start of a car that ended because its CI did not start (registry "Car publish retry"); the backoff counts them. */
+export const PUBLISH_FAILED_NOTE = "its CI did not start after";
+
+export async function defaultTrainDeps(): Promise<TrainDeps> {
+  const { Client } = await import("../../mirror.ts");
+  return { exec, querier: new Client(1000), now: () => new Date(), root: fixupDir(), mainHead: mainHeadOf };
+}
+
+const short = (sha: string): string => sha.slice(0, 7);
+const oneLine = (s: string, n = 200): string => s.replace(/\s+/g, " ").trim().slice(0, n);
+const key = (repo: string, number: number): ItemKey => ({ repo, number });
+const errorOf = (e: unknown): string => oneLine(String((e as Error)?.message ?? e), 160);
+
+/**
+ * One pass over `repo` with its queue in rank order (`queueOf`, src/merge/adapter.ts). Every queued PR comes out of it in a car or
+ * with the close rule's wait (`car-place`), so none waits without a named reason. `deps` replaces GitHub, git and the clock (the
+ * simulator passes its own `ci` and `exec`).
+ */
+export async function trainPass(db: Db, repo: string, queue: readonly Waiting[], o: PassOptions = {}, deps?: TrainDeps): Promise<TrainPassResult> {
+  const d = deps ?? await defaultTrainDeps();
+  const log = o.log ?? console.log;
+  const dryRun = !!o.dryRun;
+  const now = d.now();
+  const events: MergeEvent[] = [];
+  // PRs ejected or landed in this pass are still in its queue snapshot; the core dequeues them as it applies `ejected` and `merged`,
+  // so no new car takes them.
+  const gone = new Set<string>();
+  const emit = async (e: MergeEvent): Promise<void> => {
+    if (e.kind === "ejected" || e.kind === "merged") gone.add(`${e.item.number}@${e.head}`);
+    if (e.kind === "dry-run" && !dryLineNew(repo, e)) return;
+    if (e.kind === "car-place" && !placeNew(repo, e.item.number, e.head, e.place)) return;
+    if (e.kind === "joined-car") placeNew(repo, e.item.number, e.head, e.place);
+    events.push(e);
+    if (o.emit) await o.emit(e);
+  };
+  const git = new BatchGit(d.exec, d.root, repo);
+  const ci: CarCi = d.ci ?? githubCarCi(db, d, { log });
+  const params = await loadParams(db, repo, now);
+  const before = await loadTrain(db, repo);
+  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun };
+
+  // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
+  let train = dryRun ? before : await cutOver(ctx, before);
+  const branch = await branchOf(db, repo);
+  const mainHead = await d.mainHead(repo, branch);
+  if (!mainHead) {
+    log(`merge ${repo}: the default branch head could not be read; the train waits for the next pass`);
+    return { events, cars: [] };
+  }
+  // 1. An outside push first: it records the head on first sight, and rebuilds the train on a head it did not put there.
+  const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
+  if (await isOutsidePush(ctx, train, mainHead)) train = await handleOutside(ctx, train, mainHead, rebuild);
+  else {
+    if (!train.main) train = { ...train, main: { sha: mainHead, by: "outside", at: now.toISOString() } };
+    // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push.
+    if (stranded(train, mainHead)) {
+      log(`merge ${repo}: the train's bottom car is not built on the default branch head ${short(mainHead)}`);
+      train = await handleOutside(ctx, train, mainHead, rebuild);
+    }
+  }
+  if (!dryRun && stranded(train, mainHead)) {
+    // The rebuild did not happen (the head could not be fetched): no car lands or stacks on the old head; the next pass tries again.
+    log(`merge ${repo}: the train waits to be rebuilt on ${short(mainHead)}`);
+    return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+  }
+  if (!dryRun) {
+    // 2. A landing that pushed but did not record; cars whose CI did not start; every car's runs.
+    train = await landedAlready(ctx, train, mainHead);
+    train = await startPending(ctx, train, rebuild);
+    const read = await readCars(ctx, train, rebuild);
+    train = read.train;
+    // 3. Failures, with every car's reading, before the landing reads which cars count green.
+    const readTrain = train;
+    train = await handleFailures(ctx, train, read.readings, o.failure);
+    // 4. The landing: the highest car that counts green, or a lone PR whose own head is green on the default branch. A car the
+    // failure step reran, rebuilt or ended has no reading that describes its runs any more, so it does not land in this pass.
+    const green = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
+    let plan = planLanding(train, green, mainHead);
+    if (plan.kind === "none" && !train.cars.length) {
+      // PRs ejected or landed in this pass are still in the queue snapshot: none of them lands as a car of one.
+      const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
+      if (singleDue(repo, first, mainHead)) plan = await singleLanding(ctx, train, mainHead, gone);
+    }
+    if (plan.kind !== "none") {
+      const from = events.length;
+      train = await land(ctx, train, plan);
+      // A PR that left a car while it landed (pushed to meanwhile, or refused by the guard) stays out of new cars in this pass.
+      const heads = new Map(queue.map((w) => [w.item.number, w.head]));
+      for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);
+    }
+  }
+  // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed.
+  const waitingOf = (t: Train): Waiting[] => {
+    const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
+    return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`));
+  };
+  const decision = closeOf(train, waitingOf(train), params, now);
+  let wait: CloseWait | null = decision.close ? null : decision.wait;
+  const backoff = decision.close && !dryRun ? await publishBackoff(ctx) : null;
+  if (backoff) {
+    log(`merge ${repo}: cars of the repo did not publish; the next car starts after ${backoff.slice(11, 16)} UTC`);
+    wait = { kind: "pace", until: backoff };
+  } else if (decision.close) {
+    const built = await buildAndStart(ctx, train, decision.layers, train.main?.sha ?? mainHead, branch, rebuild.who);
+    train = built.train;
+    const after = closeOf(train, waitingOf(train), params, now);
+    wait = built.retry ? { kind: "pace", until: new Date(now.getTime() + CAR_PUBLISH_RETRY_MIN[0]! * 60_000).toISOString() }
+      : after.close ? { kind: "pace", until: new Date(now.getTime() + params.paceMs).toISOString() } : after.wait;
+  }
+  if (dryRun) return { events, cars: [] };
+  // Cleanup only: a failure here never undoes or hides what the pass did.
+  try {
+    await sweep(ctx, train);
+  } catch (e) {
+    log(`merge ${repo}: the sweep of ended cars failed: ${errorOf(e)}; tried again next pass`);
+  }
+  // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait.
+  const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
+  for (const w of queue) {
+    if (gone.has(`${w.item.number}@${w.head}`)) continue;
+    const place = places.get(w.item.number);
+    if (place) await emit({ kind: "car-place", item: w.item, head: w.head, place });
+  }
+  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+}
+
+/**
+ * The repo-level car publish backoff (registry "Car publish backoff"): after cars in a row ended because their CI never started, the
+ * next car starts only after each CAR_PUBLISH_BACKOFF_MIN period in turn from the last of them in the last 24 hours; a car whose PR
+ * opened ends the series. The time the next car may start, or null when it may start now.
+ */
+async function publishBackoff(ctx: PassCtx): Promise<string | null> {
+  const now = ctx.now.getTime();
+  const { count, lastAt } = await loadPublishFailures(ctx.db, ctx.repo, new Date(now - 24 * 3_600_000).toISOString(), PUBLISH_FAILED_NOTE);
+  if (!count || !lastAt) return null;
+  const until = Date.parse(lastAt) + CAR_PUBLISH_BACKOFF_MIN[Math.min(count - 1, CAR_PUBLISH_BACKOFF_MIN.length - 1)]! * 60_000;
+  return until > now ? new Date(until).toISOString() : null;
+}
+
+/** The close rule over `waiting` as the pass and the queue view read it: the cars whose CI runs, and when the newest started. */
+export function closeOf(train: Train, waiting: readonly Waiting[], params: Params, now: Date): CloseDecision {
+  const running = train.cars.filter((c): c is Car & { prAt: string } => c.prAt !== null && c.burstId !== null);
+  const inFlight = running.map((c): InFlight => ({ car: c.id, startedAt: c.prAt, leftMs: Math.max(0, params.ciMs - (now.getTime() - Date.parse(c.prAt))) }));
+  const lastStartAt = running.reduce<string | null>((a, c) => (a === null || c.prAt > a ? c.prAt : a), null);
+  return closeRule({ now, waiting, inFlight, lastStartAt, params });
+}
+
+// ---- steps ----------------------------------------------------------------------
+
+/**
+ * The cut-over: every active car the code before the train built (no burst) is superseded, its integration PR closed with
+ * CUTOVER_NOTE (which cancels its runs); the sweep deletes its branch. Its members go back to the queue. No car is adopted.
+ */
+async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
+  const old = train.cars.filter((c) => c.burstId === null);
+  if (!old.length) return train;
+  const at = ctx.now.toISOString();
+  for (const c of old) {
+    try { await ctx.ci.close(c, CUTOVER_NOTE); } catch (e) { ctx.log(`  ${c.branch}: not closed: ${errorOf(e)}; the sweep closes it`); }
+  }
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE }, onlyIf: ACTIVE_BATCH })));
+  for (const c of old) for (const m of c.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: c.id, reason: CUTOVER_NOTE });
+  ctx.log(`merge ${ctx.repo}: ${old.length} car${old.length === 1 ? "" : "s"} from before the train superseded`);
+  return { ...train, cars: train.cars.filter((c) => c.burstId !== null) };
+}
+
+const START_TRY = /\(start try (\d+)\)/;
+
+/**
+ * Cars whose CI did not start (a push or PR creation that failed, or a pass that stopped between building and starting). A member no
+ * longer queued at its car head leaves and the car is rebuilt without it; otherwise the start is tried again after each
+ * CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt.
+ */
+async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
+  const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
+  for (const [idx, car] of stackOf(train).entries()) {
+    if (car.state !== "checking" || car.pr || car.summary === SINGLE_NOTE || car.tip === car.base) continue;
+    const gone = car.members.filter((m) => queued.get(m.number) !== m.head);
+    if (gone.length) {
+      return await rebuildFrom(ctx, train, idx, car.base, `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue before the car's CI started`, { ...rebuild, drop: new Set(gone.map((m) => m.number)) });
+    }
+    const tries = Number(START_TRY.exec(car.summary ?? "")?.[1] ?? 0);
+    const delay = (CAR_PUBLISH_RETRY_MIN[Math.min(Math.max(tries - 1, 0), CAR_PUBLISH_RETRY_MIN.length - 1)] ?? 1) * 60_000;
+    if (tries > 0 && ctx.now.getTime() - Date.parse(car.updatedAt) < delay) continue;
+    const at = ctx.now.toISOString();
+    const r = await ctx.ci.start(car);
+    if (r.ok) {
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
+      train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null } : c)) };
+      continue;
+    }
+    // A member that left or lost its grant shows in the queue by the next pass, which rebuilds without it.
+    const why = r.error === MEMBER_LEFT || r.error === NOT_GRANTED ? r.error : oneLine(r.error);
+    if (tries + 1 >= CAR_PUBLISH_TRIES) {
+      const summary = `${PUBLISH_FAILED_NOTE} ${tries + 1} tries: ${why}`.slice(0, 400);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "failed", summary }, onlyIf: ACTIVE_BATCH }]);
+      for (const m of car.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: car.id, reason: summary });
+      ctx.log(`  ${car.branch}: ${summary}`);
+      return await rebuildFrom(ctx, { ...train, cars: train.cars.filter((c) => c.id !== car.id) }, idx, car.base, `the car below ended: ${summary}`, rebuild);
+    }
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `CI not started (start try ${tries + 1}): ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+    ctx.log(`  ${car.branch}: its CI did not start (try ${tries + 1}): ${why}`);
+  }
+  return train;
+}
+
+/**
+ * Reads every open car's runs. A car on whose PR no check reports waits for the CI report bound, is then rebuilt once, and then
+ * counts as failed with no culprit. A required check that never reports on the car is a setup problem of the repo, not a PR's: the
+ * car waits with that named and is never ejected or split for it. A car whose read failed waits for the next pass.
+ */
+async function readCars(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<{ train: Train; readings: Map<number, CarCiReading> }> {
+  const readings = new Map<number, CarCiReading>();
+  for (const [idx, car] of stackOf(train).entries()) {
+    if (car.state !== "open") continue;
+    let r: CarCiReading;
+    try {
+      r = await ctx.ci.read(car);
+    } catch (e) {
+      ctx.log(`  ${car.branch}: its CI could not be read: ${errorOf(e)}; waits`);
+      continue;
+    }
+    // A failed car goes on to failure handling (a PR that breaks a workflow file also leaves its checks unreported); it cannot land
+    // while the check is missing, and failure.ts names this wait when nothing new failed.
+    if (r.unreported?.length && r.state !== "failed") {
+      await note(ctx, car, `${UNREPORTED_NOTE}: ${r.unreported.join(", ")}`);
+      continue;
+    }
+    if (r.state === "none") {
+      const v = silentCar(car, ctx.params.ciMs, ctx.now);
+      if (v.kind === "wait") { await note(ctx, car, v.note); continue; }
+      if (v.kind === "rebuild") return { train: await rebuildFrom(ctx, train, idx, car.base, v.note, { ...rebuild, silent: true }), readings };
+      const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
+      r = { ...r, state: "failed", first, ended: true };
+      train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, failedJob: v.note, firstFailedAt: c.firstFailedAt ?? first.at } : c)) };
+    }
+    readings.set(car.id, r);
+  }
+  return { train, readings };
+}
+
+export { UNREPORTED_NOTE } from "./ci.ts";
+
+async function note(ctx: PassCtx, car: Car, summary: string): Promise<void> {
+  if (car.summary === summary) return;
+  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH }]);
+  ctx.log(`  ${car.branch}: ${summary}`);
+}
+
+/**
+ * The cars whose run counts green for the landing: green on the tip, or every run ended and the tip's failures are all failures the
+ * default branch has at `mainHead` (its accepted failing set), a red-main PR's targets excepted. A car below's failing set never
+ * excuses anything: main moves only to a commit that fails nothing main itself does not fail.
+ */
+async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, mainHead: string): Promise<Set<number>> {
+  const out = new Set<number>();
+  let mainFailing: FailingTest[] | "unread" | null = null;
+  const targets = new Map(ctx.queue.map((w) => [w.item.number, w.redMain ?? []]));
+  for (const car of stackOf(train)) {
+    const r = readings.get(car.id);
+    if (!r) continue;
+    if (r.state === "green") { out.add(car.id); continue; }
+    // Only once everything on the tip ended: no run, check or status still going, none waiting for approval, every required
+    // check reported. judgeTip calls a tip failed at its first failure, while the rest may still fail something new.
+    if (r.state !== "failed" || !r.ended) continue;
+    mainFailing ??= await mainFailingAt(ctx.db, ctx.repo, mainHead, ctx.now.getTime());
+    if (mainFailing === "unread") continue;
+    const failing = await ctx.ci.failing(car);
+    if (failing === "unread") continue;
+    const redMain = car.members.flatMap((m) => targets.get(m.number) ?? []);
+    if (!newAgainst(failing, mainFailing, redMain).length) out.add(car.id);
+  }
+  return out;
+}
+
+/** The readings that still describe their car after the failure step: same car, same tip, no rerun asked since the read. */
+function stillRead(before: Train, after: Train, readings: ReadonlyMap<number, CarCiReading>): Map<number, CarCiReading> {
+  const was = new Map(before.cars.map((c) => [c.id, c]));
+  const out = new Map<number, CarCiReading>();
+  for (const c of after.cars) {
+    const r = readings.get(c.id), b = was.get(c.id);
+    if (r && b && b.tip === c.tip && b.ciReruns === c.ciReruns && b.ciRerunAt === c.ciRerunAt && c.state === "open") out.set(c.id, r);
+  }
+  return out;
+}
+
+/** Car-of-one tries per PR head and default branch head in this process: the check reads GitHub, so one try per pair. */
+const singleTried = new Map<string, string>();
+function singleDue(repo: string, first: Waiting | undefined, mainHead: string): boolean {
+  if (!first || first.resolution) return false;
+  const k = `${repo}#${first.item.number}`, v = `${first.head}@${mainHead}`;
+  if (singleTried.get(k) === v) return false;
+  singleTried.set(k, v);
+  return true;
+}
+
+/**
+ * Builds the closed layers on the top of the stack (or the default branch) and starts their CI, one car per layer, as one layered
+ * batch. A red-main PR's layer is built apart, so a conflict of its own never moves it into the last car. PRs that need a
+ * resolution ask for one; PRs the builder put off stay queued. `retry`: nothing was built because git failed; the next pass tries again.
+ */
+async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], main: string, branch: string, author?: { name: string; email: string }): Promise<{ train: Train; retry: boolean }> {
+  const repo = ctx.repo;
+  const stack = stackOf(train);
+  const top = stack.length ? stack[stack.length - 1]! : null;
+  const base = top ? top.tip : main;
+  try {
+    if (!await ctx.git.hasCommit(base)) await ctx.git.fetchMain(ownerOf(repo), repo, branch);
+  } catch (e) {
+    ctx.log(`merge ${repo}: the default branch could not be fetched: ${errorOf(e)}; waits`);
+    return { train, retry: true };
+  }
+  const red = layers[0]?.length === 1 && layers[0][0]!.redMain !== null ? layers[0] : null;
+  const groups = red ? [[red], layers.slice(1)] : [layers];
+  const built: BurstCar[] = [];
+  try {
+    const who = author ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
+    const resolution = resolutionLookup(ctx.db, repo, ctx.git);
+    const authors = await queueAuthors(ctx.db, ctx.queue);
+    let cur = base;
+    for (const g of groups) {
+      if (!g.length) continue;
+      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution });
+      for (const e of resolutionEvents(repo, b)) await ctx.emit(e);
+      for (const l of b.later) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);
+      built.push(...b.cars);
+      if (b.cars.length) cur = b.cars[b.cars.length - 1]!.tip;
+    }
+  } catch (e) {
+    ctx.log(`merge ${repo}: the car could not be built: ${errorOf(e)}; waits`);
+    return { train, retry: true };
+  }
+  if (!built.length) return { train, retry: false };
+  const of = stack.length + built.length;
+  if (ctx.dryRun) {
+    for (const [i, c] of built.entries()) {
+      const on = i === 0 ? (top ? `car ${top.id} at ${short(base)}` : short(base)) : `car ${stack.length + i} of this build`;
+      for (const m of c.merged) await ctx.emit({ kind: "dry-run", item: key(repo, m.number), head: m.head, would: `would build car ${stack.length + i + 1} of ${of}: ${c.merged.map((x) => `#${x.number}`).join(" ")} on ${on}` });
+    }
+    return { train, retry: false };
+  }
+  const at = ctx.now.toISOString();
+  const news: NewCar[] = built.map((c) => ({
+    repo, base: c.base, tip: c.tip, below: top?.id ?? null, root: top ? top.root : base, state: "checking",
+    members: c.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })),
+  }));
+  const opened = await openBurst(ctx.db, news, at, `train:${repo}:${at}`);
+  const live = [...stack, ...opened].map((c) => c.id);
+  for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
+  const cars: Car[] = [];
+  for (const car of opened) {
+    const r = await ctx.ci.start(car);
+    if (r.ok) {
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
+      cars.push({ ...car, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
+    } else {
+      const summary = `CI not started (start try 1): ${r.error === MEMBER_LEFT || r.error === NOT_GRANTED ? r.error : oneLine(r.error)}`.slice(0, 400);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
+      ctx.log(`  ${car.branch}: ${summary}`);
+      cars.push({ ...car, summary });
+    }
+  }
+  for (const [i, car] of cars.entries()) {
+    for (const m of car.members) {
+      await ctx.emit({ kind: "joined-car", item: key(repo, m.number), head: m.head, car: car.id, place: { in: "car", car: car.id, index: stack.length + i + 1, of, minutesLeft: null } });
+    }
+  }
+  ctx.log(`merge ${repo}: closed ${cars.length} car${cars.length === 1 ? "" : "s"} of ${cars.reduce((n, c) => n + c.members.length, 0)} PRs on ${short(base)}`);
+  return { train: { ...train, cars: [...train.cars, ...cars] }, retry: false };
+}
+
+/** Each car that moved in the pass: formed, its CI started (its PR opened or its failed jobs rerun), landed or dissolved. */
+async function carChanges(db: Db, repo: string, before: Train, after: Train): Promise<TrainPassResult["cars"]> {
+  const out: TrainPassResult["cars"] = [];
+  const was = new Map(before.cars.map((c) => [c.id, c]));
+  for (const c of after.cars) {
+    const prev = was.get(c.id);
+    if (!prev) out.push({ repo, car: c.id, change: "formed" });
+    if ((!prev || prev.state === "checking") && c.state === "open") out.push({ repo, car: c.id, change: "ci-started" });
+    else if (prev && c.ciReruns > prev.ciReruns) out.push({ repo, car: c.id, change: "ci-started" });
+  }
+  const now = new Set(after.cars.map((c) => c.id));
+  const ended = [...was.keys()].filter((id) => !now.has(id));
+  const rows = await loadCars(db, ended);
+  for (const id of ended) {
+    const change: CarChange = rows.get(id)?.state === "merged" ? "landed" : "dissolved";
+    out.push({ repo, car: id, change });
+  }
+  return out;
+}
+
+// ---- what the core already heard ------------------------------------------------
+
+/** The last place told per PR in this process (`<repo>#<n>` → head and place), so a pass repeats none. */
+const placeTold = new Map<string, string>();
+function placeNew(repo: string, number: number, head: string, place: CarPlace): boolean {
+  const k = `${repo}#${number}`, v = `${head} ${JSON.stringify(place)}`;
+  if (placeTold.get(k) === v) return false;
+  placeTold.set(k, v);
+  return true;
+}
+
+/** The last `dry-run` line told per PR in this process, so a dry pass that repeats the last one adds nothing to the item's history. */
+const dryTold = new Map<string, string>();
+function dryLineNew(repo: string, e: Extract<MergeEvent, { kind: "dry-run" }>): boolean {
+  const k = `${repo}#${e.item.number}`, v = `${e.head} ${e.would}`;
+  if (dryTold.get(k) === v) return false;
+  dryTold.set(k, v);
+  return true;
+}
+
+/** Forgets what this process told the core (tests and the simulator run several worlds in one process). */
+export function forgetTold(): void {
+  placeTold.clear();
+  dryTold.clear();
+  singleTried.clear();
+}

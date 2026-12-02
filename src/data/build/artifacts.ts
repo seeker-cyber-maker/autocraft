@@ -1,6 +1,7 @@
 // Artifacts and logs (`build_artifacts`, `build_task_logs`) (package build-a).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { byteLen, idsIn, lastLogSteps } from "./rows.ts";
 import type { ArtifactRow, IdSource, LogTail } from "./types.ts";
@@ -29,19 +30,38 @@ export async function loadArtifactFiles(db: Db, keys: { taskId: number; name: st
   return new Map(rows.map((r) => [`${r.task_id}/${r.name}`, r.file]));
 }
 
+/** The states a task takes artifacts and log lines in. */
+const OPEN = ["claimed", "running"];
+
+/**
+ * Postgres, inside a write: locks the rows of tasks `ids`, in id order, until the transaction ends. A write that removes a task's
+ * logs or artifacts takes it first, as the row writes that add them do, so an upload or a log append in flight commits before
+ * the removal and one after it finds the task's new state.
+ */
+export async function lockTaskRows(db: Db, ids: readonly number[]): Promise<void> {
+  if (db.dialect !== "postgres" || !ids.length) return;
+  const q = queryDb(db);
+  for (const part of kx.chunks([...ids].sort((x, y) => x - y))) await q.all(q.k.selectFrom("build_tasks").select("id").where(kx.inList(db, "id", part, "bigint")).orderBy("id").forUpdate());
+}
+
 /**
  * One transaction: the limits are checked against the task's `artifact_bytes`, its artifact count and the row it replaces (one
- * read), then the row is upserted and `artifact_bytes` follows. Sniffing and the file move stay in feature code. 3 statements.
+ * read), then the row is upserted and `artifact_bytes` follows. A task that is not claimed or running takes none. Sniffing and
+ * the file move stay in feature code. 4 statements.
  */
-export async function addArtifact(db: Db, a: { taskId: number; name: string; bytes: number; contentType: string; file: string }, limits: { maxCount: number; maxBytes: number }): Promise<{ ok: true } | { refused: "count" | "size" | "missing" }> {
+export async function addArtifact(db: Db, a: { taskId: number; name: string; bytes: number; contentType: string; file: string }, limits: { maxCount: number; maxBytes: number }): Promise<{ ok: true } | { refused: "count" | "size" | "missing" | "ended" }> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  // A row write: the task's row is locked first and held to the commit, so the uploads of one task check its limits one after
+  // another; the limits are read in a statement of their own, after the lock, so they include an upload that committed meanwhile.
+  return await retryRows(db, () => atomically(db, 4, async () => {
+    await lockTaskRows(db, [a.taskId]);
     const t = await q.get(q.k.selectFrom("build_tasks as t").select((eb) => [
-      "t.artifact_bytes",
+      "t.artifact_bytes", "t.state",
       eb.selectFrom("build_artifacts as c").select((c) => c.fn.countAll<number>().as("n")).whereRef("c.task_id", "=", "t.id").as("count"),
       eb.selectFrom("build_artifacts as o").select("o.bytes").whereRef("o.task_id", "=", "t.id").where("o.name", "=", a.name).as("old"),
     ]).where("t.id", "=", a.taskId));
     if (!t) return { refused: "missing" as const };
+    if (!OPEN.includes(t.state)) return { refused: "ended" as const };
     const old = t.old === null || t.old === undefined ? null : Number(t.old);
     if (old === null && Number(t.count) >= limits.maxCount) return { refused: "count" as const };
     if (Number(t.artifact_bytes) - (old ?? 0) + a.bytes > limits.maxBytes) return { refused: "size" as const };
@@ -49,14 +69,18 @@ export async function addArtifact(db: Db, a: { taskId: number; name: string; byt
       .onConflict((oc) => oc.columns(["task_id", "name"]).doUpdateSet(kx.excluded(["bytes", "content_type", "file"]))));
     await q.run(q.k.updateTable("build_tasks").set((eb) => ({ artifact_bytes: eb(eb("artifact_bytes", "-", old ?? 0), "+", a.bytes) })).where("id", "=", a.taskId));
     return { ok: true as const };
-  });
+  }));
 }
 
-/** Deletes the artifact rows of tasks and zeroes `artifact_bytes`; returns the ids so the caller removes the directories after the commit. 2 statements. */
+/**
+ * Deletes the artifact rows of tasks and zeroes `artifact_bytes`, the tasks' rows locked first (lockTaskRows); returns the ids so
+ * the caller removes the directories after the commit. 3 statements.
+ */
 export async function removeArtifactRows(db: Db, taskIds: number[]): Promise<number[]> {
   if (taskIds.length === 0) return [];
   const q = queryDb(db);
   await db.write(async () => {
+    await lockTaskRows(db, taskIds);
     await q.run(q.k.deleteFrom("build_artifacts").where(kx.inList(db, "task_id", taskIds, "bigint")));
     await q.run(q.k.updateTable("build_tasks").set({ artifact_bytes: 0 }).where(kx.inList(db, "id", taskIds, "bigint")));
   });

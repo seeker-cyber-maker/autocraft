@@ -55,8 +55,8 @@ test("composed writes: writers that audit or record stage events through other m
     assert.deepEqual(await setClassifyRun(db, "run-1", "op"), { previous: null });
     assert.deepEqual(await setClassifyRun(db, "run-2", "op"), { previous: "run-1" });
     const q = queryDb(db);
-    await q.run((q.k as any).insertInto("remote_cooloffs").values({ login: "ann", until: NOW + 60_000, reason: "drops" }));
-    assert.equal(await clearCooloff(db, "ann", "op", NOW), true);
+    await q.run((q.k as any).insertInto("remote_runner_cooloffs").values({ token_id: 7, login: "ann", until: NOW + 60_000, reason: "drops" }));
+    assert.deepEqual(await clearCooloff(db, { login: "ann" }, "op", NOW), [7]);
     await recordAttempts(db, [{ repo: "app", number: 2, head: "abc", runId: "r1", at: T0, path: "rule", method: "squash", outcome: "refused", reason: "red CI", ci: "failure", mergeable: "MERGEABLE" }]);
     const audit = await listAudit(db, { since: "2000-01-01T00:00:00.000Z" });
     assert.ok(audit.length >= 2, "the writers audited through control");

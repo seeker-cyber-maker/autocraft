@@ -9,7 +9,7 @@ import { Button } from "../../ui/atoms/Button";
 import { Input } from "../../ui/atoms/Input";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { RepoOnOff } from "../../ui/molecules/RepoOnOff";
-import { useRepoFlip } from "../../lib/hooks";
+import { useRepoFlip, useWrite } from "../../lib/hooks";
 import { useUser } from "../../shell/UserContext";
 import { RepoSettings } from "../admin/repoDetail";
 import { Toggle, useRepoWrite } from "../admin/repoParts";
@@ -50,6 +50,27 @@ function TrackRepo({ onDone }: { onDone: () => void }) {
   );
 }
 
+/** A repo's paused merge breakers, each with Resume for whoever runs the repo. */
+function Paused({ r, refetch }: { r: MaintainRepo; refetch: () => void }) {
+  const api = useApi();
+  const write = useWrite();
+  if (!r.trips.length) return null;
+  return (
+    <section aria-label={t("Paused")} className="flex flex-col gap-2 border-t border-line pt-4">
+      <h2 className="text-md font-semibold">{t("Paused")}</h2>
+      <ErrorLine error={write.error} />
+      {r.trips.map((p) => (
+        <div key={p.key} className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="min-w-0 flex-1 break-words">{p.text}</span>
+          {p.canResume && (
+            <Button className="h-11" loading={write.busy === `resume:${p.key}`} onClick={() => void write.run(`resume:${p.key}`, () => api.pipeline.resumeTrip(p.key)).then((ok) => ok && refetch())}>{t("Resume")}</Button>
+          )}
+        </div>
+      ))}
+    </section>
+  );
+}
+
 function ReposList() {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
@@ -67,6 +88,7 @@ function ReposList() {
               <div className="min-w-0 flex-1">
                 <Link to={`/repos/${r.name}`} className="code rounded text-md font-semibold hover:underline">{r.name}</Link>
                 <p className="text-sm text-ink/70">{counts(r)}</p>
+                {r.trips.length > 0 && <p className="text-sm text-warn">{t("{n} paused", { n: r.trips.length })}</p>}
               </div>
               <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
             </li>
@@ -119,6 +141,7 @@ function RepoPage({ name }: { name: string }) {
             </span>
             <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
           </div>
+          <Paused r={r} refetch={q.refetch} />
           <RepoGuidanceSection repo={name} />
           <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">
             <p className="py-2 text-sm">

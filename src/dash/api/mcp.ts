@@ -5,7 +5,7 @@
 // Task Runner credentials come from a device login instead (runners.ts).
 import type { McpTokenCreated, McpTokens } from "../../../web/src/api/types.ts";
 import { audit } from "../audit.ts";
-import { createToken, listTokens, MCP_TOKENS_PER_LOGIN, revokeToken } from "../mcp/tokens.ts";
+import { createToken, listTokens, MCP_TOKENS_PER_LOGIN, revokeToken, type TokenParent } from "../mcp/tokens.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import type { Db } from "../../db/index.ts";
@@ -19,14 +19,15 @@ const body = (req: Req): Record<string, unknown> => {
 
 export const tokens = async (db: Db, req: Req): Promise<McpTokens> => ({ tokens: await listTokens(db, req.user.login, "connector"), max: MCP_TOKENS_PER_LOGIN, path: "/mcp", answering: true });
 
-export async function create(db: Db, req: Req): Promise<McpTokenCreated> {
+/** `parent`: the token making this one (an agent's create_token); the new token ends no later than it, and the audit entry names it. */
+export async function create(db: Db, req: Req, parent?: TokenParent): Promise<McpTokenCreated> {
   if (req.user.role === "viewer") throw new HttpError(403, "viewers cannot make agent tokens");
   const b = body(req);
   if (b.answer !== undefined && typeof b.answer !== "boolean") throw new HttpError(400, "answer must be true or false");
   if (b.run === true) throw new HttpError(400, "a Task Runner gets its credential with `autocraft login`, approved on the Connect page");
   if (b.answer === true && req.user.role !== "operator" && req.user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers make tokens that send commands");
-  const { token, row } = await createToken(db, req.user.login, b.label, { canAnswer: b.answer === true });
-  await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}) });
+  const { token, row } = await createToken(db, req.user.login, b.label, { canAnswer: b.answer === true, ...(parent && { parent }) });
+  await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}), ...(parent ? { parentId: parent.id } : {}) });
   return { ...await tokens(db, req), token, id: row.id };
 }
 

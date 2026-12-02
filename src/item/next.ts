@@ -1,17 +1,20 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
-  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
+import { unreadText } from "../task/retry.ts";
 import type { Command } from "../commands/contract.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
+import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
+import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -36,8 +39,9 @@ function pacedHold(f: Facts, n: Next): Next {
 // ---- checks a PR and an issue share (2.7 checks 2–6a; 2.8 check 2) -------------------------------------------------------
 
 function common(f: Facts): Next | null {
-  if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}` };
-  if (f.question && f.question.state === "open" && causeHolds(f.question, f)) {
+  if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}${f.row.updateFirst?.why ? `: ${f.row.updateFirst.why}` : ""}` };
+  // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing.
+  if (f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f)) {
     return { type: "done", state: "asking", why: `Question ${f.question.id} (${f.question.kind}) is open and its cause holds` };
   }
   // Our push the mirror has not seen yet: every later check would read the head under it (a delta review of our own push
@@ -51,9 +55,21 @@ function common(f: Facts): Next | null {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }
   // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
-  // asked at, so the session seeds that tree and the gate's head lease holds.
-  const request = f.row.requests[0];
-  if (request) return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  // asked at, so the session seeds that tree and the gate's head lease holds. Work asked for after an `update` starts only on a
+  // head that holds the update's merge; the step drops it with a reply when the head will not hold it (afterUpdateDropped).
+  const request = f.row.requests.find((r) => afterUpdateOf(f, r)?.state !== "dropped");
+  if (request) {
+    const after = afterUpdateOf(f, request);
+    if (after && after.state !== "holds") {
+      const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
+      return githubWait(f, { what: "mirror", reason }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind} after an update: ${reason}`);
+    }
+    return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  }
+  const first = updateFirstHold(f);
+  if (first) return first;
+  const unran = droppedWorkAsk(f);
+  if (unran) return { type: "ask", ask: unran, why: "Work a person asked for did not run on the approved item" };
   if (!f.row.goal) {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
@@ -71,6 +87,75 @@ function common(f: Facts): Next | null {
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "reply", asked: asked.text, askedBy: asked.by.login } }, [], `${asked.by.login} asked the author; no push or comment since`);
   }
   return null;
+}
+
+/**
+ * Whether the PR's head holds the merge of the update a request was asked after (PrFacts.afterUpdate); null for a request asked
+ * after no update. A request whose update the facts do not know (an issue, or no reading) is dropped: nothing will merge for it.
+ */
+export function afterUpdateOf(f: Facts, request: TaskSpec): AfterUpdate | null {
+  const key = request.trigger.afterUpdate;
+  return key ? updateState(f, key) : null;
+}
+
+const updateState = (f: Facts, key: string): AfterUpdate => (f.kind === "pr" ? f.afterUpdate?.[key] : undefined) ?? { state: "dropped", why: "the update did not run" };
+
+/**
+ * Goal work a person set after their `update` (ItemRow.updateFirst): it waits for the update's push to show, goes on once the head
+ * holds the merge, and holds when the head will not hold it (the step parks the item with the reason, afterUpdateHeld). Null: no
+ * such work waits.
+ */
+function updateFirstHold(f: Facts): Next | null {
+  const tie = f.row.updateFirst;
+  if (!tie || tie.why !== undefined) return null;
+  const after = updateState(f, tie.key);
+  if (after.state === "holds") return null;
+  if (after.state === "dropped") return { type: "done", state: "parked", why: `The work ${tie.by} asked for after the update holds: ${after.why}` };
+  const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
+  return githubWait(f, { what: "mirror", reason }, `${tie.by} asked for work after an update: ${reason}`);
+}
+
+/** Goal work held because its update will not reach the head (updateFirstHold), with why; null when none is. */
+export function afterUpdateHeld(f: Facts): { tie: UpdateFirst; why: string } | null {
+  const tie = f.row.updateFirst;
+  if (!tie || tie.why !== undefined) return null;
+  const after = updateState(f, tie.key);
+  return after.state === "dropped" ? { tie, why: after.why } : null;
+}
+
+/**
+ * The question an item approved for merge asks while work a person asked for did not run (ItemRow.droppedWork): it does not merge
+ * without that work unless a person says so. A yes sends the work again as it was asked (after an update when it was asked after
+ * one); `merge` merges without it. Null: nothing dropped, or no merge approval (the item comes back to a person anyway).
+ */
+function droppedWorkAsk(f: Facts): Ask | null {
+  const dropped = f.row.droppedWork ?? [];
+  if (!dropped.length || f.row.approved === null) return null;
+  const quote = (w: string): string => {
+    const line = w.split("\n")[0]!.trim();
+    return line.length > 160 ? `${line.slice(0, 159)}…` : line;
+  };
+  const lines = dropped.map((d) => `The work ${d.by} asked for did not run ("${quote(d.words)}"): ${d.why}.`);
+  const again: Command[] = dropped.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push" }]);
+  return {
+    kind: "decision",
+    text: `${lines.join(" ")} The merge waits: send it again (a yes sends it as it was asked), or reply merge to merge without it.`,
+    recommendation: again,
+    options: [
+      { label: "Send it again", commands: again }, { label: "Merge without it", commands: [{ word: "merge", fullReview: f.row.fullReview }] },
+      { label: "Hold", commands: [{ word: "hold" }] },
+    ],
+    cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" },
+    inbox: [...new Set(dropped.map((d) => d.by))],
+  };
+}
+
+/** The requests next() leaves out because their head will not hold their update's merge, each with why (afterUpdateOf). */
+export function afterUpdateDropped(f: Facts): { request: TaskSpec; why: string }[] {
+  return f.row.requests.flatMap((request) => {
+    const after = afterUpdateOf(f, request);
+    return after?.state === "dropped" ? [{ request, why: after.why }] : [];
+  });
 }
 
 /**
@@ -123,19 +208,32 @@ function liveTask(f: Facts, task: Task, claimed: boolean): Next {
 export const AUTOREPIN_TRIGGER: TaskTrigger = { preset: "autorepin", routeAs: "fix" };
 
 /**
- * The red-main PR that carries no change has nothing to merge (design 4.4): once the default branch is green it is closed
- * (`closes`), until then it waits for the default branch. Null for any other PR.
+ * The red-main PR that carries no change has nothing to merge (design 4.4): once the default branch is green it is closed, and
+ * waits for GitHub to show it closed. Null for any other PR, and while the default branch is not green.
  */
-function noChange(f: PrFacts): { next: Next; closes: boolean } | null {
-  const rm = f.redMain ? f.redMainChange : undefined;
-  if (rm?.change !== "none") return null;
-  const main = rm.main;
-  if (main && !main.red) {
-    const close: Effect = { item: f.item, as: null, key: redMainCloseKey(f.item, main.sha), kind: "close-red-main-pr", branch: rm.branch };
-    return { closes: true, next: wait(mainWait(f, { sha: main.sha, checks: [] }), [close], `The red-main PR carries no change and the default branch is green at ${short(main.sha)}: it is closed`) };
-  }
-  const at = main?.sha ?? "";
-  return { closes: false, next: wait(mainWait(f, { sha: at, checks: [] }), [], `The red-main PR carries no change; the default branch is red${at ? ` at ${short(at)}` : ""}`) };
+function noChangeClose(f: PrFacts): Next | null {
+  const change = f.redMain ? f.redMainChange : undefined;
+  if (change?.change !== "none" || !change.main || change.main.red) return null;
+  const close: Effect = { item: f.item, as: null, key: redMainCloseKey(f.item, change.main.sha), kind: "close-red-main-pr", branch: change.branch };
+  return wait(githubHold(f, { what: "mirror", subject: "close", reason: `the default branch is green at ${short(change.main.sha)}` }), [close],
+    `The red-main PR carries no change and the default branch is green at ${short(change.main.sha)}: it is closed`);
+}
+
+/**
+ * 18b. The red-main PR that carries no change, while the default branch is red: its own CI ended without failing its targets
+ * (a CI that picks its jobs by changed paths runs none for the empty commit), so its CI fix starts from the default branch's
+ * stored failures at the head they were read at (`ciAt`), whose logs the task reads.
+ */
+function noChangeFix(f: PrFacts, change: NonNullable<PrFacts["redMainChange"]>): Next {
+  const main = change.main;
+  if (!main?.at) return githubWait(f, { what: "mirror", reason: "The default branch's CI is not read yet" }, "The red-main PR carries no change and the default branch's CI is not read yet");
+  const targets = f.redMain ?? [];
+  const named = [...new Set(targets.flatMap((t) => (t.check ? [t.check] : [])))];
+  const checks = named.length ? named : main.checks ?? [];
+  const at = targets.length && change.targetsAt ? change.targetsAt : main.at;
+  if (!checks.length) return githubWait(f, { what: "log", reason: `the default branch's failures at ${short(main.at)}` }, `The default branch's failures at ${short(main.at)} are not read yet`);
+  return start(f, "ci-fix", null, { failingChecks: checks, failingTests: targets.map((t) => t.id), ciAt: at, redMain: true },
+    `The red-main PR's CI does not fail its targets: its CI fix starts from the default branch's failures at ${short(at)} (${checks.join(", ")})`);
 }
 
 /** Design 2.7: the first check that applies decides. */
@@ -144,12 +242,20 @@ export function nextPr(f: PrFacts): Next {
   // 1
   if (gh.state === "merged") return { type: "done", state: "merged", why: "GitHub says merged" };
   if (gh.state === "closed") return { type: "done", state: "closed", why: "GitHub says closed" };
+  // A PR AutoCraft carries (ItemRow.carry) waits while the carrying PR is opened and this one closed; its work goes on there. The
+  // wait ends when the carry does: this PR closed, a new head, a hold, backlog or release, or the writer's `carry-ended` (the carry
+  // refused or failed), each of which re-runs this step. Without a person's start or approval it carries nothing.
+  const carry = f.row.carry;
+  if (carry && carry.off === undefined && !f.row.parked && startedByPerson(f.row)) {
+    const send: Effect = { item: f.item, as: null, key: carryKey(f.item, carry.head, carry.at), kind: "carry-pr", head: carry.head, at: carry.at, branch: carryBranch(f.item.number) };
+    return wait(githubHold(f, { what: "carry", reason: carry.why, head: carry.head }), [send], `AutoCraft cannot push to the author's fork (${carry.why}): it carries the pull request`);
+  }
   // 2–6a
   const shared = common(f);
   if (shared) return shared;
   // A red-main PR with no change is closed as soon as the default branch is green, before any other check.
-  const empty = noChange(f);
-  if (empty?.closes) return empty.next;
+  const closing = noChangeClose(f);
+  if (closing) return closing;
   const goal = f.row.goal;
   const head = gh.head;
   // 7
@@ -164,8 +270,21 @@ export function nextPr(f: PrFacts): Next {
   }
   // The automatic rule merges no head that changes what a person looks at first (README, brand files, CI and build
   // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
-  if (f.sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
-  if (f.sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, f.sensitive), why: `The automatic rule does not merge this head: ${f.sensitive.join("; ")}` };
+  // A diff neither GitHub nor git gives backs off and, at the DIFF_UNREAD_MAX-th failure at the head, asks a person.
+  const sensitive = f.sensitive;
+  if (sensitive !== undefined && typeof sensitive === "object" && !Array.isArray(sensitive)) {
+    const text = unreadText(head, sensitive.diff);
+    if (sensitive.failures >= DIFF_UNREAD_MAX) {
+      return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${sensitive.failures} times` };
+    }
+    if (f.now < sensitive.retryAt) {
+      const ref = refs.item(f.item);
+      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: sensitive.retryAt, detail: { diff: { head, error: sensitive.diff } } }, [], `${text}; read again at ${sensitive.retryAt}`);
+    }
+    return githubWait(f, { what: "mirror", reason: `${text}; it is read again` }, `${text}; it is read again`);
+  }
+  if (sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
+  if (sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
   // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
     const undone = f.review.ownPushUndone;
@@ -183,51 +302,80 @@ export function nextPr(f: PrFacts): Next {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
   }
   // 12
-  if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
+  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
+  // The automatic rule merges only a change its review read in full; a person's approval merges whatever the review left
+  // unread, which is filed as a follow-up. A later review that reads every file ends it.
+  const uncovered = f.row.approved?.login === AUTO_RULE ? f.review.uncovered : undefined;
+  if (uncovered) {
+    const reason = uncoveredReason(uncovered.files);
+    const ask = sensitiveAsk(f, [reason]);
+    return { type: "ask", ask: { ...ask, cause: { kind: "decision", head: f.github.head, taskId: uncovered.taskId, rule: "uncovered" } }, why: `The automatic rule does not merge this head: ${reason}` };
+  }
   // A PR that needs another item first (a pin on a PR of a tracked repo, or its text) is reviewed and fixed like any other, then
   // waits here before the merge steps, and is repinned once that PR merged.
   const linked = linkNext(f);
   if (linked) return linked;
   // 13. The PR's landing (PrFacts.landing) decides where the merge of the default branch goes. On the branch: `update`, and
   // `conflict` once git cannot merge cleanly. On AutoCraft's side (the branch cannot take that merge from AutoCraft): the conflict
-  // is resolved there and a merge batch merges the head with the resolved tree (`ownSideConflict`); only when that fails is the
-  // author asked.
+  // is resolved there and a car merges the head with the resolved tree (`ownSideConflict`); only when that fails is the author
+  // asked. The train found the head, or its resolution, not merging onto a car's base (MergeRefused `conflict`): a resolution is
+  // made onto that base on AutoCraft's side, whatever GitHub says of the default branch.
   const ownSide = f.landing.to === "own-side";
   const resolved = resolutionHolds(f);
+  const onto = f.merge.refused?.conflict;
+  if (onto && !resolved) return ownSideConflict(f, onto.main);
   if (f.merge.mergeable === "conflicting" && !resolved) {
-    if (ownSide) return ownSideConflict(f);
+    if (ownSide) return ownSideConflict(f, null);
     if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
-  // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so a merge batch tests
-  // the PR on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a). A PR whose
-  // conflict was resolved on AutoCraft's side has no CI of its own that says anything (GitHub runs none on a conflicting PR):
-  // only the batch's does.
-  const own = resolved ? null : ownCi(f, ownSide);
+  // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so its car tests the PR on
+  // the current one instead (19). Its own red CI starts no CI fix; a failure in the car does (18a). A resolved PR's own CI still
+  // has to pass, except a fork's with no CI at its head (GitHub runs none on a conflicting PR): its car's own run tests the exact
+  // commit that lands.
+  const forkUnrun = resolved && f.github.fork && !ci.build && ci.total === 0 && (ci.state === "pending" || ci.state === "unreported");
+  const own = forkUnrun ? null : ownCi(f, ownSide);
   if (own) return own;
-  // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
-  // its to fix. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's yes on its failed-twice
-  // question, sets the batch aside (reduce.ts); and after a ci-fix, the default branch moving past the batch's base (facts).
-  const alone = f.merge.failedAlone;
-  if (alone && !f.merge.batch) {
-    const checks = [...new Set(alone.failing.flatMap((t) => (t.check ? [t.check] : [])))];
+  // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
+  // to fix, with its merge approval kept. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's
+  // yes on its failed-twice question, sets the ejection aside (reduce.ts); and after a ci-fix, the default branch moved past the
+  // car's base (facts).
+  const ejected = f.merge.ejected;
+  if (ejected && !f.merge.batch) {
+    const held = reviewHold(f);
+    if (held) return held;
+    const checks = [...new Set(ejected.failing.flatMap((t) => (t.check ? [t.check] : [])))];
     const trigger: TaskTrigger = {
-      failingChecks: checks, failingTests: alone.failing.map((t) => t.id), failedBatch: { id: alone.batch, summary: alone.summary },
-      ...(alone.commit ? { ciAt: alone.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+      failingChecks: checks, failingTests: ejected.failing.map((t) => t.id), failedBatch: { id: ejected.car, summary: ejected.reason },
+      ...(ejected.commit ? { ciAt: ejected.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}),
     };
-    return start(f, "ci-fix", null, trigger, `Failed alone in merge batch ${alone.batch}`);
+    return start(f, "ci-fix", null, trigger, `Ejected from merge car ${ejected.car}${ejected.reason ? `: ${ejected.reason}` : ""}`);
   }
-  // 18b. A red-main PR merges only a change. One with none waits for the default branch: its green head closes the PR.
+  // 18b. A red-main PR merges only a change. One with none is closed once the default branch is green (above); while it is red,
+  // its CI fix starts from the default branch's failures.
   if (f.redMain) {
-    const rm = f.redMainChange;
-    if (!rm || rm.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
-    if (empty) return empty.next;
+    const change = f.redMainChange;
+    if (!change || change.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
+    if (change.change === "none") return noChangeFix(f, change);
   }
-  // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
-  // one, so check 22 and the approver's access come before the queue.
+  // CI is green, or red with no new failures. A writer's changes-requested review holds the PR out of the queue, and so, for a
+  // while, do reviews the landing could not read.
+  const held = reviewHold(f);
+  if (held) return held;
+  const unread = f.merge.reviewsUnread;
+  if (unread) {
+    // Held until a read succeeds (the sync's or the landing's reads reset the failures; the read event re-plans it at once). The
+    // wait's period is the registered backoff: the planner checks again at each one, still held while the reads fail.
+    const k = Math.floor(Math.max(0, Date.parse(f.now) - Date.parse(unread.at)) / REVIEW_READ_RETRY_MS) + 1;
+    const until = iso(Date.parse(unread.at) + k * REVIEW_READ_RETRY_MS);
+    const ref = refs.item(f.item);
+    const reason = `its reviews could not be read from GitHub ${unread.failures} times in a row`;
+    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { merge: reason } }, [], `Not merged: ${reason}; read again at ${until}`);
+  }
+  // A rule only a person can satisfy refuses a car's landing, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
     return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
@@ -242,47 +390,15 @@ export function nextPr(f: PrFacts): Next {
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
-  // 19. A merge refused because the PR is behind a default branch that must be up to date, or because its CI ran on an older
-  // default branch, goes to the next batch at once: the live read outran the mirror's default-branch head the freshness rule reads.
+  // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
+  // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
-  const refused = f.merge.refused;
-  const staleNow = !!refused?.stale;
-  if (ci.fresh === "unknown" && !batch && !staleNow && !ownSide) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
-  if (ci.fresh === false || batch || staleNow || ownSide) {
-    const why = batch ? `In batch ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next batch merges the head with it"
-      : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
-      : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next batch" : "CI is green and stale: the next batch";
-    return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
-  }
-  // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
-  // waits for the event that clears it. A CI refusal ends on the PR's next checks or on the default branch's CI event.
-  if (refused && !refused.missingToken) {
-    if (refused.main !== undefined && refused.retryAt === undefined) {
-      const ref = refs.main(f.item.repo);
-      return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { head, running: ci.running, total: ci.total, refused: refused.reason, ...(refused.required?.length ? { required: refused.required } : {}) } }, [],
-        refused.required?.length ? `GitHub requires ${refused.required.join(", ")}, red on the default branch` : `The merge found CI not ready: ${refused.reason}`);
-    }
-    if (refused.retryAt === undefined) return githubWait(f, { what: "refused", subject: "merge", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
-    if (f.now < refused.retryAt) {
-      const ref = refs.item(f.item);
-      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: refused.retryAt, detail: { merge: refused.reason } }, [], `The merge is tried again at ${refused.retryAt}: ${refused.reason}`);
-    }
-  }
-  if (f.merge.mergeable !== "mergeable") {
-    // GitHub did not compute the state when asked (src/merge/mergeable.ts): an update of the branch gives it a new head to compute, once.
-    if (f.merge.mergeableStuck && f.merge.mergeable === "unknown") {
-      if (workTries(f.tries.update) === 0) return start(f, "update", null, {}, "GitHub did not compute the mergeable state when asked: the branch is updated for a new head");
-      return githubWait(f, { what: "mergeable", reason: "GitHub did not compute it when asked, nor after the branch update" }, "GitHub still does not say mergeable");
-    }
-    return githubWait(f, { what: "mergeable" }, "GitHub does not yet say mergeable");
-  }
-  // 21
-  if (as && (!f.merge.approverToken || refused?.missingToken)) {
-    const ref = refs.login(as);
-    return wait({ kind: "access", ref, since: since(f, "access", ref), detail: { login: as, write: "merge" } }, [], `The merge runs as ${as}, whose token is missing`);
-  }
-  // 23
-  return { type: "merge", mode: "direct", head, hold: mergeHold(f, "direct"), why: "CI is green and fresh" };
+  const why = batch ? `In merge car ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"
+    : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next car tests it on the current one"
+    : ci.state === "red" && (ci.fromDefault || ci.onDefault?.newer)
+      ? `CI fails only with the default branch's failures at ${short(ci.fromDefault ?? ci.onDefault?.sha ?? head)}, which it has moved past: the next car tests it on the current head`
+    : "CI is green: the next car";
+  return { type: "merge", head, hold: mergeHold(f), why };
 }
 
 /** Checks 14–18: the PR's own CI at its head. `ownSide`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
@@ -309,14 +425,31 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
-    const batchDecides = ownSide && !ci.onDefault && !targetsFail;
+    // A car tests the PR on the current default head, so its own red CI gets no fix and waits for nothing: a branch that cannot
+    // take that head from AutoCraft (13), and failures that are all the default branch's at a head it has since moved past,
+    // green now (fromDefault) or with its CI still running (onDefault `newer`). The car's own run decides, as for any member.
+    const pastDefault = !!ci.fromDefault || !!ci.onDefault?.newer;
+    const batchDecides = ((ownSide && !ci.onDefault) || pastDefault) && !targetsFail;
     if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
       // 17
-      // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
+      // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one. AutoCraft CI
+      // that ended without a verdict is the only failing check: its own rule. Beside other failing checks the shared rule
+      // below takes them all (a rerun of the failed runs reruns it too); a CI fix leaves it out and gives a new head, where it
+      // runs again.
+      const unrun = ci.ownCiUnrun;
+      if (unrun && ci.failingChecks.every((c) => c === CI_CHECK_NAME)) return ownCiAgain(f, unrun);
+      const unrunCheck = unrun ? CI_CHECK_NAME : null;
       if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
         return wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs");
+      }
+      // Failures that are all the repo's known flakes (src/merge/flakes.ts) are rerun at once, up to their limit at a head.
+      if (ci.knownFlakes && ci.rerunsAtHead < ci.knownFlakes.reruns && ci.failingRunIds.length > 0) {
+        const reruns = ci.rerunsAtHead + 1;
+        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
+        const shown = ci.knownFlakes.entries.slice(0, 3).join(", ") + (ci.knownFlakes.entries.length > 3 ? ", …" : "");
+        return wait(ciWait(f, reruns), [rerun], `Only known flakes of the repo failed (${shown}): rerun the failed jobs (${reruns} of ${ci.knownFlakes.reruns} at this head)`);
       }
       // Failed tests nothing in the log ties to the PR's changes look flaky: the failed jobs are rerun once before a CI fix.
       if (ci.flakyTests?.length && ci.rerunsAtHead === 0 && ci.failingRunIds.length > 0) {
@@ -326,22 +459,114 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       }
       // Whether the failures are new is unknown while a log is unread (design 4.3).
       if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
-      // The failures came in with the default branch, which is green again: merging it clears them (once per head; an
-      // update that finds the branch already holding it leaves them to ci-fix).
-      if (ci.fromDefault && workTries(f.tries.update) === 0) {
-        return start(f, "update", null, {}, `CI is red with failures of the default branch at ${short(ci.fromDefault)}, which is green again`);
-      }
-      // The failures are the default branch's, which is still red: no CI fix of this PR clears them (its red-main PR does).
+      // The failures are the default branch's, which is still red at its current head: no CI fix of this PR clears them (its
+      // red-main PR does).
       if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
       // 18
+      const held = reviewHold(f);
+      if (held) return held;
+      const notOurs = afterNotOurs(f, ownSide);
+      if (notOurs) return notOurs;
       return start(f, "ci-fix", null, {
-        failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id),
-        ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+        failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck), failingTests: ci.failing.filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
+        ...(f.redMain ? { redMain: true as const } : {}),
         ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
       }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
     }
   }
   return null;
+}
+
+/** CI fix ends at one head that found the failure not the PR's before a question, whatever their failing tests. */
+const NOT_OURS_MAX = 3;
+
+/**
+ * Check 18 after a CI fix found nothing of the PR's to fix at this head (Tries.notOurs), which is no failed try. The default
+ * branch may have fixed the failure since, so first the branch takes its merge (`update`, once per head and default-branch
+ * head; not for a PR in a car or one whose branch cannot take it from AutoCraft); a head that holds it reruns the failed jobs
+ * once after each such end. Only when a further CI fix finds the same tests not the PR's there (or NOT_OURS_MAX ends whatever
+ * their tests) is a person asked (`notOursAsk`). Null: the CI fix runs again.
+ */
+function afterNotOurs(f: PrFacts, ownSide: boolean): Next | null {
+  const ends = f.tries["ci-fix"]?.notOurs;
+  const last = ends?.at(-1);
+  if (!ends || !last) return null;
+  const head = f.github.head, main = f.github.defaultHead;
+  if (!ownSide && !f.merge.batch && !(f.tries.update?.updatedFor ?? []).includes(main)) {
+    return start(f, "update", null, { notOurs: { main } }, `The CI fix found the failure at ${short(head)} is not the PR's: merge the default branch${main ? ` at ${short(main)}` : ""}, which may have fixed it`);
+  }
+  const ask = notOursAsk(f);
+  if (ask) return { type: "ask", ask, why: "The CI fix found the same failures not the PR's after an update and a rerun" };
+  if (!(f.ci.rerunAfter ?? []).includes(last.taskId) && f.ci.failingRunIds.length > 0) {
+    const reruns = f.ci.rerunsAtHead + 1;
+    const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: f.ci.failingRunIds, afterTask: last.taskId };
+    return wait(ciWait(f, reruns), [rerun], `The CI fix found the failure at ${short(head)} is not the PR's, and the branch holds the default branch: rerun the failed jobs once`);
+  }
+  return null;
+}
+
+/**
+ * The question after CI fixes at a head that holds the default branch (an update for its current head ran there) found the
+ * failure not the PR's: the newest found the same tests as the one before it, after the failed jobs ran again, or NOT_OURS_MAX
+ * did. Its cause is `failed-twice` of ci-fix, so a yes runs the CI fix again with the counts reset; it ends when the default
+ * branch moves on (an update follows) or CI turns green. Null while the steps before it are not done.
+ */
+function notOursAsk(f: PrFacts): Ask | null {
+  const ends = f.tries["ci-fix"]?.notOurs ?? [];
+  const last = ends.at(-1), before = ends.at(-2);
+  if (!last || !before || f.ci.state !== "red") return null;
+  const main = f.github.defaultHead;
+  const updated = f.landing.to === "own-side" || !!f.merge.batch || (f.tries.update?.updatedFor ?? []).includes(main);
+  const same = sameSet(last.tests, before.tests);
+  if (!updated || (!same && ends.length < NOT_OURS_MAX)) return null;
+  const tests = (last.tests.length ? last.tests : f.ci.failingChecks).map((t) => t.replace(/^check:/, ""));
+  const shown = tests.slice(0, 5).join(", ") + (tests.length > 5 ? `, and ${tests.length - 5} more` : "");
+  const head = short(f.github.head);
+  const holds = main ? `The branch holds ${f.github.defaultBranch} at ${short(main)}` : `The branch holds ${f.github.defaultBranch}`;
+  const what = shown ? `the failing tests (${shown})` : "the failing checks";
+  return {
+    kind: "failed-twice",
+    text: `The CI fix found ${ends.length} times that ${what} at ${head} are not the PR's to fix. ${holds}, and the failed jobs ran again and failed. Try the CI fix again, or answer with instructions?`,
+    recommendation: [],
+    options: [{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }],
+    cause: { kind: "failed-twice", head: f.github.head, task: "ci-fix", taskId: last.taskId, ...(f.ci.failingChecks.length ? { trigger: f.ci.failingChecks.join(", ") } : {}) },
+  };
+}
+
+/**
+ * Check 17 for AutoCraft CI that ended without a verdict on the code (CiFacts.ownCiUnrun) as the only failing check: it never
+ * starts a CI fix. A build no environment can take waits `infra` on the pod layer and runs again an hour after its end. Otherwise
+ * it runs again OWN_CI_RERUNS times at once, then once after each period of OWN_CI_BACKOFF_MS from its last end. Past those it
+ * waits `infra` on the layer it failed on while that layer's health check fails and runs once more when it passes; with the layer
+ * healthy only a person can find out why, so it asks `cannot` (ci-unrun). The tries count from the last answer, so a yes starts
+ * the series again; a new head ends it.
+ */
+function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>): Next {
+  const ci = f.ci, head = f.github.head;
+  const reruns = ci.rerunsAtHead + 1;
+  const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: [CI_RERUN_ID] };
+  if (unrun.noEnv) {
+    const error = `AutoCraft CI could not run at ${short(head)}: ${unrun.reason}`;
+    if (Date.parse(f.now) - Date.parse(unrun.at) < INFRA_RECHECK_MS) return wait(infraWait(f, "pod", undefined, error), [], error);
+    return wait(ciWait(f, reruns), [rerun], `${error}; run it again`);
+  }
+  if (unrun.tries >= OWN_CI_RERUNS) {
+    const n = unrun.tries - OWN_CI_RERUNS;
+    if (n >= OWN_CI_BACKOFF_MS.length) {
+      // Past the series: the layer it failed on is waited on while its health check fails, and run once more when it passes.
+      const error = `AutoCraft CI could not run at ${short(head)} in ${unrun.tries + 1} tries: ${unrun.reason}`;
+      if (!unrun.layerHealthy) return wait(infraWait(f, unrun.layer, undefined, error), [], error);
+      if (f.row.wait?.kind === "infra" && f.row.wait.ref === unrun.layer) return wait(ciWait(f, reruns), [rerun], `${error}; the ${unrun.layer} layer's health check passes again: run it again`);
+      const text = `${error}, while the ${unrun.layer} layer's health check passes. Check the build environment, then reply yes to run it again; a new head ends this.`;
+      return { type: "ask", ask: cannotAsk(f, "ci-unrun", text, [], unrun.reason), why: error };
+    }
+    const until = iso(Date.parse(unrun.at) + OWN_CI_BACKOFF_MS[n]!);
+    if (f.now < until) {
+      const ref = refs.item(f.item);
+      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { ci: unrun.reason } }, [], `AutoCraft CI could not run: ${unrun.reason}`);
+    }
+  }
+  return wait(ciWait(f, reruns), [rerun], `AutoCraft CI could not run: ${unrun.reason}; run it again`);
 }
 
 // ---- an issue (2.8) ------------------------------------------------------------------------------------------------------
@@ -353,14 +578,21 @@ export function nextIssue(f: IssueFacts): Next {
   // 2
   const shared = common(f);
   if (shared) return shared;
-  // 3
+  // 3. `review and plan`: a review that recommends implementing keeps the plan step (ItemRow.afterReview), and the plan comes back.
   if (f.row.goal === "review") {
+    if (f.reviewDone && f.row.afterReview === "plan") {
+      if (f.plan) return { type: "ask", ask: planAsk(f, f.plan), why: `Plan revision ${f.plan.rev} is written` };
+      return start(f, "plan", null, {}, "The issue review recommends implementing it: the issue is planned");
+    }
     if (f.reviewDone) return { type: "ask", ask: issueRecommendationAsk(f), why: "The issue review is done" };
     return start(f, "review", "issue", {}, "Goal review: the issue is reviewed");
   }
   const pr = f.implementationPr;
-  // 4
-  if (!pr) return start(f, "implement", null, {}, "Goal implement, no implementation PR");
+  // 4. The implementation follows the current plan; without one the issue is planned first, and the work goes on.
+  if (!pr) {
+    if (!f.plan) return start(f, "plan", null, {}, "Goal implement, no current plan: the issue is planned first");
+    return start(f, "implement", null, { plan: f.plan.taskId }, `Goal implement, no implementation PR: it follows plan revision ${f.plan.rev}`);
+  }
   const prKey: ItemKey = { repo: f.item.repo, number: pr.number };
   // 5
   if (pr.state === "open") {
@@ -441,7 +673,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   // backoff
   if ("notBefore" in task && task.notBefore && task.notBefore > f.now) {
     const ref = refs.task(task.id);
-    return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer } };
+    const unread = tries?.lastUnread !== undefined && tries.head ? { head: tries.head, error: tries.lastUnread } : undefined;
+    return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer, ...(unread && { unread }) } };
   }
   // item: an autorepin waits on its open upstream pull request until it merges or closes; github: on what only GitHub can say,
   // the merge reaching its `via` branch or an upstream the mirror does not have, read by the registered poll (design 7.1).
@@ -462,30 +695,35 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
-  // runner: a person's task goes to their own runner first (a `do` task only there, or a question on another user's Interactive
-  // slots, which ownRunners counts); any other then to the approver's or
-  // starter's, then to opted-in runners (src/runner/core-route.ts pickRunner). The wait names the runner tried first that can
-  // take it now, else the person's own.
+  // runner: a person's `do` goes to their own runner (or a question on another user's Interactive slots, which ownRunners
+  // counts); any other task to a shared runner first, then to the runner of who asked for it, then the approver's or starter's
+  // (src/runner/core-route.ts routeTasks). The wait names the person's runner it falls back to, else the repo.
   const { own, route, first } = taskRoute(task, f);
   const ref = first ? refs.login(first) : refs.repo(f.item.repo);
   return {
     kind: "runner", ref, since: since(f, "runner", ref),
-    detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in" },
+    detail: {
+      task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in",
+      ...(route?.shared && { shared: true as const, ...(route.sharedAtLimit && { sharedAtLimit: true as const }) }),
+    },
   };
 }
 
 /**
- * The runner route a task waits on (the `runner` wait of queuedHold): a person's task goes to their own runner first, a `do`
- * task only there (or, for their question, another user's Interactive slots, which ownRunner counts); any other then to the
- * item's route. `first` is the login tried first that can take it now, else the person's own. request() refuses a `do` by it
- * on a surface whose sender waits for the outcome. Pure.
+ * The runner route a task waits on (the `runner` wait of queuedHold): a person's `do` task goes only to their own runner (or, for
+ * their question, another user's Interactive slots, which ownRunner counts); any other first to the item's shared runners, then
+ * to the runner of who asked for it, then the item's approver's or starter's (src/runner/core-route.ts routeTasks). `first` is the
+ * person whose runner takes it or that it falls back to. request() refuses a `do` by it on a surface whose sender waits for the
+ * outcome. Pure.
  */
 export function taskRoute(task: Pick<Task, "kind" | "requestedBy">, f: Pick<Facts, "ownRunners" | "runner">): { own: string | undefined; route: RunnerFacts | undefined; first: string | null } {
   const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : undefined;
   const mine = own ? f.ownRunners[own] : undefined;
-  const fallback = own && task.kind === "do" ? undefined : f.runner[task.kind];
-  const route = own && (mine?.ready || !fallback?.ready) ? mine : fallback;
-  return { own, route, first: route === mine && own ? own : route?.first ?? null };
+  const item = own && task.kind === "do" ? undefined : f.runner[task.kind];
+  if (!own) return { own, route: item, first: item?.first ?? null };
+  // The item's route is ready on a shared runner (first null) or on the approver's or starter's, which comes after the asker's.
+  if (item?.ready && (item.first === null || !mine?.ready)) return { own, route: item, first: item.first };
+  return { own, route: mine && !mine.ready && item?.shared ? { ...mine, shared: true, ...(item.sharedAtLimit && { sharedAtLimit: true as const }) } : mine, first: own };
 }
 
 function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined {
@@ -494,23 +732,32 @@ function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined 
 }
 
 /**
- * What a queued merge waits on until the adapter reports `merge-started`: `direct` → `github` on `item:<repo>#<n>` (what
- * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch: its checks, and its one rerun
- * once made), else on `queue:<repo>`; a car behind another waits `item` on the item ahead (design 4.2). Pure.
+ * What a queued merge waits on until the train reports `merge-started`: `ci` on `batch:<id>` once a car holds it (MergeFacts.batch:
+ * the car's checks, its rerun once made, and its place in the train), else `ci` on `queue:<repo>` with the close rule's wait the
+ * train last told (MergeFacts.place). Pure.
  */
-export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
+export function mergeHold(facts: PrFacts): Wait {
   const f = facts;
-  if (mode === "direct") return githubHold(f, { what: "mergeable" });
-  const batch = f.merge.batch;
-  if (batch && f.merge.behind) {
-    const ref = itemId(f.merge.behind);
-    return { kind: "item", ref, since: since(f, "item", ref), detail: { item: f.merge.behind, batch: batch.id, why: "car-ahead" } };
+  // A repo whose queue runs dry keeps its items queued, so each pass can say what it would do; the switch going off ends the hold.
+  if (f.merge.dryRun) {
+    const ref = refs.dryRun(f.item.repo);
+    return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "dry-run", step: "merge" } };
   }
-  const ref = batch ? refs.batch(batch.id) : refs.queue(f.item.repo);
-  const ci = batch?.ci;
+  const batch = f.merge.batch;
+  const place = f.merge.place;
+  if (!batch) {
+    const ref = refs.queue(f.item.repo);
+    return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: 0, total: 0, ...(place?.in === "queue" ? { close: place.wait } : {}) } };
+  }
+  const ref = refs.batch(batch.id);
+  const ci = batch.ci;
+  // The car did not land for AutoCraft's own check and is tried again at a time: the wait names it.
+  const r = f.merge.refused;
+  const held = r?.batch === batch.id && r.retryAt && f.now < r.retryAt ? { held: r.reason, until: r.retryAt } : {};
+  const car = place?.in === "car" && place.car === batch.id ? { car: { index: place.index, of: place.of, minutesLeft: place.minutesLeft, ...(batch.pr ? { pr: batch.pr } : {}) } } : {};
   return {
     kind: "ci", ref, since: since(f, "ci", ref),
-    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch?.id, ...(batch?.rerun ? { reruns: 1 } : {}) },
+    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch.id, ...held, ...(batch.rerun ? { reruns: 1 } : {}), ...car },
   };
 }
 
@@ -525,11 +772,16 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   if (f.kind === "pr" && c.head && f.github.head !== c.head && !f.review.headAccepted) return false;
   switch (c.kind) {
     case "recommendation": {
+      // The router's reading of an unclear message holds at the head it was read at, until the item ends or is held; a newer
+      // message from its sender withdraws it in the reducer.
+      if (c.proposal) return f.github.state === "open" && !f.row.parked && (f.kind !== "pr" || f.github.head === c.head);
       // Until someone starts the PR, or the PRs that wait on it change: none left ends it, another set asks again with its
       // names and people.
       if (c.neededBy) return !f.row.goal && f.kind === "pr" && !f.github.draft && sameSet(c.neededBy, (f.links?.neededBy ?? []).map(itemId));
       if (!f.row.goal) return false;
       if (c.pr !== undefined) return f.kind === "issue" && f.implementationPr?.number === c.pr && f.implementationPr.state === "closed";
+      // A plan's question holds while that plan is the current one and the plan step stays.
+      if (c.plan !== undefined) return f.kind === "issue" && f.row.goal === "review" && f.row.afterReview === "plan" && f.plan?.taskId === c.plan;
       // A newer review replaces the recommendation it asked.
       const latest = f.kind === "pr" ? f.review.lastReviewTaskId : f.review?.taskId ?? null;
       return latest === null || c.taskId === null || latest <= c.taskId;
@@ -540,30 +792,45 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
         // Until a link of the chain is gone (a push, an ignore, an item of it merged, closed or parked), or another PR of it asks.
         case "dependency-cycle": return !!f.links?.cycle?.asks;
+        // Until a push repins it, an ignore drops it, or the commit reaches the default branch.
+        case "pin-off-default": return (f.links?.offDefault ?? []).some((p) => `${p.upstream}@${p.commit}` === c.detail);
+        // Until a later review, which reads the files again (next() asks once more when it too left some unread).
+        case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
+        // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
+        case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
         default: return true;
       }
     case "author-work":
       return f.kind === "pr" && !f.review.headAccepted && f.github.head === c.head;
     case "failed-twice": {
       const key = triesKey({ kind: c.task, taskId: c.taskId });
+      if (c.task === "ci-fix" && f.kind === "pr" && notOursAsk(f)) return true;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
-      if (f.kind === "issue") return c.rule === "protected-file";
+      if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head);
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
-        // A new head withdraws it (the check above), and the review of that head reads its size again.
-        case "protected-file": case "too-large": return true;
+        // A new head withdraws it (the check above).
+        case "protected-file": return true;
         // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
         // was asked (permissions-granted: the app's permissions changed, so the push is tried again).
         case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
           && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until the head moves, or the tries were reset after it was asked.
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until the head or the default branch's head moves: the sources are the default branch's, which only a person changes.
+        case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // Until the head moves, AutoCraft CI there reports or is run again by other means, or an answer reset the tries after it was asked.
+        case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
+        // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
+        case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
+        case "too-large": return false;
       }
   }
 }
@@ -582,7 +849,13 @@ function otherName(f: Facts, k: ItemKey): string {
  * their links; an open item is waited on until it merges or closes; a merged PR the current head pins a commit or branch of
  * is repinned to its merge commit by an autorepin (design 7.1), once per upstream: after it, the head no longer pins that PR
  * (the link goes at the next read), or the pin stays as it is and the normal flow goes on. An item the mirror does not have
- * holds nothing. Null when nothing applies.
+ * holds nothing. Then every pin the head changes on a tracked repo must be on one of that repo's integration branches (its
+ * default branch, or a branch its pull requests merge into; LinkFacts.offDefault) before the PR goes to the merge queue: a pin
+ * whose commit a pull request holding it left behind by merging with a squash or rebase is repinned to that merge commit by
+ * the same autorepin, once; a pin still off after an autorepin, or after the default branch moved OFF_DEFAULT_MOVES times, asks
+ * the maintainers (only a person can say which commit to pin); any other waits for the commit to reach an integration branch,
+ * which the sync checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS, or for GitHub's answer, which the
+ * sync asks again on the infra retry series (no answer through it is held as off). Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   const links = f.links?.waitsOn ?? [];
@@ -624,8 +897,70 @@ function linkNext(f: PrFacts): Next | null {
     };
     return startSpec(f, spec, `${itemId(repin.item)} merged: repin to its merge commit`);
   }
+  const off = f.links?.offDefault ?? [];
+  // A pin whose commit a squash or rebase merge left off every integration branch is repinned to that merge's commit, once.
+  const squashed = off.find((p) => p.check === "off" && p.merged && !p.repinRan);
+  if (squashed) {
+    const up: ItemKey = { repo: squashed.upstream, number: squashed.merged!.number };
+    const spec: TaskSpec = {
+      item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: autoRepinText(up),
+      trigger: { ...AUTOREPIN_TRIGGER, upstream: up }, requestedBy: null, headAtStart: f.github.head,
+    };
+    return startSpec(f, spec, `${otherName(f, up)} merged without ${short(squashed.commit)}: repin to its merge commit ${short(squashed.merged!.commit)}`);
+  }
+  // The merged upstream PR whose repin ran on this pin: its link names the pin's commit, or the branch the pin follows; or the
+  // squash-merged PR that holds the commit.
+  const repinned = (p: OffDefaultPin): ItemKey | undefined =>
+    links.find((l) => l.source === "manifest" && l.atHead && l.state === "merged" && l.repinRan && l.item.repo === p.upstream && l.pin !== null && (l.pin === p.commit || p.refs.includes(l.pin)))?.item
+    ?? (p.merged && p.repinRan ? { repo: p.upstream, number: p.merged.number } : undefined);
+  const held = off.filter((p) => p.check !== "checking");
+  const stuck = held.find(repinned);
+  if (stuck) {
+    const name = pinRepoName(f, stuck.upstream);
+    const where = pinPlaces(f, stuck);
+    return pinAsk(f, stuck, `This PR pins ${name} at ${short(stuck.commit)}, which is not on ${where}, and the repin after ${otherName(f, repinned(stuck)!)} merged left it as it was. Repin it to a commit on the default branch, or say how to go on.`, `${short(stuck.commit)} of ${name} is still not on ${where} after the repin`);
+  }
+  const stale = held.find((p) => p.check === "off" && p.moves >= OFF_DEFAULT_MOVES);
+  if (stale) {
+    const name = pinRepoName(f, stale.upstream);
+    const where = pinPlaces(f, stale);
+    return pinAsk(f, stale, `This PR pins ${name} at ${short(stale.commit)}, which is not on ${where}, and the default branch has moved ${stale.moves} times without it. Repin it to a commit on the default branch, or say how to go on.`, `${short(stale.commit)} of ${name} is still not on ${where} after ${stale.moves} moves of the default branch`);
+  }
+  const waits = held[0] ?? off[0];
+  if (waits) {
+    const name = pinRepoName(f, waits.upstream);
+    const pin = { repo: waits.upstream, commit: waits.commit };
+    const hidden = f.links?.hidden?.includes(waits.upstream) ? { hidden: true as const } : {};
+    if (waits.check === "checking") {
+      return githubWait(f, { what: "dep-check", pin, ...hidden, reason: `Checking whether ${short(waits.commit)} is on ${name}'s default branch` }, `GitHub has not said yet whether ${short(waits.commit)} of ${name} is on its default branch`);
+    }
+    const unchecked = waits.check === "failed" ? { unchecked: true as const } : {};
+    const branches = !hidden.hidden && waits.branches?.length ? { branches: waits.branches } : {};
+    const where = pinPlaces(f, waits, name);
+    const reason = waits.check === "failed" ? `Whether ${short(waits.commit)} is on ${where} could not be checked` : `${short(waits.commit)} is not on ${where} yet`;
+    return githubWait(f, { what: "dep-default", pin, ...hidden, ...unchecked, ...branches, reason }, `The head pins ${short(waits.commit)} of ${name}, which is not known to be on ${where}`);
+  }
   return null;
 }
+
+/** The maintainers' question on a pin that stays off its repo's default branch (rule `pin-off-default`). */
+function pinAsk(f: PrFacts, p: OffDefaultPin, text: string, why: string): Next {
+  const target = `${p.upstream}@${p.commit}`;
+  const ask = linkAsk(f, "pin-off-default", text, [{ word: "ask-author" }], target);
+  return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Go on with the pin as it is", commands: [{ word: "ignore", target }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why };
+}
+
+/**
+ * The integration branches a pin is not on, as its texts name them: "<repo>'s default branch or <branch>" (`owner`) or "its
+ * default branch or <branch>"; a hidden repo's branches are not named.
+ */
+function pinPlaces(f: PrFacts, p: OffDefaultPin, owner?: string): string {
+  const others = !f.links?.hidden?.includes(p.upstream) && p.branches?.length ? ` or ${p.branches.join(", ")}` : "";
+  return `${owner ? `${owner}'s` : "its"} default branch${others}`;
+}
+
+/** A tracked repo as a question or wait names it: "a private repository" outside it when it is not public (LinkFacts.hidden). */
+const pinRepoName = (f: PrFacts, repo: string): string => (f.links?.hidden?.includes(repo) ? "a private repository" : repo);
 
 /** A decision about the PR's dependency links (design 5.2), re-checked by its rule. */
 function linkAsk(f: PrFacts, rule: LinkRule, text: string, recommendation: Command[], detail: string): Ask {
@@ -656,8 +991,8 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red" || f.merge.failedAlone !== null;
-    case "conflict":
+    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null;
+    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
     default: return true;
@@ -711,17 +1046,17 @@ function resolutionHolds(f: PrFacts): boolean {
 
 /**
  * Check 13 for a branch that conflicts with the default branch and whose landing is on AutoCraft's side: a conflict task resolves it
- * there (its push target is AutoCraft's own branch), and a merge batch merges the head with the resolved tree (19), which lands the
- * PR's own commits unchanged. Two failed tries at the head ask the author (`ownSideConflictRoute`), unless both were AutoCraft's own
+ * there (its push target is AutoCraft's own branch), and a car merges the head with the resolved tree (19), which lands the PR's own
+ * commits unchanged. `onto`: the car base the train found the head not merging onto (MergeRefused `conflict`); null: the default
+ * branch. Two failed tries at the head ask the author (`ownSideConflictRoute`), unless both were AutoCraft's own
  * fault, which the failed-twice question names (new code tries again).
  */
-function ownSideConflict(f: PrFacts): Next {
+function ownSideConflict(f: PrFacts, onto: string | null): Next {
   const t = f.tries.conflict;
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
-  const stale = f.landing.resolution && f.merge.refused?.conflict;
-  const why = stale ? `The conflict's resolution no longer merges with the default branch at ${short(f.merge.refused!.conflict!.main)}: it is resolved again`
-    : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge batch";
-  return start(f, "conflict", null, { batchResolve: true }, why);
+  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
+    : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
+  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto } : {}) }, why);
 }
 
 /**
@@ -792,7 +1127,35 @@ function issueRecommendationAsk(f: IssueFacts): Ask {
   };
 }
 
+/**
+ * The plan of `review and plan` comes back: a yes implements it as planned, and merges it when the merge is approved already
+ * (`review and plan and merge`); words that are no command change the plan.
+ */
+function planAsk(f: IssueFacts, plan: NonNullable<IssueFacts["plan"]>): Ask {
+  const implement: Command = { word: "implement", thenMerge: false };
+  const merge: Command = { word: "implement", thenMerge: true };
+  const approved = f.row.approved !== null;
+  const both = [{ label: "Implement", commands: [implement] }, { label: "Implement and merge", commands: [merge] }];
+  return {
+    kind: "recommendation",
+    text: approved
+      ? `Plan revision ${plan.rev} is ready (size ${plan.size}). Implement it as planned and merge it? Or reply with changes to the plan.`
+      : `Plan revision ${plan.rev} is ready (size ${plan.size}). Implement it as planned? Or reply with changes to the plan.`,
+    recommendation: [approved ? merge : implement],
+    options: [...(approved ? both.reverse() : both), { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+    cause: { kind: "recommendation", head: null, taskId: f.review?.taskId ?? null, plan: plan.taskId },
+  };
+}
+
 /** A write-maintainer decides a rule-approved PR whose head the rule may not merge: merge it in their name, release or close it. */
+/** The rule reason of changed files a review did not read, naming the first of them. */
+export const UNCOVERED_REASON = "has changed files its review did not read";
+const UNCOVERED_NAMED = 10;
+function uncoveredReason(files: readonly string[]): string {
+  const more = files.length - UNCOVERED_NAMED;
+  return `${UNCOVERED_REASON} (${files.slice(0, UNCOVERED_NAMED).join(", ")}${more > 0 ? ` and ${more} more` : ""})`;
+}
+
 function sensitiveAsk(f: PrFacts, reasons: string[]): Ask {
   const merge: Command = { word: "merge", fullReview: false };
   return {
@@ -836,24 +1199,26 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
 
 /** A task kind in words, for history lines and questions. */
 export const KIND_WORDS: Record<TaskKind, string> = {
-  review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", do: "The requested change",
+  review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", plan: "Plan", do: "The requested change",
 };
 
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
- * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again. `own`: every try
+ * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again, and a plan task's its
+ * changes to the plan. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false): Ask {
-  const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
+  const again: Command[] = !task.instruction ? []
+    : task.kind === "do" ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }]
+    : task.kind === "plan" ? [{ word: "plan", instructions: task.instruction }]
+    : [];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;
   // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).
   const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
   const at = task.headAtStart ? short(task.headAtStart) : "the head";
-  const fromDefault = task.kind === "ci-fix" ? task.trigger.fromDefault : undefined;
-  const whose = (fromDefault ? ` The failures are the default branch's: they also failed there at ${short(fromDefault)}.` : "")
-    + (own ? " Both failures were AutoCraft's own, not the work's: a new AutoCraft version tries again by itself." : "");
+  const whose = own ? " Both failures were AutoCraft's own, not the work's: a new AutoCraft version tries again by itself." : "";
   return {
     kind: "failed-twice",
     text: batch
@@ -890,12 +1255,24 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
   return wait(githubHold(f, detail), [], why);
 }
 
+/**
+ * A writer's standing changes-requested review (MergeFacts.changesRequested) holds fix-ups, CI fixes and the merge; the merge
+ * approval is kept, and conflict merges and reviews go on. The wait ends when the review is approved or dismissed, or its
+ * reviewer gives a command or an answer on the item; a mirror event on the item re-checks it.
+ */
+function reviewHold(f: PrFacts): Next | null {
+  const cr = f.merge.changesRequested;
+  if (!cr) return null;
+  const reviewer = cr.by.length ? cr.by.join(", ") : undefined;
+  return githubWait(f, { what: "changes-requested", ...(reviewer ? { reviewer } : {}) }, `${reviewer ?? "A maintainer"} requested changes`);
+}
+
 function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "reportBy" | "restart" | "build"> = {}): Wait {
   const ref = refs.head(f.github.head);
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...extra } };
 }
 
-/** The wait for the default branch whose red head `sha` fails the head's `checks` too (CiFacts.onDefault); its `main-ci` event re-checks it. */
+/** The wait for the default branch whose red head `sha` fails the head's `checks` too (CiFacts.onDefault); its `main-ci` and `main-moved` events re-check it. */
 function mainWait(f: PrFacts, on: { sha: string; checks: string[] }): Wait {
   const ref = refs.main(f.item.repo);
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, main: on } };

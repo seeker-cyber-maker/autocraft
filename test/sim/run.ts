@@ -43,14 +43,21 @@ export async function runScenario(world: SimWorld, scenario: Scenario, steps: Co
 
   let maxStepMs = 0;
   // `draining`: past the scenario's end no new task step starts, so the drain waits only for the one in flight. A step
-  // takes more than one settle() when it has work to read, so one is in flight after nearly every round.
-  const task: { flight: Promise<void> | null; did: number; error: unknown; draining: boolean } = { flight: null, did: 0, error: null, draining: false };
+  // takes more than one settle() when it has work to read, so one is in flight after nearly every round. A step of a process a
+  // restart stopped (Sim.restart) never ends: it is no longer in flight.
+  const task: { flight: Promise<void> | null; process: number; did: number; error: unknown; draining: boolean } = { flight: null, process: 0, did: 0, error: null, draining: false };
+  const inFlight = (): boolean => {
+    if (task.flight && task.process !== s.state.process) task.flight = null;
+    return task.flight !== null;
+  };
   const startTask = (): void => {
-    if (task.flight || task.draining) return;
-    task.flight = steps.task(db, clock.now(), deps).then(
+    if (inFlight() || task.draining) return;
+    task.process = s.state.process;
+    const flight: Promise<void> = steps.task(db, clock.now(), deps).then(
       (r) => { task.did += r.did; },
       (e: unknown) => { task.error ??= e; },
-    ).finally(() => { task.flight = null; });
+    ).finally(() => { if (task.flight === flight) task.flight = null; });
+    task.flight = flight;
   };
   const rethrow = (): void => {
     if (task.error) throw task.error;
@@ -95,8 +102,8 @@ export async function runScenario(world: SimWorld, scenario: Scenario, steps: Co
   const end = (acts.at(-1)?.atMs ?? 0) + scenario.settleMs;
   await until(end);
   task.draining = true;
-  for (const stop = end + (o.drainMs ?? 60 * 60_000); task.flight && clock.ms() - t0 < stop;) await until(clock.ms() - t0 + tick);
+  for (const stop = end + (o.drainMs ?? 60 * 60_000); inFlight() && clock.ms() - t0 < stop;) await until(clock.ms() - t0 + tick);
   rethrow();
-  if (task.flight) throw new Error(`sim: a task step was still running ${o.drainMs ?? 60 * 60_000} ms after the end of ${scenario.name}`);
+  if (inFlight()) throw new Error(`sim: a task step was still running ${o.drainMs ?? 60 * 60_000} ms after the end of ${scenario.name}`);
   return await report(s.state, { maxStepMs });
 }

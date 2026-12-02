@@ -10,6 +10,10 @@
 //   environment  neither: the environment's memoryRequest and memoryLimit.
 // Pods cap every size at maxPodMemory (pods.ts stepMemory).
 //
+// CPU, per plan step: with AUTO_MIN_BUILDS measured runs of the step in the same builds, the request is the median run's average
+// cores (CPU time over run time, TaskResult.cpuMs), at least the environment's cpuRequest and at most its cpuLimit (pods.ts
+// stepCpu); without, the environment's cpuRequest. The limit is the environment's cpuLimit.
+//
 // Warm target (src/build/warm-mount.ts): an operator's choice, or automatic from the repository's last published warm
 // version and the nodes' reflink probes (loadWarmReflink): on the task's volume (`pvc`) where the nodes reflink, else in
 // memory (`tmpfs`) when its memory-backed target needs at most AUTO_TMPFS_MAX_BYTES and `pvc` when larger, and `none` until
@@ -20,7 +24,7 @@ import { BuildError } from "./envs.ts";
 import { quantity, type KubeSettings, type StepMemory } from "./pods.ts";
 import { WARM_TARGETS, type WarmTarget } from "./warm-mount.ts";
 
-export { AUTO_BUILDS, AUTO_DAYS, AUTO_LIMIT_FACTOR, AUTO_LIMIT_ROOM_BYTES, AUTO_MIN_BUILDS, AUTO_TMPFS_MAX_BYTES, autoWarmTarget } from "../data/build/index.ts";
+export { AUTO_BUILDS, AUTO_CPU_MIN_MS, AUTO_DAYS, AUTO_LIMIT_FACTOR, AUTO_LIMIT_ROOM_BYTES, AUTO_MIN_BUILDS, AUTO_TMPFS_MAX_BYTES, autoWarmTarget } from "../data/build/index.ts";
 export type { MemorySource, RepoSizing, WarmSource } from "../data/build/index.ts";
 import type { RepoSizing } from "../data/build/index.ts";
 

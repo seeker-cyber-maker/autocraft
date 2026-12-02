@@ -1,7 +1,7 @@
 // Which queued tasks an environment takes: the rules of the claim over what `loadClaimInputs` read. No statements run here.
 import type { Capabilities, Requires, TaskStep } from "../../web/src/api/types.ts";
 import type { ClaimInputs, ClaimPick, TaskRecord } from "../data/build/index.ts";
-import { PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
+import { AUTOCRAFT_CI_STEP, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
 import type { Config } from "../data/control/index.ts";
 import { envSettings } from "./envs.ts";
 import { taskInScope } from "../core/scope.ts";
@@ -12,7 +12,7 @@ import { warmClaim } from "./warm-queue.ts";
  * "stop" ends claiming for now (no later task is taken in its place, so priority order holds), "skip" passes over a task
  * this environment can never run but another may, and `fail` ends the task at once with that summary (no environment can run it).
  */
-export type ClaimFit = (t: { id: number; repo: string; step: string; warmKey: string | null; requires: Requires }) => Promise<"fit" | "stop" | "skip" | { fail: string }>;
+export type ClaimFit = (t: { id: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] }) => Promise<"fit" | "stop" | "skip" | { fail: string }>;
 
 export type ChooseOptions = { free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number };
 export type Chosen = { picks: ClaimPick[]; failed: { id: number; summary: string }[] };
@@ -26,6 +26,7 @@ export function satisfies(caps: Capabilities, req: Requires): boolean {
   if (req.toolchains && !req.toolchains.every((t) => caps.toolchains.includes(t))) return false;
   if (req.minMemGb !== undefined && caps.memGb < req.minMemGb) return false;
   if (req.minDiskGb !== undefined && caps.diskGb < req.minDiskGb) return false;
+  if (req.services && !req.services.every((x) => caps.services?.includes(x))) return false;
   return true;
 }
 
@@ -77,8 +78,9 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
     // Untrusted-code builds run only while their feature's switch is on for the repo.
     const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
     if (feature && !o.config.repo(t.repo).buildFeature(feature)) continue;
-    // Operator smoke tests and the security fix's builds run anywhere; pipeline builds only where taskInScope says so.
-    if (t.step !== "smoke-test" && t.step !== "fix-check" && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
+    // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere;
+    // pipeline builds only where taskInScope says so.
+    if (t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
     // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
     let head = t.headSha, base = t.baseSha;
     if (t.step === WARM_STEP) {
@@ -91,7 +93,7 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
       facts!.newestClaimedAt = new Date(o.nowMs).toISOString();
     }
     if (o.fit) {
-      const f = await o.fit({ id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires });
+      const f = await o.fit({ id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan });
       if (f === "stop") break;
       if (f === "skip") continue;
       if (f !== "fit") {

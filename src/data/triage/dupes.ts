@@ -1,8 +1,10 @@
 // Duplicate pairs, scans, comparisons, drops and groups (M09 triage-b).
 import type { Selectable } from "kysely";
 import type { Db } from "../../db/index.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
+import { streamDomain } from "../../db/domains.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retiredColumns } from "../../db/retired-names.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
@@ -192,18 +194,23 @@ export async function saveDupeGroups(db: Db, repo: string, groups: DupeGroupPut[
   const q = queryDb(db), k = q.k as any;
   const uniqueGroups = [...new Map(groups.map((g) => [g.id, g])).values()];
   const items = uniqueGroups.flatMap((g) => [...new Map(g.items.map((i) => [i.number, i])).values()].map((i) => ({ g, i })));
-  await db.write(async () => {
+  // The repo's groups replaced whole by values computed before the write, and no other code writes these rows: a row write. The
+  // repo's insert lock (Db.lockStreams) makes two replacements of one repo run one after the other, so the later one's delete sees
+  // the earlier one's groups and the last replacement is what stays.
+  const [groupParts, itemParts] = [kx.batches(uniqueGroups), kx.batches(items)];
+  await retryRows(db, () => atomically(db, 2 + groupParts.length + itemParts.length, async () => {
+    await db.lockStreams([streamDomain("dupe_groups", repo)]);
     await q.run(k.deleteFrom("dupe_group_items").where("repo", "=", repo));
     await q.run(k.deleteFrom("dupe_groups").where("repo", "=", repo));
-    for (const chunk of kx.batches(uniqueGroups)) {
+    for (const chunk of groupParts) {
       await q.run(k.insertInto("dupe_groups").values(chunk.map((g) => ({ ...retiredColumns({ decision_id: g.id }), id: g.id, repo, source: g.source }))));
     }
-    for (const chunk of kx.batches(items)) {
+    for (const chunk of itemParts) {
       await q.run(k.insertInto("dupe_group_items").values(chunk.map(({ g, i }) => ({
         ...retiredColumns({ decision_id: g.id }), group_id: g.id, repo, number: i.number, kind: i.kind, role: i.role, target: i.target, detail: i.detail, base_role: i.role, base_target: i.target,
       }))));
     }
-  });
+  }));
 }
 
 /** The stored groups with their members, the highest id first (the one `loadDupeSignals` prefers). */

@@ -18,6 +18,9 @@ import { assertFence } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
 import { queueWorkspaceCall } from "./workspace-call.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS } from "./workspace-launch.ts";
+import { fetchDependencies } from "./workspace-fetch.ts";
+import { isNodeToolchain } from "../worker/node.ts";
+import { availableToolchains, repoToolchain } from "./toolchain-choice.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
 import { cleanOutput, createWorkspace, endWorkspace, execWs, getWorkspace, LIVE_STATES, refuseWarmWriter, resumeWorkspace, type WorkspaceStateName } from "./workspaces.ts";
 
@@ -89,6 +92,9 @@ export async function requestTrySession(db: Db, r: TryRequest): Promise<number> 
     if (!w) throw new BuildError(404, `no workspace ${r.workspaceId}`);
     if (!TAKEN_STATES.includes(w.state)) throw new BuildError(409, `workspace ${w.id} is ${w.state}`);
     if (w.repo !== r.repo || w.base_sha !== r.baseSha) throw new BuildError(409, `workspace ${w.id} holds ${w.repo} at ${w.base_sha.slice(0, 8)}, not ${r.repo} at ${r.baseSha.slice(0, 8)}`);
+    // The session's rules, checks and dependencies follow the repo's toolchain; a workspace made in another one has the wrong image and packages.
+    const { toolchain } = await repoToolchain(db, r.repo, await availableToolchains(db, w.env_id));
+    if (w.toolchain !== toolchain) throw new BuildError(409, `workspace ${w.id} was made in ${w.toolchain}, but ${r.repo} builds in ${toolchain}; leave out --workspace for a new one`);
     envId = w.env_id;
   }
   if (envId) await refuseWarmWriter(db, envId);
@@ -169,6 +175,7 @@ export async function runTrySession(ctx: StepContext): Promise<string> {
         await sleep(READY_POLL_MS);
       }
       ctx.log(`workspace ${wsId} ready`);
+      await seedPackages(ctx, wsId);
 
       const system = SYSTEM.replaceAll("{{repo}}", s.repo).replace("{{sha}}", s.base_sha).replace("{{item}}", String(s.item));
       callId = await queueWorkspaceCall(db, {
@@ -247,6 +254,20 @@ export async function sessionStats(db: Db, workspaceId: number, callId: number):
     else if ((r.tool === "shell_status" || r.tool === "shell_kill") && acct.ended === 1 && typeof acct.ref === "number") bg.set(acct.ref, Math.max(bg.get(acct.ref) ?? 0, ms));
   }
   return { calls: rows.length, shellMs: fg + [...bg.values()].reduce((a, b) => a + b, 0) };
+}
+
+/**
+ * A Node workspace's packages, fetched into the store and installed offline as an item session's seed does (src/task/workspace.ts
+ * fetchIfNeeded), here before the model call. A failure is logged and the session runs anyway.
+ */
+async function seedPackages(ctx: StepContext, wsId: number): Promise<void> {
+  const w = await getWorkspace(ctx.db, wsId);
+  if (!w || !isNodeToolchain(w.toolchain)) return;
+  const cluster = inClusterApi();
+  if (!cluster) return ctx.log("packages: this runner is not in the cluster, so it cannot reach the workspace");
+  const api = guardedApi(cluster, () => assertFence(ctx.db));
+  const r = await fetchDependencies(ctx.db, api, wsId, 0, "/work/src", { stable: "seed" });
+  ctx.log(`packages ${r.isError ? "not installed" : "installed"}: ${r.text.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}`);
 }
 
 const DIFF_SCRIPT = `git -C /work/src diff --stat "$1" && git -C /work/src ls-files --others --exclude-standard | sed 's/^/new file: /' | head -n 100`;

@@ -14,7 +14,7 @@ import { warmPlan } from "../worker/rust.ts";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import {
-  loadEnvs, loadTrimmedPublish, loadWarmBytes, loadWarmFacts, QueueFullError, queueWarmTasks, recordTrimmedPublish, releaseWarmGc, saveWarmBytes, takeWarmGc, warmClaimGate, warmGate, WARM_PRIORITY,
+  loadEnvs, loadTrimmedPublish, loadWarmBytes, loadWarmFacts, QueueFullError, queueWarmTasks, recordTrimmedPublish, releaseWarmGc, saveWarmBytes, takeWarmGc, warmClaimGate, warmGate, WARM_PRIORITY, WARM_TOOLCHAINS,
 } from "../data/build/index.ts";
 import type { WarmFacts } from "../data/build/index.ts";
 import { addAudit, readConfig, saveSettings } from "../data/control/index.ts";
@@ -23,12 +23,21 @@ import { BuildError, envSettings } from "./envs.ts";
 import { currentJobId } from "../agents/call.ts";
 import { scopeRepos } from "../runner/scope.ts";
 import { toolchainImage, type KubeSettings } from "./pods.ts";
+import { repoToolchain, repoToolchains } from "./toolchain-choice.ts";
 
 export { recordTrimmedPublish, WARM_PRIORITY };
 export const WARM_INTERVAL_KEY = "warm_min_interval_minutes";
 export const WARM_INTERVAL_DEFAULT = 15;
 const WARM_INTERVAL_MAX = 24 * 60;
-const TOOLCHAINS = ["rust-stable"];
+/** The warm producer builds Rust targets in this toolchain only; a repo whose toolchain (src/build/toolchain-choice.ts) is another gets no warm builds. */
+const TOOLCHAINS = [...WARM_TOOLCHAINS];
+const WARM_TOOLCHAIN = TOOLCHAINS[0]!;
+
+/** Of `repos`, those whose toolchain is the warm producer's. */
+async function warmable(db: Db, repos: string[]): Promise<string[]> {
+  const tc = await repoToolchains(db, repos);
+  return repos.filter((r) => tc.get(r)?.toolchain === WARM_TOOLCHAIN);
+}
 
 export const WARM_REPOS_KEY = "warm_repos";
 export const WARM_EXCLUDED_KEY = "warm_repos_excluded";
@@ -106,6 +115,7 @@ export const loadWarm = async (db: Db, repos: string[], image: string): Promise<
 async function queueWarmFor(db: Db, repos: string[], s: KubeSettings, force: boolean): Promise<Map<string, number>> {
   const image = toolchainImage(s, TOOLCHAINS);
   if (!image || !repos.length) return new Map();
+  repos = await warmable(db, repos);
   const facts = await loadWarm(db, repos, image);
   const rows = repos.flatMap((repo) => {
     const f = facts.get(repo);
@@ -153,6 +163,8 @@ export async function rebuildWarm(db: Db, repo: string, by: string): Promise<num
   const w = (await writers(db))[0]?.s;
   if (!w) throw new BuildError(409, "no enabled warm writer environment");
   if (!(await warmCoverage(db)).repos.some((r) => r.repo === repo)) throw new BuildError(400, `${repo} is not tracked in the pipeline scope or not covered by warm builds`);
+  const tc = await repoToolchain(db, repo);
+  if (tc.toolchain !== WARM_TOOLCHAIN) throw new BuildError(400, `${repo} builds in ${tc.toolchain}; warm builds are made for ${WARM_TOOLCHAIN} repos only`);
   const id = await queueWarm(db, repo, w, true);
   if (id === null) throw new BuildError(409, `${repo} has no known head, or a warm build of it is queued or running already`);
   await addAudit(db, [{ login: by, action: "warm-rebuild", target: "builds", details: { repo, task: id } }]);

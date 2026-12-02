@@ -32,6 +32,7 @@ import { loadDupeGroups, loadDupeState, markComparisonsStale, saveComparisons, s
 import { filterSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 const PR_PROMPT = CLAUDE_PROMPTS["dupes.compare-prs.opus"];
 const ISSUE_PROMPT = CLAUDE_PROMPTS["dupes.compare-issues.sonnet"];
@@ -153,7 +154,7 @@ async function prInput(x: Ctx, repo: string, numbers: number[]): Promise<Compare
     let linked: number[] = [];
     try { const v = JSON.parse(it.closing_issues ?? "[]") as unknown; if (Array.isArray(v)) linked = v.filter((k): k is number => typeof k === "number"); } catch { /* none */ }
     prs.push({
-      ref: `#${n}`, title: it.title ?? "", body: it.body ?? "", state: it.state.toLowerCase(), author_association: it.author_association,
+      ref: `#${n}`, title: it.title ?? "", body: withoutBotBlocks(it.body), state: it.state.toLowerCase(), author_association: it.author_association,
       linked_issues: linked.map((k) => `#${k}`), ci: checks?.head_oid === it.head_oid ? checks.overall : "unknown", review, files, diff,
     });
   }
@@ -163,7 +164,7 @@ async function prInput(x: Ctx, repo: string, numbers: number[]): Promise<Compare
 function issueInput(x: Ctx, repo: string, numbers: number[]): CompareIssues {
   const issues: CompareIssue[] = numbers.map((n) => {
     const it = bodyOf(x, repo, n);
-    return { ref: `#${n}`, title: it.title ?? "", body: it.body ?? "", state: it.state.toLowerCase(), author_association: it.author_association, comments: it.comments_count ?? 0 };
+    return { ref: `#${n}`, title: it.title ?? "", body: withoutBotBlocks(it.body), state: it.state.toLowerCase(), author_association: it.author_association, comments: it.comments_count ?? 0 };
   });
   return { ref: prsRef(repo, numbers), issues };
 }

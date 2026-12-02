@@ -1,8 +1,9 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
+import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { HomeResponse, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HeadlineResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -27,7 +28,7 @@ const rows: ItemsRow[] = [
     { priority: "P2", comments: 4, reactions: 7, discord: 1, labels: ["bug", "export", "color", "needs-repro"], updatedAt: "2026-11-29T09:58:00Z" }),
   row("photocraft", 12025, "pr", "Rework layer blending", "jo", { state: "parked" as never, label: "Waiting", delayed: true, line: "Waiting for mira's Task Runner (offline since 11-23 14:02)", task: task(4, "review", "mira") },
     { waitsForRunner: true, priority: "P2", size: "L", ci: "green", comments: 12, reactions: 1, labels: ["rendering"], team: true, updatedAt: "2026-11-29T09:40:00Z" }),
-  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "In the merge queue, place 2 of 5: CI is running on batch 41", queue: { place: 2, of: 5, batch: 41 } },
+  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/storytold/craft-libs/pull/131" } } } },
     { priority: "P1", size: "M", ci: "pending", comments: 2, linked: 897, labels: ["dependencies"], team: true, updatedAt: "2026-11-29T09:31:00Z" }),
   row("texturecraft", 861, "pr", "Normal map baking leaves seams on mirrored UVs", "rin", { state: "author" as never, label: "Waiting for author", line: "Waiting for rin: the review asks for a test scene that shows the seam." },
     { priority: "P2", size: "M", ci: "red", comments: 5, labels: ["bug", "baking"], updatedAt: "2026-11-29T09:12:00Z" }),
@@ -65,16 +66,33 @@ const GH_COMMENTS = [
 ];
 const counts = Object.fromEntries(LABELS.map((l) => [l, rows.filter((r) => r.label === l).length])) as Record<ViewLabel, number>;
 
+/** An issue's plan as the item page shows it. */
+const PLAN: NonNullable<ItemResponse["plan"]> = {
+  rev: 2, head: "9c0d1e2f", current: true,
+  plan: {
+    approach: "Write the header row from the column names before the first data row, in the exporter that every CSV path goes through, so the dialog and the command line both get it.",
+    files: [{ path: "src/export/csv.rs", change: "Write the header from the table's column names before the rows." }, { path: "src/export/mod.rs", change: "Pass the column names to the CSV writer." }],
+    tests: [{ path: "tests/it/export.rs", change: "Export a two-column table and check that the first line is the header." }],
+    risks: ["Column names with commas or quotes need the same escaping as cells."],
+    size: "S",
+  },
+};
+
 const detail = (r: ItemsRow): ItemResponse => ({
-  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer",
+  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
+  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  duplicates: r.item.number === 12031 ? [
+    { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
+    { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },
+  ] : [],
 });
 
 const at = (hhmm: string, day = 29) => `2026-11-${day}T${hhmm}:00Z`;
 const run = (o: { id: number; runner: string; model: string; turns: number; minutes: number; cost: number; outcome: "replied" | "needs-decision" | "pushed"; from: string; try?: number; error?: string; agentRun?: number }) => ({
   id: o.id, try: o.try ?? 1, runner: o.runner, claimedAt: at(o.from), endedAt: new Date(Date.parse(at(o.from)) + o.minutes * 60_000).toISOString(), end: o.error ? "infra" as const : "outcome" as const,
-  outcome: o.error ? null : o.outcome, layer: null, turns: o.turns, cost: o.cost, model: o.model, durationMs: o.minutes * 60_000, error: o.error ?? null, agentRun: o.agentRun ?? null, progress: null as string | null,
+  outcome: o.error ? null : o.outcome, layer: null, turns: o.turns, cost: o.cost, model: o.model, durationMs: o.minutes * 60_000, error: o.error ?? null, agentRun: o.agentRun ?? null, progress: null as string | null, preparing: null as "packages" | "workspace" | null,
 });
 const evTask = (id: number, kind: "review" | "fix" | "do", scope: string | null, by: string, outcome: "replied" | "needs-decision", summary: string) => ({
   id, kind, scope, state: "done" as const, outcome, requestedBy: by, requestedVia: "github" as const, endedAt: null, summary, reply: null,
@@ -97,8 +115,12 @@ const LOG: ItemEntry[] = [
   { id: "t13", at: at("09:05"), group: "autocraft", actor: "david", line: "The requested change (read-only): replied", cost: 0.04, kind: "task", task: { ...evTask(13, "do", "read-only", "david", "replied", "Answered david."), requestedVia: "discord", endedAt: at("09:06"), reply: "Yes. The rule is about the reader's memory, not the chunk size: a 64 KiB chunk read whole is small, but the reader must also handle **4 GiB** chunks the same way. Reading the trailing byte from the window keeps both cases streaming." }, runs: [run({ id: 131, runner: "david", model: "sonnet", turns: 4, minutes: 1, cost: 0.04, outcome: "replied", from: "09:05" })] },
   { id: "cH5", at: at("09:20"), group: "github", actor: "lee", line: "lee commented", cost: null, kind: "github", what: "comment", review: null, url: null },
   { id: "e14", at: at("09:31"), group: "people", actor: "lee", line: "lee: @david the window is 4 KiB, so the trailing byte is always in it", cost: null, kind: "said", via: "dashboard", text: "@david the window is 4 KiB, so the trailing byte is always in it", reply: "", answers: null, key: null, waiting: false, to: ["david"] },
-  { id: "t15", at: at("09:40"), group: "autocraft", actor: "mira", line: "Review (delta): running", cost: null, kind: "task", task: { ...evTask(15, "review", "delta", "mira", "replied", ""), state: "running" as never, outcome: null as never, summary: null }, runs: [{ ...run({ id: 151, runner: "mira", model: "opus", turns: 3, minutes: 0, cost: 0, outcome: "replied", from: "09:40", agentRun: 5100 }), endedAt: null, end: null, outcome: null, durationMs: null, progress: "Running cargo test -p png" }] },
+  { id: "t15", at: at("09:40"), group: "autocraft", actor: "mira", line: "Review (delta): running", cost: null, kind: "task", task: { ...evTask(15, "review", "delta", "mira", "replied", ""), state: "running" as never, outcome: null as never, summary: null }, runs: [{ ...run({ id: 151, runner: "mira", model: "opus", turns: 3, minutes: 0, cost: 0, outcome: "replied", from: "09:40", agentRun: 5100 }), endedAt: null, end: null, outcome: null, durationMs: null, progress: "Running cargo test -p png", toolCalls: 28, preparing: "packages" }] },
   { id: "e16", at: at("09:41"), group: "people", actor: "mira", line: "mira: does the delta review cover the new fixture too?", cost: null, kind: "said", via: "dashboard", text: "does the delta review cover the new fixture too?", reply: "", answers: null, key: null, waiting: true, to: null },
+  { id: "e17", at: at("09:43"), group: "people", actor: "mira", line: "Asked: rename the reader test to chunk_reader_trailing_byte", cost: null, kind: "said", via: "dashboard", text: "do rename the reader test to chunk_reader_trailing_byte", reply: "Queued: rename the reader test to chunk_reader_trailing_byte.", answers: null, key: "request:dashboard:mock-17", waiting: false, to: null, withdrawnBy: "mira" },
+  { id: "t18", at: at("09:43"), group: "autocraft", actor: "mira", line: "The requested change (push): cancelled", cost: null, kind: "task", task: { ...evTask(18, "do", "push", "mira", "replied", ""), state: "cancelled" as never, outcome: null as never, summary: null, requestedVia: "dashboard" }, runs: [] },
+  { id: "e19", at: at("09:46"), group: "people", actor: "mira", line: "Asked: does the 4 GiB case have a fixture?", cost: null, kind: "said", via: "dashboard", text: "ask does the 4 GiB case have a fixture?", reply: "Asked: does the 4 GiB case have a fixture?", answers: null, key: "request:dashboard:mock-19", waiting: false, to: null, withdrawable: true },
+  { id: "t20", at: at("09:46"), group: "autocraft", actor: "mira", line: "The requested change (read-only): queued", cost: null, kind: "task", task: { ...evTask(20, "do", "read-only", "mira", "replied", ""), state: "queued" as never, outcome: null as never, summary: null, requestedVia: "dashboard" }, runs: [] },
 ];
 
 export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
@@ -117,13 +139,13 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return r ? wait(detail(r)) : Promise.reject(new Error(`no item ${repo}#${number}`));
       },
       home: () => wait<HomeResponse>({ counts, inbox: rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question! })),
-        notes: [{ ...rows[1]!, note: { from: "lee", text: `@${me.login} can you check the shortcut clash with the crop tool?`, at: "2026-11-29T02:10:00Z" } }], delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }] }),
-      queue: () => wait({ repos: [] }),
+        notes: [{ ...rows[1]!, note: { from: "lee", text: `@${me.login} can you check the shortcut clash with the crop tool?`, at: "2026-11-29T02:10:00Z" } }], delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }], runnerCount: { connected: 1, runs: 1 } }),
+      queue: () => wait(queueMock()),
       agents: () => wait({ queued: [], running: [], recent: [], byRunner: [] }),
       github: (repo, number) => {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
         return wait({ item: { repo, number }, url: r?.url ?? null, author: r?.author ?? null, body: GH_BODY, ci: r?.ci === "green" ? "3 checks passed" : null,
-          comments: Array.from({ length: Math.min(r?.comments ?? 0, 6) }, (_, i) => ({ id: `c${i}`, kind: "comment", author: i % 2 ? "mira" : r?.author ?? "lee", at: `2026-11-29T0${i}:10:00Z`, reviewState: null, body: GH_COMMENTS[i % GH_COMMENTS.length]! })) });
+          ciLog: r?.ci === "green" ? "/ci/41/log" : null, comments: Array.from({ length: Math.min(r?.comments ?? 0, 6) }, (_, i) => ({ id: `c${i}`, kind: "comment", author: i % 2 ? "mira" : r?.author ?? "lee", at: `2026-11-29T0${i}:10:00Z`, reviewState: null, body: GH_COMMENTS[i % GH_COMMENTS.length]! })) });
       },
       events: (repo, number, before) => {
         // One page of the newest entries, then the rest, so the earlier-entries button shows.
@@ -133,7 +155,20 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       notesRead: () => wait({ read: 0 }),
+      withdraw: (_repo, _number, key) => {
+        const i = LOG.findIndex((e) => e.kind === "said" && e.key === key);
+        const e = LOG[i];
+        if (!e || e.kind !== "said" || !e.withdrawable) return Promise.reject(new Error("Nothing of this message waits for a Task Runner."));
+        const { withdrawable: _w, ...rest } = e;
+        LOG[i] = { ...rest, withdrawnBy: me.login };
+        const task = LOG[i + 1];
+        if (task?.kind === "task") LOG[i + 1] = { ...task, line: task.line.replace(/queued$/, "cancelled"), task: { ...task.task, state: "cancelled" } };
+        return wait({ line: `${me.login} withdrew their message: task 20 (do) cancelled`, item: null });
+      },
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
+      statsHeadline: (days) => wait(mockHeadline(days)),
+      statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
+      statsRates: (window) => wait(mockRates(window)),
       request: (b) => {
         const text = b.text.trim();
         // Mock: a message containing "fail" shows the failed send.
@@ -145,5 +180,110 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait({ result, item: null }, 900);
       },
     },
+  };
+}
+
+// The merge queue: craft-libs with three stacked cars (the bottom one green and landing, one running, one building), four PRs waiting
+// for company, one ejected PR and two landed cars; photocraft and designcraft have nothing queued.
+const QUEUE_PRS: [number, string, string][] = [
+  [902, "Bump the image decoder to 0.25 and drop the vendored copy", "david"], [911, "Share one glyph cache between text layers", "mira"],
+  [915, "Fix the colour profile lookup on big-endian hosts", "lee"], [918, "Add a fast path for opaque blits", "jo"],
+  [920, "Read EXIF orientation before decoding", "sam"], [923, "Make the font fallback list configurable", "mira"],
+  [925, "Stop logging the full path on cache misses", "lee"], [927, "Retry the atlas upload once on a lost device", "david"],
+  [929, "Handle zero-width joiners in the shaper", "jo"], [931, "Move the noise generator into its own crate", "sam"],
+];
+function queueMock(): QueueResponse {
+  const now = nowMs();
+  const iso = (min: number) => new Date(now + min * 60_000).toISOString();
+  const entry = (i: number): QueueEntryShape => {
+    const [number, title, author] = QUEUE_PRS[i]!;
+    return { title, author, url: null, githubState: "open", draft: false, createdAt: iso(-600), updatedAt: iso(-20), item: { repo: "craft-libs", number }, place: i + 1,
+      approver: "mira", weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
+  };
+  const chk = (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/craft-libs/actions/runs/${name.length}`): QueueCheckShape =>
+    ({ name, role, state, startedAt: startMin === null ? null : iso(startMin), completedAt: endMin === null ? null : iso(endMin), url });
+  const ev = (min: number, kind: CarFeedEntry["kind"], x: Partial<CarFeedEntry> = {}): CarFeedEntry => ({ at: iso(min), kind, number: null, text: null, from: null, ...x });
+  const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null) => ({
+    id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/craft-libs/pull/${4400 + id}`,
+    members, minutesLeft: null, ciEndsAt: ciMin === null ? null : iso(ciMin + 24), failedJob: null as string | null, openedAt: iso(openedMin), ciStartedAt: ciMin === null ? null : iso(ciMin),
+  });
+  const cars: QueueCarShape[] = [
+    { ...base(41, 1, "green", [902, 911, 915], -28, -25), checks: [chk("AutoCraft CI", "passed", -25, -3, "required", "/ci/47/log"), chk("CodeQL", "passed", -25, -9), chk("Lockfile", "passed", -25, -20, "optional")],
+      wait: { kind: "green" }, waitText: "green; it lands next", feed: [ev(-28, "opened"), ev(-25, "ci-started")] },
+    { ...base(42, 2, "running", [918, 920], -12, -9), checks: [chk("AutoCraft CI", "running", -9, null, "required", "/ci/48/log"), chk("CodeQL", "passed", -9, -2), chk("Analyze", "passed", -9, -3), chk("Docs", "skipped", -9, -8), chk("Lockfile", "pending", null, null, "optional")],
+      wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })] },
+    { ...base(43, 3, "culprit", [923, 925], -50, -46), failedJob: "test (ubuntu)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
+      wait: { kind: "culprit", job: "test (ubuntu)" }, waitText: "test (ubuntu) failed; finding which PR caused it", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "test (ubuntu)" }), ev(-29, "rerun"), ev(-20, "ejected", { number: 897, text: "its car failed the same test without it passing" })] },
+    { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")] },
+  ];
+  return { repos: [
+    { repo: "craft-libs", entries: QUEUE_PRS.map((_, i) => entry(i)),
+      cars,
+      wait: { kind: "quiet", until: iso(2) },
+      ejected: [{ item: { repo: "craft-libs", number: 897 }, title: "Inline the row filter in the PNG encoder", at: iso(-95), reason: "Its car failed in test (ubuntu): png::filters::paeth_roundtrip, and the same car without it passed" }],
+      landed: [
+        { id: 40, pr: 4440, prUrl: "https://github.com/example/craft-libs/pull/4440", at: iso(-70), members: [{ item: { repo: "craft-libs", number: 889 }, title: "Cache the parsed font tables" }, { item: { repo: "craft-libs", number: 893 }, title: "Clamp the blur radius to the image size" }],
+          feed: [ev(-100, "opened"), ev(-96, "ci-started"), ev(-72, "failed", { text: "test (ubuntu)" }), ev(-71, "rerun"), ev(-70, "landed")] },
+        { id: 39, pr: 4439, prUrl: "https://github.com/example/craft-libs/pull/4439", at: iso(-140), members: [{ item: { repo: "craft-libs", number: 885 }, title: "Drop the unused SIMD feature flag" }], feed: [ev(-165, "opened"), ev(-160, "ci-started"), ev(-140, "landed")] },
+      ] },
+    { repo: "photocraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
+    { repo: "designcraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
+  ] };
+}
+
+// ---- Stats: spend and model-call rates ----------------------------------------------------------------------------------------------
+
+const MOCK_MODELS = [{ model: "claude-opus-4-5", usd: 0.92, tok: 61_000 }, { model: "claude-sonnet-4-5", usd: 0.18, tok: 38_000 }, { model: "claude-haiku-4-5", usd: 0.012, tok: 9_000 }, { model: "jev-1", usd: 0.0004, tok: 1_200 }];
+/** A repeatable wobble in 0.4..1.6 for day `i` and series `k`. */
+const wobble = (i: number, k: number) => 0.4 + ((Math.sin(i * 1.7 + k * 2.3) + 1) / 2) * 1.2;
+const spend = (calls: number, usdPer: number, tok: number, unpriced = 0): SpendTotals =>
+  ({ calls, input: Math.round(calls * tok * 0.12), output: Math.round(calls * tok * 0.05), cacheRead: Math.round(calls * tok * 0.78), cacheWrite: Math.round(calls * tok * 0.05), usd: Math.round(calls * usdPer * 100) / 100, unpriced });
+
+function mockHeadline(days: number): HeadlineResponse {
+  const DAY = 86_400_000;
+  const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
+  const perDay = Array.from({ length: days }, (_, i) => ({ day: new Date(start + i * DAY).toISOString().slice(0, 10), ours: Math.round(18 * wobble(i, 0) + i), others: Math.round(9 * wobble(i, 3)) }));
+  const ours = perDay.reduce((a, d) => a + d.ours, 0);
+  return { now: new Date().toISOString(), days, from: new Date(start).toISOString(), perDay, merged: ours + perDay.reduce((a, d) => a + d.others, 0), mergedOurs: ours, reviewed: 14 * days, implemented: 3 * days, backlog: 25_308, backlogChange: days === 7 ? -38 : 21 };
+}
+
+function mockCost(days: number): CostResponse {
+  const DAY = 86_400_000;
+  const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
+  const perModel = MOCK_MODELS.map((m) => ({ ...m, calls: 0 }));
+  const perDay = Array.from({ length: days }, (_, i) => {
+    const models = perModel.map((m, k) => {
+      const calls = Math.round([14, 40, 120, 300][k]! * wobble(i, k));
+      m.calls += calls;
+      return { model: m.model, usd: Math.round(calls * m.usd * 100) / 100, calls };
+    });
+    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd: models.reduce((a, m) => a + m.usd, 0), calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd) };
+  });
+  const models = perModel.map((m) => ({ model: m.model, ...spend(m.calls, m.usd, m.tok, m.model === "jev-1" ? 12 : 0) }));
+  const sum = (rows: SpendTotals[]): SpendTotals => rows.reduce((a, r) => ({ calls: a.calls + r.calls, input: a.input + r.input, output: a.output + r.output, cacheRead: a.cacheRead + r.cacheRead, cacheWrite: a.cacheWrite + r.cacheWrite, usd: a.usd + r.usd, unpriced: a.unpriced + r.unpriced }), { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpriced: 0 });
+  const total = sum(models);
+  const share = (f: number): SpendTotals => ({ calls: Math.round(total.calls * f), input: Math.round(total.input * f), output: Math.round(total.output * f), cacheRead: Math.round(total.cacheRead * f), cacheWrite: Math.round(total.cacheWrite * f), usd: Math.round(total.usd * f * 100) / 100, unpriced: 0 });
+  const steps = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
+  const repos = [["photocraft", 0.46], ["designcraft", 0.22], ["craft-libs", 0.17], ["wordcraft", 0.1], [null, 0.05]] as const;
+  return {
+    now: new Date().toISOString(), days, from: new Date(start).toISOString(), total, perDay,
+    models: models.sort((a, b) => b.usd - a.usd),
+    steps: steps.map(([step, title, f]) => ({ step, title, ...share(f) })),
+    repos: repos.map(([repo, f]) => ({ repo, ...share(f) })),
+  };
+}
+
+function mockRates(window: "24h" | "7d"): RatesResponse {
+  const hourly = window === "24h";
+  const step = hourly ? 3_600_000 : 86_400_000;
+  const n = hourly ? 24 : 7;
+  const start = Math.floor(Date.now() / step) * step + step - n * step;
+  const stages = [["triage", "Triage", 30], ["review", "Review", 6], ["fixup", "Fix-up", 4], ["implement", "Implement", 1.5], ["premerge", "Pre-merge check", 3]] as const;
+  return {
+    window, bucket: hourly ? "hour" : "day",
+    stages: stages.map(([s, title, per], k) => ({ step: s, title, buckets: Array.from({ length: n }, (_, i) => {
+      const runs = Math.round(per * (hourly ? 1 : 24) * wobble(i, k));
+      return { t: new Date(start + i * step).toISOString(), runs, items: Math.round(runs * (s === "triage" ? 4 : 1)), failed: (i + k) % 7 === 3 ? 1 : 0 };
+    }) })),
   };
 }

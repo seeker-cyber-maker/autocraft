@@ -157,7 +157,7 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   const input: GateInput = { task, repo: task.item.repo, base: side.head, parents: [side.defaultHead], commit, diff: [], scopeSentence: "" };
   const g = await gate(db, input, { ...(deps.gate ?? gateDeps), pushCheck: async () => [] });
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
-  if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.` }, pushedHead: g.head };
+  if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.`, mergedDefault: side.defaultHead }, pushedHead: g.head };
   if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
   // A fork's branch refuses the push for good: the PR merges through a batch instead, which merges the default branch on
   // AutoCraft's side.
@@ -170,6 +170,10 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   // gate's own fault. A lint refusal is the merged tree failing its checks.
   return g.step === "mechanical" || g.step === "dependencies" ? ownFailed(why) : failed(why);
 }
+
+/** The end of a merge whose branch holds the default branch's head already. */
+export const upToDate = (side: Pick<MergeSide, "defaultBranch" | "defaultHead">): RunEnd =>
+  ({ end: "outcome", outcome: "nothing-to-do", result: { summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.`, mergedDefault: side.defaultHead } });
 
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why, result: { summary: why } });
 /** A failed try of AutoCraft's own step, which no model made: new code may pass it (FailedEnd.own). */
@@ -184,7 +188,7 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
   const followUps = followUpsOf(r);
   const result: TaskResult = { summary: r.summary, ...(r.reply && { reply: r.reply }), ...(followUps && { followUps }) };
   if (r.outcome !== "needs-decision") return { end: "outcome", outcome: r.outcome, result };
-  const question = questionOf(r, repo);
+  const question = questionOf(r, repo, { again: true });
   if (!question) return unreadQuestionEnd(r, result);
   return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }
@@ -215,7 +219,7 @@ export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDep
   try {
     const side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
-    if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
+    if (m.state === "up-to-date") return upToDate(side);
     const target = await pushTarget(db, task, side, m.tree, deps.branch);
     if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, deps.now ?? (() => new Date().toISOString()));
     if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);

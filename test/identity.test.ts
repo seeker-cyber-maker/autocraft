@@ -52,13 +52,11 @@ test("every audited write in write.ts takes its identity from a grant", () => {
   const calls = src.split("\n").filter((l) => /\b(recorded|viaGh)\(w, /.test(l) && !/function /.test(l));
   assert.ok(calls.length >= 25, `found ${calls.length} audited calls`);
   for (const l of calls) assert.match(l, /\b(recorded|viaGh)\(w, (idOf\(w, g(, "close")?\)|identity|"legacy"|`user:\$\{w\.login\}`), /, l.trim().slice(0, 80));
-  // The rows started with begin() directly (labels, merge, command-line merge) carry the identity in their details.
+  // The rows started with begin() directly (labels) carry the identity in their details.
   const begins = src.split("\n").filter((l) => /\bbegin\(w, /.test(l) && !/function /.test(l));
-  assert.equal(begins.length, 4);
-  for (const l of begins) assert.match(l, /begin\(w, (action, target, details(, owner)?|"labels-apply", .*det\(it\)(, undefined, unsent)?|"merge", target, base|"merge", .*details(, splitSlug\(repoSlug\)\.owner)?)\)/);
+  assert.equal(begins.length, 2);
+  for (const l of begins) assert.match(l, /begin\(w, (action, target, details(, owner)?|"labels-apply", .*det\(it\)(, undefined, unsent)?)\)/);
   assert.match(src, /identity: await idOf\(w, it\.g\)/);
-  assert.match(src, /base = \{ \.\.\.details, method, identity: await idOf\(w, g, "merge"\)(, \.\.\.jobOf\(\))? \}/);
-  assert.match(src, /identity: "legacy"/);
 });
 
 test("commits are authored by the app's bot user on an app-lane repo and by the box account on a legacy one", async () => {

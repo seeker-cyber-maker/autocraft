@@ -1,7 +1,7 @@
 // The handle's query surface, for the data modules (src/data/**) and infra (src/db/**) only. Feature code holds a `Db`.
 import type { Compilable, Kysely } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
-import type { DB, Db, QueryOpts, RunResult, Statement } from "./index.ts";
+import type { BatchResult, DB, Db, QueryOpts, RunResult, Statement, WriteOptions } from "./index.ts";
 
 export type { QueryOpts };
 
@@ -14,6 +14,14 @@ export interface QueryDb extends Db {
   all<O>(q: Compilable<O>, o?: QueryOpts): Promise<O[]>;
   /** Runs a Kysely write. */
   run(q: Compilable<unknown>): Promise<RunResult>;
+  /**
+   * Runs Kysely statements whose texts and parameters do not depend on each other's results, in order, as one write under `opts`
+   * (WriteOptions): on Postgres in one round trip, BEGIN with its locks and the fence check, the statements and COMMIT, with
+   * the parameters inlined as literals. Inside an open write transaction they join it, also in one round trip, and with
+   * `commit` that round trip also commits it: they are then its last statements. SQLite runs them in turn, in a write of
+   * their own or the open one. A deadlock under domains runs the batch again, as `write` does.
+   */
+  batch(qs: readonly Compilable<unknown>[], opts?: WriteOptions & { commit?: boolean }): Promise<BatchResult[]>;
   /** Runs several statements with no parameters (schema scripts, PRAGMAs). */
   script(text: string): Promise<void>;
   /**

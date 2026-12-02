@@ -3,7 +3,7 @@
 import { request } from "../../../commands/request.ts";
 import { COMMAND_TEXT_MAX } from "../../../commands/parsed.ts";
 import type { Request } from "../../../commands/contract.ts";
-import type { ItemKey } from "../../../item/contract.ts";
+import type { ItemKey, Via } from "../../../item/contract.ts";
 import { setting, SETTINGS } from "../../../data/control/index.ts";
 import { mentionNames } from "../../../github/slugs.ts";
 import { HttpError } from "../../server/util.ts";
@@ -11,10 +11,11 @@ import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { itemResponse } from "./item.ts";
-import type { RequestReply, V2Enabled } from "./shapes.ts";
+import type { RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
+import { withdraw as withdrawSaid } from "../../../commands/withdraw.ts";
 
 /** Selected rows in one request. */
-const ITEMS_MAX = 100;
+export const ITEMS_MAX = 200;
 
 export async function enabled(db: Db): Promise<V2Enabled> {
   return { on: SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name)) };
@@ -56,10 +57,24 @@ export async function send(db: Db, req: Req): Promise<RequestReply> {
   const r = await requestOf(db, req);
   // The dashboard shows a late reply on the item, takes notes, and its sender waits for the outcome; one open item is its chat.
   const result = await request(db, r, {
-    canWrite: (repo) => req.user.canWrite(repo), slug: await mentionNames(db), replyLater: true, notes: true, chatItem: r.on !== null, refuseWithoutRunner: true,
+    canWrite: (repo) => req.user.canWrite(repo), slug: await mentionNames(db), replyLater: true, notes: true, refuseWithoutRunner: true,
   });
   const named = result.kind === "applied" ? result.items.map((i) => i.item) : r.items;
   const one = named.length === 1 ? named[0]! : null;
   const item = one ? await itemResponse(db, req, one).catch((e) => (e instanceof HttpError ? null : Promise.reject(e))) : null;
   return { result, item };
+}
+
+/** POST /api/v2/items/:repo/:n/withdraw: the sender, or an operator, withdraws a message whose work waits for a Task Runner. */
+export async function withdraw(db: Db, req: Req, via: Via = "dashboard"): Promise<WithdrawReply> {
+  const number = Number(req.params.n);
+  if (!Number.isInteger(number) || number <= 0) throw new HttpError(400, "not an item number");
+  const item = { repo: req.params.repo!, number };
+  await needVisible(db, req, item.repo);
+  const key = obj(req.json).key;
+  if (typeof key !== "string" || !key || key.length > 300) throw new HttpError(400, "key is the message's key");
+  const r = await withdrawSaid(db, { item, said: key, login: req.user.login, operator: req.user.role === "operator", via });
+  if (!r.ok) throw new HttpError(r.code === "not-found" ? 404 : r.code === "not-yours" ? 403 : 409, r.line);
+  const view = await itemResponse(db, req, item).catch((e) => (e instanceof HttpError ? null : Promise.reject(e)));
+  return { line: r.line, item: view };
 }

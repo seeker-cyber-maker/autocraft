@@ -20,7 +20,7 @@ const { RateLimiter } = await import("../src/dash/server/util.ts");
 const { connect } = await import("../src/db.ts");
 const { CLAIM_RETRY_S, enqueueCall } = await import("../src/remote/calls.ts");
 const { ClaimWaits, Ticket } = await import("../src/remote/claim-wait.ts");
-const { setUserMaxCalls } = await import("../src/remote/max-calls.ts");
+const { setRunnerMaxCalls } = await import("../src/remote/max-calls.ts");
 const { ROUTES } = await import("../src/remote/protocol.ts");
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -70,7 +70,7 @@ describe("long-polling claims", async () => {
     const [a, b] = await Promise.all([first, again]);
     assert.equal(a.reply.lease?.id, id);
     assert.equal(b.reply.lease?.secret, a.reply.lease?.secret);
-    assert.ok(Date.now() - at < 1000, `answered ${Date.now() - at} ms after the call was queued`);
+    assert.ok(Date.now() - at < 4000, `answered ${Date.now() - at} ms after the call was queued, well before the 5 s hold ended`);
     // Under a loaded test run the claim can reach the server late, so only that it was held is fixed.
     assert.ok(a.held > 0, "the reply says how long it waited");
   });
@@ -82,7 +82,7 @@ describe("long-polling claims", async () => {
     const { reply, held } = await r;
     assert.equal(reply.lease, null);
     assert.equal(reply.retryAfter, 0.2);
-    assert.ok(held >= 350 && held < 1500, `held ${held} ms of a 400 ms hold`);
+    assert.ok(held >= 350 && held < 4000, `held ${held} ms of a 400 ms hold (a hold without the requested wait would run 5 s)`);
     assert.ok((await db.prepare("SELECT idle_claim_at FROM remote_helpers WHERE token_id = ?").get(tokens.bob!.id) as { idle_claim_at: number | null }).idle_claim_at !== null);
   });
 
@@ -91,7 +91,7 @@ describe("long-polling claims", async () => {
     assert.equal(reply.lease, null);
     assert.equal(reply.retryAfter, CLAIM_RETRY_S);
     assert.equal(held, 0);
-    assert.ok(ms < 500, `answered in ${ms} ms`);
+    assert.ok(ms < 4000, `answered in ${ms} ms, not after the 5 s hold`);
   });
 
   test("a held claim whose client left takes nothing; the next claim with the same request id gets the call", async () => {
@@ -108,26 +108,26 @@ describe("long-polling claims", async () => {
     assert.equal(reply.lease?.id, id);
   });
 
-  test("the user's max calls at once and a cool-off end a held claim with their reason", async () => {
-    await setUserMaxCalls(db, "carol", 1);
+  test("a runner's max calls at once and a cool-off end a held claim with their reason", async () => {
+    await setRunnerMaxCalls(db, "carol", tokens.carol!.id, 1);
     const full = claim("carol");
     await sleep(200);
-    // Another of carol's helpers leases a call meanwhile: queued and leased in one transaction, so the held claim never sees it queued.
+    // The runner leases a call meanwhile (another of its slots): queued and leased in one transaction, so the held claim never sees it queued.
     await other.write(async () => {
     const id = await enqueue();
-    await other.prepare("UPDATE remote_calls SET state = 'leased', user_login = 'carol', leased_at = ?, heartbeat_at = ? WHERE id = ?").run(Date.now(), Date.now(), id);
+    await other.prepare("UPDATE remote_calls SET state = 'leased', user_login = 'carol', token_id = ?, leased_at = ?, heartbeat_at = ? WHERE id = ?").run(tokens.carol!.id, Date.now(), Date.now(), id);
     });
     const a = await full;
     assert.equal(a.reply.lease, null);
-    assert.match(a.reply.reason ?? "", /limit of calls at once/);
-    assert.ok(a.ms < 2500, `answered after ${a.ms} ms of a 5 s hold`);
+    assert.match(a.reply.reason ?? "", /its Max calls at once/);
+    assert.ok(a.ms < 4000, `answered after ${a.ms} ms of a 5 s hold`);
 
     const cooled = claim("dave");
     await sleep(200);
-    await other.prepare("INSERT INTO remote_cooloffs (login, until, reason) VALUES ('dave', ?, 'testing cool-off')").run(Date.now() + 60_000);
+    await other.prepare("INSERT INTO remote_runner_cooloffs (token_id, login, until, reason) VALUES (?, 'dave', ?, 'testing cool-off')").run(tokens.dave!.id, Date.now() + 60_000);
     const b = await cooled;
     assert.equal(b.reply.reason, "testing cool-off");
-    assert.ok(b.ms < 2500, `answered after ${b.ms} ms of a 5 s hold`);
+    assert.ok(b.ms < 4000, `answered after ${b.ms} ms of a 5 s hold`);
   });
 
   test("a held claim whose credential is removed meanwhile leases nothing", async () => {
@@ -170,6 +170,6 @@ describe("long-polling claims", async () => {
     const { reply } = await r;
     assert.equal(reply.lease, null);
     assert.ok(reply.retryAfter! >= 0.2 && reply.retryAfter! <= 1, `retryAfter ${reply.retryAfter}`);
-    assert.ok(Date.now() - t < 1000);
+    assert.ok(Date.now() - t < 4000, "answered before the 5 s hold ended");
   });
 });

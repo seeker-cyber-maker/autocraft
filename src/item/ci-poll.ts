@@ -39,15 +39,26 @@ function storedAsRollup(r: CiReadRow): string | null {
 const knownMergeable = (m: string | null): boolean => m === "MERGEABLE" || m === "CONFLICTING";
 
 /**
+ * Whether the mirror's rollup differs from the stored checks, which leave out AutoCraft's own merge check. While that check is in
+ * progress the rollup reads PENDING whatever the other checks do (a failure still reads FAILURE), so it cannot show the others
+ * going green: a stored pending or failure is read again, a stored green or none is not.
+ */
+function rollupDiffers(r: CiReadRow): boolean {
+  const stored = storedAsRollup(r);
+  if (r.ownPending && overallOfRollup(r.ciState) === "pending") return stored === "failure" || stored === "pending";
+  return overallOfRollup(r.ciState) !== stored;
+}
+
+/**
  * Whether a PR's checks are due for a read: none stored at the mirror's head (read at once), or, at least CI_READ_MS after the
- * last read, the mirror's CI state differs from the stored one (a check event the mirror saw), the item waits `ci` on its head,
+ * last read, the mirror's CI state differs from the stored one (a check event the mirror saw; rollupDiffers), the item waits `ci` on its head,
  * or GitHub had not computed the mergeable state (reading the PR again asks GitHub for it).
  */
 export function ciReadIsDue(r: CiReadRow, nowMs: number): boolean {
   if (r.head === null) return false;
   if (r.checksHead !== r.head || r.fetchedAt === null) return true;
   if (nowMs - Date.parse(r.fetchedAt) < CI_READ_MS) return false;
-  return overallOfRollup(r.ciState) !== storedAsRollup(r)
+  return rollupDiffers(r)
     || (r.waitKind === "ci" && (r.waitRef ?? "").startsWith("head:"))
     || !knownMergeable(r.mergeable);
 }

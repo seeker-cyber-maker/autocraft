@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import type { DownloadAsset, DownloadsView, ReleaseAssetIn, ReleaseReading, ReleaseState, StarReadings } from "./types.ts";
 
 const HOUR_MS = 3600_000;
@@ -50,7 +51,8 @@ export async function saveReleaseReadings(db: Db, readings: ReleaseReading[], no
   const vanished = readings.filter((r) => !r.app).map((r) => r.repo);
   const q = queryDb(db);
   const k = q.k as any;
-  await db.write(async () => {
+  // Values computed before the write and counts that add up, on rows only the release reader writes: a row write.
+  await retryRows(db, () => atomically(db, 2, async () => {
     for (const part of kx.batches([...assets.values()].map((a) => assetRow(a, at)))) {
       await q.run(k.insertInto("main.release_assets").values(part).onConflict((oc: any) => oc.column("asset_id").doUpdateSet((eb: any) => ({
         ...kx.excluded(["repo", "release_id", "tag", "release_name", "published_at", "prerelease", "name", "platform", "processor", "format", "downloads", "updated_at"])(eb), gone_at: eb.lit(null),
@@ -74,7 +76,7 @@ export async function saveReleaseReadings(db: Db, readings: ReleaseReading[], no
       await q.run(q.k.deleteFrom("main.release_apps").where(kx.inList(db, "repo", part)).where((eb) => eb.not(eb.exists(
         eb.selectFrom("main.release_assets as x").select(eb.lit(1).as("one")).whereRef("x.repo", "=", "main.release_apps.repo").where("x.format", "is not", null)))));
     }
-  });
+  }));
 }
 
 /** Folds hour buckets older than 48 hours before `now` (ISO) into day buckets: one `INSERT ... SELECT ... GROUP BY` with an additive conflict, then the delete. */

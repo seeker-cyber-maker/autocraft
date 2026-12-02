@@ -4,7 +4,7 @@ import type { Db } from "../src/db/index.ts";
 import type { StepContext } from "../src/runner/steps.ts";
 import { STEPS } from "../src/runner/steps.ts";
 
-const FROZEN = ["security-scan", "security-fix", "security-land", "security-advisory", "security-publish", "nightly", "areas-propose", "areas-suggest", "areas-rescan", "eval"];
+const FROZEN = ["security-scan", "security-fix", "security-land", "security-advisory", "security-publish", "nightly", "areas-propose", "areas-suggest", "areas-rescan"];
 
 test("the steps of the features frozen at the cut-over refuse to be requested and to run", async () => {
   for (const name of FROZEN) {

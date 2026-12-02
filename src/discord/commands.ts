@@ -14,7 +14,7 @@ import { settle } from "./context.ts";
 import { followOf, threadTarget } from "./threads.ts";
 import { prepareDo } from "./do.ts";
 import { discordRequest } from "./request-v2.ts";
-import { COMMANDS, WEIGHT_HELP } from "../commands/vocab.ts";
+import { SEQUENCES, SKILLS, WEIGHT_HELP } from "../skills/registry.ts";
 import { deliver, IS_COMPONENTS_V2, plain, type Rendered } from "./reply.ts";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
@@ -62,12 +62,30 @@ export async function statusReply(db: Db, refs: readonly ItemKey[]): Promise<{ c
   return { content: blocks.join("\n\n").slice(0, 1990), components: buttons.length ? [{ type: 1, components: buttons }] : [] };
 }
 
-/** The command words and weight words of Help, generated from the command vocabulary. */
+/** The command words, the combined commands and the weight words of Help, generated from the skills registry. */
 export function doHelp(): string[] {
   return [
-    t("Command words: {commands}", { commands: COMMANDS.map((c) => `\`${c.usage.replace(/\s*\[.*\]$/, "")}\``).join(" · ") }),
+    t("Command words: {commands}", { commands: COMMAND_SKILLS.map((c) => `\`${c.usage.replace(/\s*\[.*\]$/, "")}\``).join(" · ") }),
+    t("Combined: {commands}", { commands: SEQUENCES.filter((q) => q.available).map((q) => `\`${q.name}\``).join(" · ") }),
     t("Weight words: {words}", { words: WEIGHT_HELP.map((w) => `${w.word.startsWith("(") ? t("none") : `\`${w.word}\``} (${t(w.weight)})`).join(" · ") }),
   ];
+}
+
+/** The runnable skills Help lists as command words; the weight has its own line. */
+const COMMAND_SKILLS = SKILLS.filter((s) => s.available && s.id !== "weight");
+
+/** Discord's longest option description. */
+const DESCRIPTION_MAX = 100;
+
+/** `head` and as many of `names` as fit in Discord's description limit, then an ellipsis for the rest. */
+function fitted(head: string, names: readonly string[]): string {
+  let out = head;
+  for (const [i, n] of names.entries()) {
+    const next = `${out}${i ? ", " : " "}${n}`;
+    if (next.length + (i < names.length - 1 ? 2 : 0) > DESCRIPTION_MAX) return `${out}, …`;
+    out = next;
+  }
+  return out;
 }
 
 /** The lines of Help on sending commands: privately, in a channel, as a reply, and in the thread AutoCraft answers in. */
@@ -180,7 +198,7 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
         { type: 3, name: "item", description: "For example photocraft#123; leave out for counts", max_length: 100 },
         { type: 3, name: "repo", description: "Counts for one repo; all public repos when both options are left out", autocomplete: true },
       ] },
-      { type: 1, name: "do", description: "Send a command to AutoCraft, for example: merge: photocraft#123", options: [{ type: 3, name: "text", description: "The command, then a colon and the items: review, urgent: photocraft#123 photocraft#456", required: true, max_length: COMMAND_TEXT_MAX }] },
+      { type: 1, name: "do", description: fitted(t("Send AutoCraft a command:"), COMMAND_SKILLS.filter((s) => !s.answer && !s.more).map((s) => s.name)), options: [{ type: 3, name: "text", description: t("The command, then a colon and the items: {example}: photocraft#123", { example: SEQUENCES.find((q) => q.available && q.approvesMerge)?.name ?? "merge" }).slice(0, DESCRIPTION_MAX), required: true, max_length: COMMAND_TEXT_MAX }] },
       { type: 1, name: "help", description: "What the AutoCraft bot can do" },
     ],
   };

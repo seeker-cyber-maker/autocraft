@@ -1,4 +1,4 @@
-// reads: mirror.items, item_state, control.tracked_repos, main.settings
+// reads: mirror.items, item_state, tasks, control.tracked_repos, main.settings
 // The Progress page's item numbers: open items by label per repo, what is done, open items per day and the closes of the last day.
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
@@ -175,4 +175,34 @@ export async function taskStats(db: Db, repos: readonly string[], since: string)
   }
   const count = (s: string) => Number(live.find((l) => l.state === s)?.n ?? 0);
   return { kinds: [...by.values()].sort((a, b) => a.kind.localeCompare(b.kind)), queued: count("queued"), running: count("running"), cost: Number(cost?.cost ?? 0), costUnreported: Number(cost?.unreported ?? 0) };
+}
+
+/** The Stats headline's facts for `repos` since `from`: merges per UTC day split by whether AutoCraft carried them, items created and closed, open now, and the PRs reviewed and issues implemented by tasks that ended since `from`. */
+export type HeadlineFacts = { merged: { day: string; ours: boolean; n: number }[]; created: number; closed: number; open: number; reviewed: number; implemented: number };
+
+export async function headlineFacts(db: Db, repos: readonly string[], from: string): Promise<HeadlineFacts> {
+  if (!repos.length) return { merged: [], created: 0, closed: 0, open: 0, reviewed: 0, implemented: 0 };
+  const q = queryDb(db);
+  const day = (eb: kx.Eb, col: string) => eb.fn<string>("substr", [col, eb.lit(1), eb.lit(10)]);
+  const inRepos = (col: string) => kx.inList(db, col, [...repos]);
+  const count = (b: any) => q.get(b.select((eb: kx.Eb) => eb.fn.countAll<number>().as("n"))).then((r: any) => Number(r?.n ?? 0));
+  // Items with a task of `kind` that ended since `from` with one of `outcomes`, each item once however many tasks it had.
+  const tasked = (kind: string, outcomes: string[], itemKind: string) => count(q.k.selectFrom((eb) => eb.selectFrom("tasks as t")
+    .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
+    .select(["t.repo", "t.number"]).distinct()
+    .where("t.kind", "=", kind).where("t.state", "=", "done").where("t.outcome", "in", outcomes).where("t.ended_at", ">=", from)
+    .where("i.kind", "=", itemKind).where(inRepos("t.repo")).as("m")));
+  const [merged, created, closed, open, reviewed, implemented] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom(kx.indexedBy(db, "main.items", "items_closed", "i"))
+      .leftJoin("item_state as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
+      .select((eb) => [day(eb, "i.closed_at").as("day"), carried(eb).as("ours"), eb.fn.countAll<number>().as("n")])
+      .where("i.closed_at", ">=", from).where("i.state", "=", "MERGED").where(inRepos("i.repo"))
+      .groupBy((eb) => [day(eb, "i.closed_at"), carried(eb)])),
+    count(q.k.selectFrom(kx.indexedBy(db, "main.items", "items_created", "i")).where("i.created_at", ">=", from).where(inRepos("i.repo"))),
+    count(q.k.selectFrom(kx.indexedBy(db, "main.items", "items_closed", "i")).where("i.closed_at", ">=", from).where("i.state", "<>", "OPEN").where(inRepos("i.repo"))),
+    count(q.k.selectFrom("main.items as i").where("i.state", "=", "OPEN").where(inRepos("i.repo"))),
+    tasked("review", ["pushed", "replied", "nothing-to-do", "needs-decision"], "pr"),
+    tasked("implement", ["pushed"], "issue"),
+  ]));
+  return { merged: merged.map((r) => ({ day: String(r.day), ours: !!r.ours, n: Number(r.n) })), created, closed, open, reviewed, implemented };
 }

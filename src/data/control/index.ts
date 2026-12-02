@@ -11,6 +11,7 @@ export * from "./trips.ts";
 export * from "./pushes.ts";
 export * from "./commits.ts";
 export * from "./audit.ts";
+export * from "./web-errors.ts";
 export * from "./core-events.ts";
 export type * from "./types.ts";
 export { loadBacklogRefs, loadInScope, loadStartedRefs, NOT_STARTED_STATES } from "./started.ts";

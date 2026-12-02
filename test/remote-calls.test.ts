@@ -1,5 +1,5 @@
 // The user-local inference mode: askClaude queues a remote call, a helper claims it, fetches the bundle and submits, and
-// askClaude returns the reply. A lease without heartbeats goes back to the queue; the item's authors never get a judging call.
+// askClaude returns the reply. A lease without heartbeats goes back to the queue.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import { awaitCall, bundleOf, claimableCalls, claimCall, CLAIM_RETRY_S, enqueueC
 import { stampAlive } from "../src/remote/liveness.ts";
 import { clearCooloff } from "../src/remote/cooloff.ts";
 import * as userSettings from "../src/dash/api/user-settings.ts";
+import * as runnersApi from "../src/dash/api/runners.ts";
 import type { Req } from "../src/dash/types.ts";
 import { listHelpers, parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { remoteRoom } from "../src/remote/room.ts";
@@ -77,12 +78,8 @@ describe("user-local remote calls", async () => {
   const done = async (secret: string, text: string) => await submitCall(db, secret, { ok: true, text, model: "claude-opus-4-5", usage: { inputTokens: 100, outputTokens: 20 }, modelUsage: { "claude-opus-4-5": { inputTokens: 90, outputTokens: 15 }, "claude-haiku-4-5": { inputTokens: 10, outputTokens: 5 } }, costUsd: 0.25,
     tools: [{ name: "mcp__items__item", args: '{"ref":"photocraft#1"}', resultBytes: 300, isError: false, startedAt: "2026-11-19T10:00:00.000Z", endedAt: "2026-11-19T10:00:01.000Z" }], durationMs: 1000 });
 
-  test("a helper claims, fetches the bundle and submits; authors and co-authors give way while another helper is idle", async () => {
+  test("a helper claims, fetches the bundle and submits", async () => {
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
-    await idle("bob");
-    assert.equal(await leaseFor("alice"), null, "the PR's author");
-    assert.equal(await leaseFor("carol"), null, "a committer on the PR");
-    assert.equal(await leaseFor("dave"), null, "a co-author of a commit");
     await assert.rejects(claimCall(db, callers.bob!, { ...claim(), helperVersion: "0.9.0" }, canWrite), /older than/);
     const lease = (await leaseFor("bob"))!;
     assert.match(lease.title, /^dupes\.compare-prs\.opus on photocraft#1287/);
@@ -110,24 +107,13 @@ describe("user-local remote calls", async () => {
     assert.deepEqual({ ...tool }, { seq: 1, tool: "mcp__items__item", args: '{"ref":"photocraft#1"}', result_bytes: 300, started_at: "2026-11-19T10:00:00.000Z" });
   });
 
-  test("with no other helper asking for work, the PR's author gets the review", async () => {
-    await noneIdle();
-    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
-    const lease = (await leaseFor("alice"))!;
-    assert.ok(lease, "the author's helper takes it");
-    await done(lease.secret, "by the author");
-    assert.equal((await ask)?.text, "by the author");
-  });
-
-  test("the author does not give way to a helper whose write permission is not known", async () => {
+  test("the PR's author's helper takes the review of its own PR while another helper is idle", async () => {
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     await idle("bob");
-    await db.run(db.k.deleteFrom("repo_permissions").where("login", "=", "bob"));
     const lease = (await leaseFor("alice"))!;
-    assert.ok(lease, "nobody else is known to be able to take it");
+    assert.ok(lease, "the author's helper takes it like any other helper's");
     await done(lease.secret, "by the author");
     assert.equal((await ask)?.text, "by the author");
-    await noneIdle();
   });
 
   const queue = async () => await enqueueCall(db, {
@@ -213,12 +199,13 @@ describe("user-local remote calls", async () => {
     assert.match(runs[1]!.error!, /lease expired/);
   });
 
-  test("three lost leases of distinct calls of one login within two hours cool its helpers off for six hours; its next claim says why and until when; an operator clears it", async () => {
+  test("three lost leases of distinct calls of one Task Runner within two hours cool it off for a short while; its next claim says why and until when; the user's other runner keeps claiming; an operator clears it", async () => {
     await db.run(db.k.insertInto("access").values({ login: "erin", role: "maintainer" }));
-    // A token's drops count once in 10 minutes: three helpers of the same user each lose one.
-    const tokens = await mapSeq([1, 2, 3], async () => (await createToken(db, "erin", "helper", { kind: "runner" })).row.id);
-    let erin: Caller = { tokenId: tokens[0]!, login: "erin", role: "maintainer" };
+    const tokens = await mapSeq([1, 2], async () => (await createToken(db, "erin", "helper", { kind: "runner" })).row.id);
+    const erin: Caller = { tokenId: tokens[0]!, login: "erin", role: "maintainer" };
+    const other: Caller = { ...erin, tokenId: tokens[1]! };
     const mine = async () => (await claimCall(db, erin, claim(), canWrite)).lease;
+    const take = async () => { for (let i = 0; i < 200; i++) { const l = await mine(); if (l) return l; await sleep(5); } throw new Error("no lease"); };
     const lose = async (id: number, now: number) => {
       // The helper heartbeat after its claim, then went quiet. One transaction: the caller's own poll expires a lost lease at the real time.
       await db.write(async () => {
@@ -226,37 +213,36 @@ describe("user-local remote calls", async () => {
         await expireLeases(db, now);
       });
     };
+    const drops = async () => Number((await db.get(db.k.selectFrom("remote_lease_drops").select((eb) => eb.fn.countAll<number>().as("n")).where("token_id", "=", tokens[0]!)))!.n);
+    // A token's drops count once in 10 minutes, so the losses are spaced 12 minutes apart.
+    const t0 = Date.now() - 60 * 60000, at = (n: number) => t0 + n * 12 * 60000;
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
-    const t0 = Date.now();
-    let lease = null;
-    for (let i = 0; i < 200 && !lease; i++) { lease = await mine(); if (!lease) await sleep(5); }
-    await lose(lease!.id, t0);
-    erin = { ...erin, tokenId: tokens[1]! };
-    const again = (await mine())!;
-    assert.equal(again.id, lease!.id, "a lost lease is not a failed call: the call goes back to the queue");
-    await lose(again.id, t0 + 1000);
-    assert.equal((await db.get(db.k.selectFrom("remote_lease_drops").select((eb) => eb.fn.countAll<number>().as("n")).where("login", "=", "erin")))!.n, 1, "the same call lost again counts once");
-    erin = { ...erin, tokenId: tokens[2]! };
+    const lease = await take();
+    await lose(lease.id, at(0));
+    const again = await take();
+    assert.equal(again.id, lease.id, "a lost lease is not a failed call: the call goes back to the queue");
+    await lose(again.id, at(1));
+    assert.equal(await drops(), 1, "the same call lost again by the same runner counts once");
     assert.equal(await ask, null, "the call used its attempts");
-    const take = async () => { for (let i = 0; i < 200; i++) { const l = await mine(); if (l) return l; await sleep(5); } throw new Error("no lease"); };
     // A second call, lost twice: one more drop.
     const ask2 = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     const second = await take();
-    await lose(second.id, t0 + 1500);
-    assert.equal((await claimCall(db, erin, claim(), canWrite, t0 + 1600)).lease?.id, second.id, "two drops: no cool-off yet");
-    await lose(second.id, t0 + 1700);
+    await lose(second.id, at(2));
+    assert.equal((await claimCall(db, erin, claim(), canWrite)).lease?.id, second.id, "two drops: no cool-off yet");
+    await lose(second.id, at(3));
     assert.equal(await ask2, null);
-    erin = { ...erin, tokenId: tokens[1]! };
     const ask3 = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
-    await lose((await take()).id, t0 + 2000);
-    const reply = await claimCall(db, erin, claim(), canWrite, t0 + 3000);
+    const third = await take();
+    await lose(third.id, at(4));
+    const reply = await claimCall(db, erin, claim(), canWrite);
     assert.equal(reply.lease, null);
-    assert.equal(reply.lease === null && reply.until, t0 + 2000 + 6 * 3600_000);
+    assert.ok(reply.lease === null && reply.until! > at(4) && reply.until! < at(4) + 3600_000, "the first cool-off is short");
     assert.match(reply.lease === null ? reply.reason ?? "" : "", /3 times within 2 hours/);
-    assert.equal((await claimCall(db, { ...erin, tokenId: tokens[0]! }, claim(), canWrite, t0 + 3000)).lease, null, "every token of the login");
-    assert.equal(await clearCooloff(db, "erin", "test"), true);
-    assert.ok((await claimCall(db, erin, claim(), canWrite, t0 + 3000)).lease, "the call is back in the queue for the cleared helper");
-    await withdrawCall(db, (await db.get(db.k.selectFrom("remote_calls").select("id").where("state", "in", ["queued", "leased"]).orderBy("id", "desc").limit(1)))!.id, "test over");
+    assert.equal((await claimCall(db, other, claim(), canWrite)).lease?.id, third.id, "the same user's other Task Runner keeps claiming");
+    assert.deepEqual(await clearCooloff(db, { tokenId: tokens[0]! }, "test"), [tokens[0]]);
+    const cleared = await claimCall(db, erin, claim(), canWrite);
+    assert.equal(cleared.lease === null && cleared.until, undefined, "the cleared runner is not refused for a cool-off");
+    await withdrawCall(db, third.id, "test over");
     await ask3;
   });
 
@@ -276,7 +262,7 @@ describe("user-local remote calls", async () => {
 
   test("the session tools count what the login may claim, and show a lease only to its holder", async () => {
     const env = (login: string, run = true): McpEnv => ({
-      db, baseUrl: null, canAnswer: false, expensive: () => 0,
+      db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
       user: async () => ({ login, role: "maintainer" }) as unknown as User,
       ...(run && { run: { canWrite } }),
     });
@@ -290,7 +276,7 @@ describe("user-local remote calls", async () => {
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     while (!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"))) await sleep(5);
     await idle("bob");
-    assert.match((await call(env("alice"), "next_task")).text, /^No call is queued/, "the PR's author, while bob's helper is idle");
+    assert.match((await call(env("alice"), "next_task")).text, /^1 call is queued/, "the PR's author, like any helper");
     assert.match((await call(env("bob"), "next_task", { tiers: ["mid"] })).text, /^No call is queued/, "wrong tier");
     assert.match((await call(env("bob"), "next_task", { models: { top: "gpt-5" } })).text, /^No call is queued/, "a model outside the accepted families");
     assert.match((await call(env("bob"), "next_task", { models: { top: "claude-opus-4-5" } })).text, /^1 call is queued/);
@@ -314,23 +300,23 @@ describe("user-local remote calls", async () => {
     await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { reserve: { fiveHour: 95, weekly: 10 } })), /0 to 90/);
     await assert.rejects(userSettings.setSettings(db, req("eve", "viewer", { reserve: { fiveHour: 30, weekly: 30 } })), /viewers/);
     assert.ok(await db.prepare("SELECT 1 FROM audit WHERE action = 'usage-reserve' AND login = 'bob'").get());
-    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 } });
+    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "and the runner's Max calls at once, 4 until set");
     assert.equal(await remoteRoom(db, 0), 0, "an idle helper that never reported ready");
     const status = { slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 35, weekly: 10 }, usage: { fiveHour: { usedPercent: 70, resetsAt: null }, weekly: null, at: new Date().toISOString() } };
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, readiness: "ready" }));
     assert.equal(await remoteRoom(db, 0), 1);
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, slots: 3, readiness: "ready" }));
-    assert.equal(await remoteRoom(db, 0), 2, "--parallel 2 and the fast lane: the fast lane is no room");
+    assert.equal(await remoteRoom(db, 0), 2, "two slots and the fast lane: the fast lane is no room");
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, readiness: "quota-held", until: "2026-11-20T01:30:00.000Z", reason: "5-hour window 70% used" }));
     assert.equal(await remoteRoom(db, 0), 0, "held by its plan usage");
     const [h] = await listHelpers(db, "bob");
     assert.equal(h?.readiness, "quota-held");
     assert.equal(h?.fresh, true);
     assert.equal(h?.usage?.fiveHour?.usedPercent, 70);
-    await db.run(db.k.insertInto("remote_cooloffs").values({ login: "bob", until: Date.now() + 3600_000, reason: "test" })
-      .onConflict((oc) => oc.column("login").doUpdateSet((eb) => ({ ...excluded(["until", "reason"])(eb), failures: 0, failures_since: null }))));
+    await db.run(db.k.insertInto("remote_runner_cooloffs").values({ token_id: callers.bob!.tokenId, login: "bob", until: Date.now() + 3600_000, reason: "test" })
+      .onConflict((oc) => oc.column("token_id").doUpdateSet((eb) => ({ ...excluded(["until", "reason"])(eb), failures: 0, failures_since: null }))));
     assert.equal((await listHelpers(db, "bob"))[0]?.readiness, "cooled-off", "the server's cool-off shows before the helper reports it");
-    await db.run(db.k.deleteFrom("remote_cooloffs").where("login", "=", "bob"));
+    await db.run(db.k.deleteFrom("remote_runner_cooloffs").where("token_id", "=", callers.bob!.tokenId));
   });
 
   test("a user's repo picks limit their claims and next_task; the helper's own list narrows them, never widens them", async () => {
@@ -386,19 +372,21 @@ describe("user-local remote calls", async () => {
     mkdirSync(checkout, { recursive: true });
     const lint: Lint = (text, stage) => (stage === "first" && text.includes("leaky") ? [{ field: "public.points[0]", message: "mentions the reference folder", text: "a leaky point" }] : []);
     const reply = (secret: string, text: string) => submitCall(db, secret, { ok: true, text, model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 5 }, sessionId: "s1", durationMs: 10 });
-    const wait = 100;
-    const opts = { checkout, lint, itemTools: null, forLogin: "alice", firstWaitMs: wait };
+    // A short limit for the call nobody takes; a long one for the call a runner takes at once, so a slow database cannot expire it before the lease (the fix turn must outlast it).
+    const opts = { checkout, lint, itemTools: null, forLogin: "alice" };
+    const wait = 1000;
     try {
-      await assert.rejects(askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, opts), WaitLimitError, "no runner took the first call in time");
-      const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, opts);
+      await assert.rejects(askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { ...opts, firstWaitMs: 50 }), WaitLimitError, "no runner took the first call in time");
+      const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { ...opts, firstWaitMs: wait });
       const first = (await leaseFor("alice"))!;
       await reply(first.secret, JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: ["a leaky point", "second"] } }));
       // The fix turn on the session waits longer than the first call could.
       let fix: { id: number; secret: string } | null = null;
-      for (let i = 0; i < 100 && !fix; i++) {
-        await sleep(wait / 2);
+      const deadline = Date.now() + 60_000;
+      while (!fix && Date.now() < deadline) {
+        await sleep(50);
         const queued = await db.get(db.k.selectFrom("remote_calls").select(["since"]).where("parent_id", "=", first.id).where("state", "=", "queued"));
-        if (queued && Date.now() - Number(queued.since) > wait * 2) fix = (await claimCall(db, callers.alice!, { ...claim(), sessions: [first.id] }, canWrite)).lease;
+        if (queued && Date.now() - Number(queued.since) > wait) fix = (await claimCall(db, callers.alice!, { ...claim(), sessions: [first.id] }, canWrite)).lease;
       }
       assert.ok(fix, "the fix turn was still queued past firstWaitMs");
       await reply(fix.secret, JSON.stringify({ "public.points[0]": "clean point" }));
@@ -452,7 +440,7 @@ describe("user-local remote calls", async () => {
     assert.deepEqual({ ...await db.get(db.k.selectFrom("remote_calls").select(["state", "attempt", "released_by", "started_at"]).where("id", "=", first.id)) }, { state: "queued", attempt: 2, released_by: "bob", started_at: null });
     assert.deepEqual(await leaseState(db, first.secret), { id: first.id, live: false });
     assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null, "not offered to the user whose helper failed it");
-    assert.equal((await db.get(db.k.selectFrom("remote_cooloffs").select("failures").where("login", "=", "bob")))!.failures, 1, "counts toward bob's cool-off");
+    assert.equal((await db.get(db.k.selectFrom("remote_runner_cooloffs").select("failures").where("token_id", "=", callers.bob!.tokenId)))!.failures, 1, "counts toward bob's cool-off");
     await noneIdle();
     const second = (await leaseFor("alice"))!;
     assert.equal(second.id, first.id);
@@ -560,6 +548,38 @@ describe("user-local remote calls", async () => {
     assert.equal((await ask)?.text, "after the restart");
   });
 
+  test("a call one Task Runner gives back is skipped by that runner only: another runner of the same user takes it at once", async () => {
+    const second: Caller = { ...callers.bob!, tokenId: (await createToken(db, "bob", "second", { kind: "runner" })).row.id };
+    const id = await enqueueCall(db, {
+      promptId: "dupes.compare-prs.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 2,
+      forLogin: "bob", boundSlot: true, bundle: { stdin: "x", timeoutSeconds: 600, mcpServers: [], hints: {}, mounts: [], keepSession: false, system: null } as never,
+    });
+    const first = (await leaseFor("bob"))!;
+    assert.equal(first.id, id);
+    assert.equal(await releaseCall(db, first.secret, { reason: "the provider refused the run for its usage limit" }), true);
+    assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null, "the runner that gave it back skips it");
+    assert.equal((await claimCall(db, second, claim(), canWrite)).lease?.id, id, "the same user's other runner takes it at once");
+    await withdrawCall(db, id, "test over");
+    // The user picks a call one of their runners gave back: that runner leaves the pick to the user's other runner.
+    const kept = await db.get(db.k.selectFrom("remote_helpers").selectAll().where("token_id", "=", callers.bob!.tokenId));
+    const status = { slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, usage: { fiveHour: { usedPercent: 10, resetsAt: null }, weekly: null, at: new Date().toISOString() }, readiness: "ready" };
+    for (const c of [callers.bob!, second]) await storeStatus(db, c.tokenId, "bob", parseStatus(status));
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
+    const given = (await leaseFor("bob"))!;
+    assert.equal(await releaseCall(db, given.secret, { reason: "the provider refused the run for its usage limit" }), true);
+    await db.run(db.k.updateTable("remote_calls").set({ picked_by: "bob", picked_at: Date.now(), pick_until: Date.now() + 600_000 }).where("id", "=", given.id));
+    dropQueueCache(db);
+    assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null);
+    assert.equal((await db.get(db.k.selectFrom("remote_calls").select("picked_by").where("id", "=", given.id)))!.picked_by, "bob", "the pick stays for the user's other runner");
+    const taken = (await claimCall(db, second, claim(), canWrite)).lease!;
+    assert.equal(taken.id, given.id);
+    await done(taken.secret, "on the other runner");
+    assert.equal((await ask)?.text, "on the other runner");
+    if (kept) await db.run(db.k.updateTable("remote_helpers").set(kept).where("token_id", "=", callers.bob!.tokenId));
+    await db.run(db.k.deleteFrom("remote_helpers").where("token_id", "=", second.tokenId));
+    await db.run(db.k.deleteFrom("mcp_tokens").where("id", "=", second.tokenId));
+  });
+
   test("an Opus call gets its task budget when a Task Runner whose Claude Code takes the flag leases it, and not from the queued call or for an older one", async () => {
     const REVIEW = JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: [] } });
     for (const [version, budget] of [["2.1.323", true], ["2.1", false]] as const) {
@@ -591,22 +611,56 @@ describe("user-local remote calls", async () => {
     const small = await q("classify.haiku", "small");
     assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, lint, "the lint check before the older Opus review");
     assert.equal((await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite)).lease?.id, small, "the fast lane takes the small call, not the review");
-    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 } }, "nothing else fits the fast lane");
+    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "nothing else fits the fast lane");
 
-    await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 0 })), /1 to 64/);
-    await userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 2 }));
-    assert.equal((await userSettings.settings(db, req("bob", "maintainer"))).maxCalls, 2);
+    const bobMax = (maxCalls: unknown) => runnersApi.settings(db, req("bob", "maintainer", { id: callers.bob!.tokenId, maxCalls }));
+    await assert.rejects(bobMax(0), /1 to 64/);
+    await bobMax(2);
+    assert.equal((await runnersApi.list(db, req("bob", "maintainer"))).runners.find((r) => r.tokenId === callers.bob!.tokenId)!.maxCalls, 2);
     assert.ok(await db.prepare("SELECT 1 FROM audit WHERE action = 'max-calls' AND login = 'bob'").get());
     const refused = await claimCall(db, callers.bob!, both(), canWrite);
     assert.equal(refused.lease, null);
-    assert.match(("reason" in refused && refused.reason) || "", /limit of calls at once/, "two leases held: the review waits");
+    assert.match(("reason" in refused && refused.reason) || "", /its Max calls at once/, "two leases held: the review waits");
     const fix = await q("fixup.patch", "top", { parentId: lint });
     assert.equal((await claimCall(db, callers.bob!, both({ sessions: [lint] }), canWrite)).lease?.id, fix, "a follow-up of bob's own session, one past the limit");
     await q("fixup.patch", "top", { parentId: lint });
     assert.equal((await claimCall(db, callers.bob!, both({ sessions: [lint] }), canWrite)).lease, null, "but not two past it");
-    await userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: null }));
-    assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, opus, "no limit: the review");
+    await assert.rejects(bobMax(null), /1 to 64/, "no setting means no limit");
+    await bobMax(64);
+    assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, opus, "a raised limit: the review");
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+  });
+
+  test("each Task Runner of one user has room and leases up to its own Max calls at once", async () => {
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.insertInto("access").values({ login: "gwen", role: "maintainer" }));
+    const [two, five] = await mapSeq([2, 5], async (max) => {
+      const c: Caller = { tokenId: (await createToken(db, "gwen", `runner-${max}`, { kind: "runner" })).row.id, login: "gwen", role: "maintainer" };
+      await runnersApi.settings(db, req("gwen", "maintainer", { id: c.tokenId, maxCalls: max }));
+      return c;
+    });
+    const before = await remoteRoom(db, 0);
+    const status = { slots: 9, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, usage: { fiveHour: { usedPercent: 10, resetsAt: null }, weekly: null, at: new Date().toISOString() }, readiness: "ready" };
+    for (const c of [two!, five!]) {
+      await storeStatus(db, c.tokenId, "gwen", parseStatus(status));
+      await markHelperIdle(db, c, { now: Date.now(), tiers: ["top"], repos: null });
+    }
+    await db.run(db.k.insertInto("repo_permissions").values({ login: "gwen", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    assert.equal(await remoteRoom(db, 0) - before, 7, "2 and 5, not one limit for the user");
+    for (let i = 0; i < 9; i++) {
+      await enqueueCall(db, { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1,
+        bundle: { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } });
+    }
+    const fill = async (c: Caller): Promise<{ leased: number; maxCalls: number | undefined }> => {
+      for (let leased = 0; ; leased++) {
+        const r = await claimCall(db, c, claim(), canWrite);
+        if (!r.lease) return { leased, maxCalls: r.maxCalls };
+      }
+    };
+    assert.deepEqual(await fill(two!), { leased: 2, maxCalls: 2 });
+    assert.deepEqual(await fill(five!), { leased: 5, maxCalls: 5 }, "the other runner's leases take none of this one's");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.deleteFrom("remote_helpers").where("login", "=", "gwen"));
   });
   test("an interactive call takes only an interactive slot and a pipeline call never does", async () => {
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
@@ -615,7 +669,8 @@ describe("user-local remote calls", async () => {
     const both = (extra: Partial<Claim> = {}): Claim => ({ ...claim(), tiers: { top: "opus", small: "haiku" }, ...extra });
     await db.run(db.k.insertInto("access").values({ login: "opera", role: "operator" }));
     const op: Caller = { tokenId: (await createToken(db, "opera", "helper", { kind: "runner" })).row.id, login: "opera", role: "operator" };
-    await userSettings.setSettings(db, req("opera", "operator", { maxCalls: 1 }));
+    const operaMax = (maxCalls: number) => runnersApi.settings(db, req("opera", "operator", { id: op.tokenId, maxCalls }));
+    await operaMax(1);
     await q("lint.reference.haiku");
     assert.ok((await claimCall(db, op, both(), canWrite)).lease, "the lint call fills the pipeline slots");
     const lint = await q("lint.reference.haiku");
@@ -626,7 +681,7 @@ describe("user-local remote calls", async () => {
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease, null, "one interactive slot, held");
     await userSettings.setSettings(db, req("opera", "operator", { interactiveSlots: 2 }));
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease?.id, next, "a second slot takes the next one");
-    await userSettings.setSettings(db, req("opera", "operator", { maxCalls: null }));
+    await operaMax(64);
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "=", "queued"));
     const old = await q("discord.issue-questions");
     assert.equal((await claimCall(db, op, both({ helperVersion: "1.3.9" }), canWrite)).lease?.id, old, "a helper older than the lane is offered it in an ordinary claim");

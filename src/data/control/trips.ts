@@ -73,6 +73,7 @@ export async function tripStage(db: Db, rowsIn: { key: string; reason: string; e
   for (const r of rowsIn) if (!first.has(r.key)) first.set(r.key, r);
   const unique = [...first.values()];
   if (!unique.length) return [];
+  db.requireWriter("breaker trips");
   const q = queryDb(db);
   const insert = async (list: typeof unique): Promise<Set<string>> => new Set((await q.all(q.k.insertInto("main.stage_trips")
     .values(list.map((r) => ({ stage: r.key, active: 1, reason: r.reason, evidence: JSON.stringify(r.evidence), tripped_at: r.at })))
@@ -117,6 +118,7 @@ export async function tripStage(db: Db, rowsIn: { key: string; reason: string; e
  * the stored reason until the next call). The reason changes no pause, so no breaker event follows. Returns whether it changed.
  */
 export async function rewordTrip(db: Db, key: string, reasons: readonly string[], evidence: readonly string[]): Promise<boolean> {
+  db.requireWriter("breaker trips");
   const q = queryDb(db);
   const reason = reasons.join(TRIP_REASON_SEPARATOR);
   const done = await db.write(() => q.all(q.k.updateTable("main.stage_trips").set({ reason })
@@ -127,6 +129,7 @@ export async function rewordTrip(db: Db, key: string, reasons: readonly string[]
 /** Clears active trips (`cleared_at`, `cleared_by`) and audits each; returns the ones that were active. */
 export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{ key: string; reason: string }[]> {
   if (!keys.length) return [];
+  db.requireWriter("breaker trips");
   const q = queryDb(db);
   const out = await db.write(async () => {
     const at = new Date().toISOString();

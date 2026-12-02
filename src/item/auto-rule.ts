@@ -14,7 +14,7 @@ import { tierKey, tiersOf } from "../whitelist.ts";
 import { autoEligible, sizeOf } from "../core/rules.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
-import { itemId, type ItemKey } from "./contract.ts";
+import { isCarryBranch, itemId, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
@@ -37,7 +37,8 @@ export async function autoRuleCandidates(db: Db, o: { repos?: string[] } = {}): 
     const prs = await loadItems(db, keys, "pr");
     const open = keys.filter((k) => {
       const p = prs.get(itemId(k));
-      return p?.state === "OPEN" && Number(p.is_draft ?? 0) !== 1 && !!p.head_oid && !!p.author;
+      // A PR on a carry branch is AutoCraft's own: it takes work only from the PR it carries (ItemEvent `carried`), never from the rule.
+      return p?.state === "OPEN" && Number(p.is_draft ?? 0) !== 1 && !!p.head_oid && !!p.author && !isCarryBranch(p.head_ref);
     });
     if (!open.length) continue;
     const [settled, tiers, dupes] = await Promise.all([
@@ -63,8 +64,8 @@ const readSensitive = sensitiveReader();
 
 /**
  * Sends `auto-eligible` for each candidate a ready opted-in Task Runner can review now and whose head has no sensitive-content
- * reason (the reducer takes up nothing else, and a sent key is not sent again). A head GitHub could not be read for waits for the
- * next sweep. Nothing while the core is off. Returns how many were sent.
+ * reason (the reducer takes up nothing else, and a sent key is not sent again). A head whose diff or files could not be read
+ * waits for the next sweep. Nothing while the core is off. Returns how many were sent.
  */
 export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[]; sensitive?: SensitiveRead } = {}): Promise<number> {
   if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
@@ -74,7 +75,10 @@ export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[
   const ready = candidates.filter((c) => facts.get(itemId(c.item))?.runner.review?.ready === true);
   const read = o.sensitive ?? readSensitive;
   const clean: typeof ready = [];
-  for (const c of ready) if ((await read(c.item.repo, c.item.number, c.head))?.length === 0) clean.push(c);
+  for (const c of ready) {
+    const reasons = await read(c.item.repo, c.item.number, c.head);
+    if (Array.isArray(reasons) && reasons.length === 0) clean.push(c);
+  }
   const events = clean.map((c) => ({ item: c.item, at: now, key: `auto-eligible:${c.head}`, kind: "auto-eligible" as const }));
   if (events.length) await emit(db, ...events);
   return events.length;

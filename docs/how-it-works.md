@@ -30,25 +30,27 @@ A maintainer says what they want for an item, in a GitHub comment that mentions 
 - `merge`: carry the item to merge, as if the maintainer pressed the merge button, with AutoCraft making every fix the merge needs first.
 - `review and merge`: the same, with a full review first.
 - `implement`: write the change for an issue and open a pull request.
-- `fix`, `drop`, `ask`, `hold`, `backlog`, `close` and a weight word (`urgent`, `high`, `low`).
+- `fix`, `drop`, `ask`, `ask author`, `hold`, `backlog`, `resume`, `close`, `ignore`, `autorepin`, `take`, `release` and a weight word (`urgent`, `high`, `low`).
 
-Anything else a maintainer writes is read as a request. A clear request runs. An unclear one runs nothing, and AutoCraft says what it understood. Small bug fixes from whitelisted authors start by themselves where the repo allows it.
+A message on the dashboard that starts with a person's `@login` is a note to that person: it reaches their inbox and runs nothing. Anything else a maintainer writes is read as a request. A clear request runs. An unclear one runs nothing, and AutoCraft says what it understood; that reading is offered on the item, so a reply of yes runs it, and the item's work goes on meanwhile. Small bug fixes from whitelisted authors start by themselves where the repo allows it.
 
 ## The item
 
 Each open item has one state: not started, working, waiting, needs answer, on hold, merged or closed. One function decides what happens next from the item's facts, and it always gives an answer: start a task, merge, wait for one named thing, ask one question, or done. Nothing sits in an unknown state. A wait always says what ends it, such as "Waiting for CI on 3f2a1c0" or "Waiting for mira's Task Runner".
 
+A pull request that pins, or says it depends on, an open pull request of another tracked repo waits for it before its merge, and is repinned to the merge commit once that one merges. The mirror finds these links when it reads the heads; `ignore` drops one.
+
 ## Tasks
 
-Model work happens in a session on a Task Runner whose tools run in a restricted workspace pod at the item's head, where it can read the code, build and run tests. The kinds of task are review, fix, CI fix, conflict resolution, base update, implement, and free-form requests. A task never pushes by itself. AutoCraft pushes after one gate: the head is unchanged, the change touches no protected path, lint passes, and a model check confirms the change stays within the task's scope. A task that fails gets a second try, and a second failure asks a person. Infrastructure failures retry on their own.
+Model work happens in a session on a Task Runner whose tools run in a restricted workspace pod at the item's head, where it can read the code, build and run tests. The kinds of task are review, fix, CI fix, conflict resolution, base update, implement, and free-form requests. A task never pushes by itself. AutoCraft pushes after one gate: the head is unchanged, the change touches no protected path, a dependency change is one the task kind may make, lint passes, and a model check confirms the change stays within the task's scope. A task that fails gets a second try, and a second failure asks a person. Infrastructure failures retry on their own. A session that makes no progress for 15 minutes, or runs 3 hours, is stopped and goes on once from the tree it left. A step that failed only for a fault of AutoCraft's own code is tried again under the next release.
 
 ## Merge queue
 
-An item merges when a maintainer approved it, its code is accepted, no blocking problem is open, and CI is green. Blocking means a regression, a security problem, data loss, or a change that does not do what it says. Everything else becomes a follow-up issue. A pull request whose CI is fresh merges at once. When CI must run again, all such pull requests go into one batch and CI runs once for the batch. A red default branch does not stop merging: a pull request merges when it adds no new failing test, and the fix for a red default branch is an ordinary pull request.
+An item merges when a maintainer approved it, its code is accepted, no blocking problem is open, and CI is green. Blocking means a regression, a security problem, data loss, or a change that does not do what it says. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge; everything else becomes a follow-up issue. A pull request whose CI is fresh merges at once. When CI must run again, all such pull requests go into one batch and CI runs once for the batch. A red default branch does not stop merging: a pull request merges when it adds no new failing test, and the fix for a red default branch is an ordinary pull request.
 
 ## Post-merge review
 
-When AutoCraft changed the code after the approval, or merged a pull request by the automatic rule, Opus reviews what landed. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it gets no such review.
+When AutoCraft changed the code after the approval, or merged a pull request by the automatic rule, a model reviews what landed. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it gets no such review.
 
 ## What needs a person
 

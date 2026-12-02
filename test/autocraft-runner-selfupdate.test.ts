@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -15,12 +16,15 @@ test("the runner updates itself only to a newer version, and never from a git ch
 
   const root = mkdtempSync(join(tmpdir(), "selfupdate-"));
   try {
-    mkdirSync(join(root, "repo", ".git"), { recursive: true });
-    mkdirSync(join(root, "repo", "worker"));
+    mkdirSync(join(root, "repo", "worker"), { recursive: true });
     mkdirSync(join(root, "plain"));
     writeFileSync(join(root, "repo", "worker", "a.mjs"), "");
+    writeFileSync(join(root, "repo", "worker", "copied.mjs"), "");
     writeFileSync(join(root, "plain", "a.mjs"), "");
-    assert.equal(helper.inGitCheckout(join(root, "repo", "worker", "a.mjs")), true);
+    const git = (...a: string[]) => spawnSync("git", ["-C", join(root, "repo"), ...a], { stdio: "ignore" });
+    git("init", "-q"); git("add", "worker/a.mjs");
+    assert.equal(helper.inGitCheckout(join(root, "repo", "worker", "a.mjs")), true, "a tracked runner updates by git");
+    assert.equal(helper.inGitCheckout(join(root, "repo", "worker", "copied.mjs")), false, "an untracked copy inside a repository updates itself");
     assert.equal(helper.inGitCheckout(join(root, "plain", "a.mjs")), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

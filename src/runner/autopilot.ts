@@ -14,6 +14,7 @@ import type { PipelineState, StageLimit } from "../../web/src/api/types.ts";
 import { TOPICS } from "../db/live.ts";
 import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
 import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
+import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
@@ -21,11 +22,12 @@ import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, loadDeadlineStops, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import type { Db } from "../db/index.ts";
+import { atomically, retryRows } from "../db/rows.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -153,6 +155,22 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   {
     name: "labels",
     detect: async (db, ctx) => (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked)).map((repo) => ({ step: "labels-apply", params: { repo } })),
+  },
+  {
+    // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
+    name: "eval",
+    topics: [],
+    scope: "cleanup",
+    // The hour moves with the clock, not with a change in the data.
+    extra: async (db) => ((await evalRepo(db)) ? String(Math.floor(Date.now() / 300_000)) : ""),
+    detect: async (db, ctx) => {
+      const repo = await evalRepo(db);
+      if (!repo) return [];
+      const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
+      const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
+      if (due > Date.now()) { ctx.wake.push(due); return []; }
+      return [{ step: "eval", params: { repo } }];
+    },
   },
 ];
 
@@ -631,7 +649,7 @@ export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOp
     ...(opts.wakeAt ? [{ kind: "mark" as const, step: MARK_WAKE_AT, value: new Date(opts.wakeAt).toISOString() }] : []),
     ...(opts.status ? [{ kind: "mark" as const, step: MARK_STATUS, value: JSON.stringify(opts.status) }] : []),
   ];
-  const ids = await db.write(async () => {
+  const ids = await jobsWrite(db, async () => {
     const { queued } = await enqueueJobs(db, accepted.map(({ p, params }) => ({ step: p.step, params, repo: repoOf(p), by: AUTOPILOT_USER })));
     const fps = accepted.flatMap(({ p }, i): LaneStatePut[] => (p.fp !== undefined && queued.has(i) ? [{ kind: "fp", step: p.step, repo: repoOf(p) ?? "", value: p.fp, job_id: queued.get(i)! }] : []));
     await saveLaneState(db, [...marks, ...fps]);
@@ -717,10 +735,11 @@ export async function planDue(db: Db, nowMs: number = Date.now(), read?: PlanDue
   if (!changed && plannedAt !== null && nowMs - planned < PLAN_EVERY_MS && !woken) return false;
   // The pass about to run sets the next wake time when it is applied. With the switch off nothing is applied, so a
   // wake time that has passed would stay and make every tick plan again.
-  await db.write(async () => {
+  // The planner's marks only, each replaced whole: a row write (as saveLaneState's marks alone are).
+  await retryRows(db, () => atomically(db, 2, async () => {
     await saveLaneState(db, [{ kind: "mark", step: MARK_SEQS_SEEN, value: sig }, { kind: "mark", step: MARK_PLANNED_AT, value: new Date(nowMs).toISOString() }]);
     if (woken) await removeLaneState(db, [{ kind: "mark", step: MARK_WAKE_AT }]);
-  });
+  }));
   return true;
 }
 

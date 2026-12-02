@@ -1,6 +1,7 @@
 // Polls GitHub release assets and star counts of the tracked repos and records the increases between polls.
 // GitHub keeps only a running count per asset, so a range other than "All" fills in from the first poll onward.
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { readEnv } from "../github/read.ts";
 import { trackedNames } from "../repos.ts";
@@ -18,26 +19,59 @@ export const HOUR_KEEP_MS = 48 * 3600_000;
 /** The whole poll stops starting repos after this long, so the sync run is not held; repos left over are read next time. */
 export const BUDGET_MS = 90_000;
 const CALL_TIMEOUT_MS = 30_000;
+/** Short, so a slow or unreachable registry does not hold a repo's read and use up the poll's BUDGET_MS. */
+const IMAGE_TIMEOUT_MS = 5_000;
 const CONCURRENCY = 4;
 /** A repo last read longer ago than this (it was untracked, or reads failed) starts a new baseline instead of recording the gap as one spike. */
 export const STALE_MS = 6 * 3600_000;
 
 export interface GhAsset { id: number; name: string; download_count: number }
 export interface GhRelease { id: number; tag_name: string; name: string | null; draft: boolean; prerelease: boolean; published_at: string | null; created_at?: string; assets: GhAsset[] }
-export interface RepoReleases { stars: number; releases: GhRelease[] }
+/** A container image's running pull count on one registry; null when it could not be read (no image, private, or the registry failed). */
+export interface ImagePulls { registry: "ghcr" | "dockerhub"; image: string; pulls: number | null }
+export interface RepoReleases { stars: number; releases: GhRelease[]; images?: ImagePulls[] }
 export type Fetcher = (owner: string, repo: string) => Promise<RepoReleases>;
 
 /** The real fetcher: `gh api` as the identity that reads the owner's repos. */
 export const ghFetcher = (db?: Db): Fetcher => async (owner, repo) => {
   const env = await readEnv(owner, { db });
   const opts = { encoding: "utf8" as const, timeout: CALL_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024, ...(env ? { env } : {}) };
-  const [rel, info] = await Promise.all([
+  const [rel, info, images] = await Promise.all([
     run("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/releases?per_page=100`], opts),
     run("gh", ["api", `repos/${owner}/${repo}`, "--jq", ".stargazers_count"], opts),
+    imagePulls(owner, repo),
   ]);
   const releases = (JSON.parse(rel.stdout) as GhRelease[][]).flat();
-  return { stars: Number(info.stdout.trim()) || 0, releases };
+  return { stars: Number(info.stdout.trim()) || 0, releases, images };
 };
+
+/** Pulls of the app's image `ghcr.io/<owner>/<repo>` and `docker.io/<owner>/<repo>`, read anonymously; a failed read gives null and never fails the poll. */
+export async function imagePulls(owner: string, repo: string, get: typeof fetch = fetch): Promise<ImagePulls[]> {
+  const read = async (url: string, count: (r: Response) => Promise<number | null>): Promise<number | null> => {
+    try {
+      const r = await get(url, { signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
+      return r.ok ? await count(r) : null;
+    } catch {
+      return null;
+    }
+  };
+  const ns = owner.toLowerCase(), name = repo.toLowerCase();
+  const [ghcr, hub] = await Promise.all([
+    // shortcut: GHCR has no API for pull counts, so this reads "Total downloads" off the package page; use an API if GitHub adds one.
+    read(`https://github.com/${owner}/${repo}/pkgs/container/${name}`, async (r) => {
+      const m = /Total downloads<\/span>\s*<h3 title="(\d+)"/.exec(await r.text());
+      return m ? Number(m[1]) : null;
+    }),
+    read(`https://hub.docker.com/v2/repositories/${ns}/${name}/`, async (r) => {
+      const n = ((await r.json()) as { pull_count?: unknown }).pull_count;
+      return typeof n === "number" && n >= 0 ? n : null;
+    }),
+  ]);
+  return [{ registry: "ghcr", image: `ghcr.io/${ns}/${name}`, pulls: ghcr }, { registry: "dockerhub", image: `docker.io/${ns}/${name}`, pulls: hub }];
+}
+
+/** A stable asset id for a repo's image on a registry: negative, so it never meets a GitHub asset id. */
+export const imageAssetId = (repo: string, registry: string): number => -(parseInt(createHash("sha256").update(`${repo}\0${registry}`).digest("hex").slice(0, 12), 16) + 1);
 
 /**
  * Stores one repo's reading. A repo never read before, or last read more than STALE_MS ago, gets a baseline: counts are kept,
@@ -64,9 +98,26 @@ export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: 
   });
   // The app is named after its newest full release: a nightly's name ("<app> Nightly v0.23.1-nightly...") does not name the app.
   const counted = live.filter((r) => r.assets.some((a) => classifyAsset(a.name)));
-  const newest = counted.filter((r) => !r.prerelease).sort((a, b) => Date.parse(b.published_at ?? b.created_at ?? "") - Date.parse(a.published_at ?? a.created_at ?? ""))[0];
+  const byDate = (a: GhRelease, b: GhRelease): number => Date.parse(b.published_at ?? b.created_at ?? "") - Date.parse(a.published_at ?? a.created_at ?? "");
+  const newest = counted.filter((r) => !r.prerelease).sort(byDate)[0];
+  // Image pulls are counted as Linux Flatpak downloads of the newest full release (the newest nightly when there is none). A new image
+  // starts at its count without an increase, so the all-time pulls before tracking do not land in one hour.
+  // shortcut: an image's pulls carry no version, so its recorded increases follow it to each newer release; split per tag if versions matter.
+  const host = newest ?? [...counted].sort(byDate)[0];
+  const images = new Set<number>();
+  for (const img of host ? data.images ?? [] : []) {
+    const id = imageAssetId(repo, img.registry);
+    images.add(id);
+    if (img.pulls === null) continue;
+    const prev = known.assets.get(id)?.downloads;
+    assets.push({
+      asset_id: id, repo, release_id: host!.id, tag: host!.tag_name, release_name: host!.name, published_at: host!.published_at ?? host!.created_at ?? null, prerelease: host!.prerelease ? 1 : 0,
+      name: img.image, platform: "linux", processor: "unknown", format: "flatpak", downloads: img.pulls, delta: baseline || prev === undefined ? 0 : img.pulls - prev,
+    });
+  }
   await mirror.saveReleaseReadings(db, [{
-    repo, assets, gone: mine.filter((id) => !latest.has(id)),
+    // An image that could not be read this time keeps its stored count instead of being marked gone.
+    repo, assets, gone: mine.filter((id) => !latest.has(id) && !images.has(id)),
     app: counted.length ? { name: newest ? appNameOf(newest.name, repo) : repo, stars: data.stars } : null,
   }], at);
 }

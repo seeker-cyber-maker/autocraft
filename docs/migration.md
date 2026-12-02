@@ -15,7 +15,7 @@ RUN="-v DATA:/data -v CONFIG:/config --env-file container.env"
 | `AUTOCRAFT_BASE_URL`, `AUTOCRAFT_TRUST_PROXY`, `AUTOCRAFT_REVIEW_BOTS`, `AUTOCRAFT_STOP_TIMEOUT` | Copy to `container.env`. |
 | `AUTOCRAFT_DISCORD_TOKEN_FILE`, `AUTOCRAFT_DISCORD_KEY_FILE`, `AUTOCRAFT_IMAGE_TOKEN_FILE` | Each names a file. Copy the file to `/config` (step 6) and set the variable to the new path. |
 | `AUTOCRAFT_ARTIFACT_DIR`, `AUTOCRAFT_SNAPSHOT_DIR` | Leave unset: the code then uses `artifacts` and `item-snapshot` beside the database, in `/data` (step 5). |
-| `AUTOCRAFT_MERGE_CMD`, `AUTOCRAFT_EXTRA_STEPS` | Name a program or module of the old host. The image has neither; leave them unset unless a derived image adds it. |
+| `AUTOCRAFT_EXTRA_STEPS` | Names a module of the old host. The image has none; leave them unset unless a derived image adds it. |
 | `AUTOCRAFT_WORKER_SSH`, `AUTOCRAFT_BRANCH`, `AUTOCRAFT_ROOT`, `AUTOCRAFT_UNITS`, `AUTOCRAFT_RUNNER_UNIT`, `AUTOCRAFT_TIMER`, `AUTOCRAFT_SUDO`, `AUTOCRAFT_HEALTH_URL`, `AUTOCRAFT_ENV_FILE`, `AUTOCRAFT_KEEP_RELEASES` | Drop. Only `deploy/hook.sh` reads them; it runs `autocraft-server worker update-code`, which needs `ssh` and a bare repository, and the image has neither. Update a worker's code by hand (see Build worker in the VPS section). |
 
 Also check the old `PATH` for wrappers (for example a `gh` wrapper that picks an account by directory): the image has the plain `gh`, which uses the one `GH_TOKEN`.

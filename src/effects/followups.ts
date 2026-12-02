@@ -13,7 +13,7 @@ import { gateRepo } from "../github/guard.ts";
 import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
 import { knownOwner } from "../owners.ts";
 import { issueBody, issueTitle, refusal } from "./followup-template.ts";
-import type { FindingClass, TaskResult } from "../task/contract.ts";
+import type { FindingClass, FollowUp, TaskResult } from "../task/contract.ts";
 import type { Effect } from "./contract.ts";
 
 /** A quiet pull request (a security fix whose advisory is not published): nothing public is said about it, so no follow-up is filed and no post-merge review runs. */
@@ -21,6 +21,19 @@ const quiet = async (db: Db, item: ItemKey): Promise<boolean> => (await loadQuie
 
 /** The classes whose follow-up AutoCraft implements by itself while merges go on; a security or data-loss finding pauses the repo's merges instead (src/item/merge-breaker.ts). */
 export const FIXED_BY_AUTOCRAFT: ReadonlySet<FindingClass> = new Set(["regression", "off-purpose"]);
+
+/** The files of a follow-up for changed files a review did not read that it lists by name; the rest are counted. */
+const UNCOVERED_LISTED = 100;
+
+/** The follow-up for changed files a review of `item` (at `head`, when known) did not read. */
+export function uncoveredFollowUp(item: ItemKey, head: string | null, files: readonly string[]): FollowUp {
+  const more = files.length - UNCOVERED_LISTED;
+  const at = head ? ` at ${head.slice(0, 7)}` : "";
+  return {
+    title: `Review the files of #${item.number} its automatic review did not read`,
+    body: [`The review${at} did not read these changed files:`, "", ...files.slice(0, UNCOVERED_LISTED).map((f) => `- \`${f.replace(/`/g, "")}\``), ...(more > 0 ? [`- and ${more} more`] : [])].join("\n"),
+  };
+}
 
 /** Words that change no finding's meaning; negations stay. */
 const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);
@@ -114,9 +127,16 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
       add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.n, filed.get(p.n));
     }
   }
-  for (const t of await tasksOf(db, item)) {
+  const tasks = await tasksOf(db, item);
+  for (const t of tasks) {
     if (t.state !== "done") continue;
     (t.result?.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:task:${t.id}:${i}`, f.title, f.body, null, null));
+  }
+  // The files the newest review before the merge did not read, which a person's approval merged as they were.
+  const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "issue").sort((a, b) => b.id - a.id)[0];
+  if (review?.result?.uncovered?.length) {
+    const u = uncoveredFollowUp(item, review.headAtStart, review.result.uncovered);
+    add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null);
   }
   void at;
   return await notFiled(db, item, [...byFinding.values()]);
@@ -148,6 +168,10 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
   };
   (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking, f.blocking && f.class !== undefined && FIXED_BY_AUTOCRAFT.has(f.class)));
   (result.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:followup:${i}`, f.title, f.body, null, null, false, false));
+  if (result.uncovered?.length) {
+    const u = uncoveredFollowUp(item, null, result.uncovered);
+    add(`followup:${itemId(item)}:postmerge:${taskId}:uncovered`, u.title, u.body, null, null, false, false);
+  }
   const rest = [...byFinding.values()].filter((e): e is IssueEffect => e !== null);
   return [...blocking, ...await notFiled(db, item, rest)];
 }

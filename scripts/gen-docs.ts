@@ -1,10 +1,12 @@
 // Renders the blocks of docs/pipeline.md and README.md that come from the stage registry
-// (src/stages/registry.ts) and the item core's wait table (src/item/contract.ts). `node scripts/gen-docs.ts` writes them; `--check` exits 1 when a
+// (src/stages/registry.ts), the skills registry (src/skills/registry.ts) and the item core's wait table (src/item/contract.ts). `node scripts/gen-docs.ts` writes them; `--check` exits 1 when a
 // committed block differs. Each block sits between `<!-- stages:begin NAME ... -->` and
 // `<!-- stages:end NAME -->`.
 import { readFileSync, writeFileSync } from "node:fs";
 import { CORE_TIMERS, stagesInOrder, type StageDef } from "../src/stages/registry.ts";
 import { WAIT_KINDS, WAIT_TABLE, type WaitBound } from "../src/item/contract.ts";
+import { REGISTRY, type RegistryEntry } from "../src/skills/registry.ts";
+import { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "../src/eval/rules.ts";
 
 export type Target = { file: string; blocks: Record<string, () => string> };
 
@@ -65,6 +67,15 @@ function waits(): string {
   return `${kinds}\n\n${timers}`;
 }
 
+const KIND_NAMES: Record<RegistryEntry["applies"]["kinds"][number], string> = { issue: "issue", pr: "PR" };
+
+/** The runnable skills, the listed sequences, then ask and do, as every surface lists them. */
+function commandsTable(): string {
+  return table(["Command", "Item", "What it does", "Comes back", "Also written"], REGISTRY.filter((e) => e.available).map((e) => [
+    `\`${e.usage}\``, e.applies.kinds.map((k) => KIND_NAMES[k]).join(", "), e.does, e.back, e.aliases.map((a) => `\`${a}\``).join(", "),
+  ]));
+}
+
 function stageTable(): string {
   return table(["Stage", "What it does", "Model", "Stops for a person"], stagesInOrder().map((s) => {
     const models = [...new Set(s.models.map((m) => MODEL_NAMES[m.model]))];
@@ -72,8 +83,13 @@ function stageTable(): string {
   }));
 }
 
+/** The self-evaluation's detectors: name, rule and cause keys. */
+function evalDetectors(): string {
+  return table(["Detector", "Rule", "Cause key"], (Object.keys(DETECTOR_RULES) as Detector[]).map((d) => [`\`${d}\``, DETECTOR_RULES[d], CAUSE_KEYS[d].split(", ").map((k) => `\`${k}\``).join(", ")]));
+}
+
 export const TARGETS: Target[] = [
-  { file: "docs/pipeline.md", blocks: { "stage-list": stageList, "model-table": modelTable, "limits-table": limitsTable, waits } },
+  { file: "docs/pipeline.md", blocks: { "stage-list": stageList, "commands-table": commandsTable, "model-table": modelTable, "limits-table": limitsTable, waits, "eval-detectors": evalDetectors } },
   { file: "README.md", blocks: { "stage-table": stageTable } },
 ];
 

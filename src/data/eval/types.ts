@@ -3,7 +3,7 @@
 export type EvalCauseState = "new" | "investigated" | "filing" | "filed" | "declined";
 export type EvalVerdict = "defect" | "not-defect" | "failed";
 
-/** One piece of evidence: a stable id (`job:9`, `call:45`, `wf:12`, `audit:777`, `check:runner`, `item:app#3`), its time and one line. */
+/** One piece of evidence: a stable id (`job:9`, `call:45`, `run:12` (a task run), `build:30`, `audit:777`, `check:runner`, `item:app#3`), its time and one line. */
 export type EvalEvidence = { id: string; at: string; note: string; ref?: { repo: string; number: number } };
 
 export type EvalCause = {
@@ -37,8 +37,22 @@ export type EvalFacts = {
   runners: { readiness: string; reportedAt: number; slots: number | null; busy: number | null }[];
   liveJobs: { id: number; step: string; repo: string | null; state: "queued" | "running"; requestedAt: string; startedAt: string | null }[];
   endedJobs: { id: number; step: string; repo: string | null; state: string; error: string | null; summary: string | null; items: number; acted: number; endedAt: string }[];
-  audit: { rowid: number; at: string; action: string; target: string | null; error: string | null; step: string | null }[];
+  audit: { rowid: number; at: string; action: string; target: string | null; error: string | null }[];
   merged: { repo: string; number: number; mergedAt: string; calls: number; costUsd: number; byPrompt: Record<string, number> }[];
+  /**
+   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `steps` (each plan step's
+   * reported time) only for those that ended since `sinceMs`.
+   */
+  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; steps: { step: string; durationMs: number }[] | null }[];
+  /** Item core task runs claimed since `sinceMs`, with their task's kind and item; `firstCallId` is the run's first model call. */
+  taskRuns: {
+    id: number; taskId: number; kind: string; repo: string; number: number; try: number; claimedAt: string; endedAt: string | null; endKind: string | null; outcome: string | null;
+    layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null;
+  }[];
+  /** The first model calls of those runs (remote_calls; times in epoch ms). */
+  firstCalls: { id: number; state: string; since: number; leasedAt: number | null; startedAt: number | null }[];
+  /** Pod phase times of those builds (kind build) and of the runs' workspaces (kind workspace). */
+  podPhases: { kind: "build" | "workspace"; refId: number; pod: string; podCreatedAt: string; stage: number | null; phase: string; startedAt: string; endedAt: string | null }[];
 };
 
 /** Who a known login is to AutoCraft, strongest first: the access list's role, a Task Runner's owner, a user with settings, a repository owner, an item author. */

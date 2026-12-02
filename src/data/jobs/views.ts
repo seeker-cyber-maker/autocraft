@@ -39,7 +39,7 @@ export async function loadJobDetail(db: Db, id: number, o: { hidden?: HiddenRepo
 }
 
 /**
- * Running, queued (the first `queuedMax`) and recently ended jobs with their items; one round trip. Steps in `quietSteps`
+ * Running, queued and parked (the first `queuedMax`, in one list) and recently ended jobs with their items; one round trip. Steps in `quietSteps`
  * show only when they failed. Up to `recentMax * 3` ended jobs come back: the caller drops those without items (a failed one
  * stays) and keeps `recentMax`.
  */
@@ -50,7 +50,7 @@ export async function loadLiveBoard(db: Db, o: { quietSteps: string[]; recentMs:
   const shown = () => q.k.selectFrom("jobs").select(jobCols()).$narrowType<{ state: JobState }>()
     .where((eb) => eb.or([eb("state", "=", "failed"), eb("step", "not in", o.quietSteps.length ? o.quietSteps : [""])]));
   const runningQ = () => visible(shown().where("state", "=", "running")).orderBy("id");
-  const queuedQ = () => visible(shown().where("state", "=", "queued")).orderBy("id").limit(o.queuedMax);
+  const queuedQ = () => visible(shown().where("state", "in", ["queued", "waiting"])).orderBy("id").limit(o.queuedMax);
   const recentQ = () => visible(shown().where("state", "in", ["done", "failed"]).where("ended_at", ">", since).where("started_at", "is not", null)).orderBy("ended_at", "desc").limit(o.recentMax * 3);
   const ids = (build: () => any) => (build() as ReturnType<typeof shown>).clearSelect().select("id");
   const [running, queued, recent, itemRows] = await db.together(() => Promise.all([
@@ -100,7 +100,7 @@ export async function loadLastJobPerStep(db: Db, steps: string[], hidden?: Hidde
   return out;
 }
 
-/** Per stage: any running, any queued, else the state of the newest finished job of its steps; two statements in one wave. */
+/** Per stage: any running, any queued or parked, else the state of the newest finished job of its steps; two statements in one wave. */
 export async function loadStageStates(db: Db, stages: { n: number; steps: string[] }[]): Promise<Map<number, StageState>> {
   const out = new Map<number, StageState>();
   const steps = [...new Set(stages.flatMap((s) => s.steps))];
@@ -108,7 +108,7 @@ export async function loadStageStates(db: Db, stages: { n: number; steps: string
   const q = queryDb(db);
   const [active, last] = await db.together(() => Promise.all([
     q.all(q.k.selectFrom("jobs").select((eb) => ["step", eb.fn.max<number>(eb.case().when("state", "=", "running").then(eb.lit(1)).else(eb.lit(0)).end()).as("running")])
-      .where(kx.inList(db, "step", steps)).where("state", "in", ["running", "queued"]).groupBy("step")),
+      .where(kx.inList(db, "step", steps)).where("state", "in", ["running", "queued", "waiting"]).groupBy("step")),
     q.all(q.k.selectFrom(kx.jsonEach(db, kx.json(steps), "s")).innerJoin("jobs as j", (b) => b.onRef("j.step", "=", "s.value").on("j.id", "=", (eb: any) =>
       newestOfStep(db, eb.ref("s.value")).clearSelect().select("n.id").where("n.state", "in", ["done", "failed"]).limit(1)))
       .select(["j.id", "j.step", "j.state"])),
@@ -289,4 +289,16 @@ export async function isRunning(db: Db, probes: { step: string; repo: string }[]
   const rows = await q.all(q.k.selectFrom(v).select(["v.step", "v.repo"]).where((eb) => eb.exists(eb.selectFrom("jobs as j").select(eb.lit(1).as("one"))
     .whereRef("j.step", "=", "v.step").whereRef("j.repo", "=", "v.repo").where("j.state", "=", "running"))));
   return new Set(rows.map((r) => `${r.step}\0${r.repo}`));
+}
+
+/** Open task runs, queued task jobs, running jobs and parked jobs, for the runner's scale reading. */
+export async function loadScaleCounts(db: Db): Promise<{ taskRuns: number; queuedTasks: number; runningJobs: number; parkedJobs: number }> {
+  const q = queryDb(db);
+  const [runs, queued, running, parked] = await db.together(() => Promise.all([
+    q.get(q.k.selectFrom("task_runs").select((eb) => eb.fn.countAll<number>().as("n")).where("ended_at", "is", null)),
+    q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("step", "=", "task")),
+    q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "running")),
+    q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "waiting")),
+  ]));
+  return { taskRuns: Number(runs?.n ?? 0), queuedTasks: Number(queued?.n ?? 0), runningJobs: Number(running?.n ?? 0), parkedJobs: Number(parked?.n ?? 0) };
 }

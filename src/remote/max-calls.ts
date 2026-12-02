@@ -1,27 +1,28 @@
-// Each user's "Max calls at once" for their user-local helpers (runners user settings, `max_calls`): the most calls all their
-// helpers hold leases on together (claimCall). No row means no limit.
+// Each Task Runner's "Max calls at once" (remote_helpers.max_calls): the most calls the runner holds leases on outside the own
+// lane (claimCall), and the calls it runs at once (ClaimReply.maxCalls). Unset means DEFAULT_MAX_CALLS.
 import type { Db } from "../db/index.ts";
 import { runnerChanged } from "./core-events.ts";
-import { loadUserSettings, MAX_CALLS_MAX, saveUserSettings } from "../data/runners/index.ts";
+import { DEFAULT_MAX_CALLS, MAX_CALLS_MAX, saveRunnerMaxCalls } from "../data/runners/index.ts";
+import { addAudit } from "../data/control/index.ts";
 
-export { MAX_CALLS_MAX };
-export const MAX_CALLS_KEY = "max_calls";
+export { DEFAULT_MAX_CALLS, MAX_CALLS_MAX };
 
-/** The user's limit, or null for none. */
-export async function userMaxCalls(db: Db, login: string): Promise<number | null> {
-  return (await loadUserSettings(db, [login])).get(login.toLowerCase())!.maxCalls;
-}
-
-/** A limit from a request body, checked: a whole number from 1 to MAX_CALLS_MAX, or null for none; throws with the reason for a bad one. */
-export function parseMaxCalls(raw: unknown): number | null {
-  if (raw === null) return null;
-  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > MAX_CALLS_MAX) throw new Error(`maxCalls must be a whole number from 1 to ${MAX_CALLS_MAX}, or null for no limit`);
+/** A limit from a request body, checked: a whole number from 1 to MAX_CALLS_MAX; throws with the reason for a bad one. */
+export function parseMaxCalls(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > MAX_CALLS_MAX) throw new Error(`maxCalls must be a whole number from 1 to ${MAX_CALLS_MAX}`);
   return raw;
 }
 
-/** Stores the user's limit (null removes it); a change is audited, and the items waiting on their runners are re-checked. */
-export async function setUserMaxCalls(db: Db, login: string, max: number | null): Promise<number | null> {
-  const saved = (await saveUserSettings(db, login, { maxCalls: max }, login)).maxCalls;
-  await runnerChanged(db, login);
-  return saved;
+/**
+ * Stores the limit of `login`'s runner `tokenId`; a change is audited, and the items waiting on the user's runners are re-checked.
+ * False when the user has no such live runner.
+ */
+export async function setRunnerMaxCalls(db: Db, login: string, tokenId: number, max: number, now: number = Date.now()): Promise<boolean> {
+  const out = await saveRunnerMaxCalls(db, { tokenId, login, max, now });
+  if (!out) return false;
+  if (out.was !== max) {
+    await addAudit(db, [{ login, action: "max-calls", target: login, details: { id: tokenId, maxCalls: max, was: out.was } }]);
+    await runnerChanged(db, login);
+  }
+  return true;
 }

@@ -74,10 +74,26 @@ export class BatchGit extends Git {
     return (await this.git(["cat-file", "-e", `${sha}^{tree}`])).code === 0;
   }
 
-  /** A merge commit with the given parents. */
-  async mergeCommit(tree: string, parents: string[], message: string, who: { name: string; email: string }): Promise<string> {
-    const env = { GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email };
+  /**
+   * A merge commit with the given parents. `date` (git's date forms, e.g. `<unix seconds> +0000`) dates it as author and committer;
+   * without it the commit takes the current time. `who` commits it; `author`, by default `who`, is its author.
+   */
+  async mergeCommit(tree: string, parents: string[], message: string, who: { name: string; email: string }, date?: string, author: { name: string; email: string } = who): Promise<string> {
+    const env = {
+      GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email,
+      ...(date !== undefined && { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }),
+    };
     return (await this.must(["commit-tree", tree, ...parents.flatMap((p) => ["-p", p]), "-F", "-"], { input: message, env })).trim();
+  }
+
+  /**
+   * The date of a merge commit of `parents`: the latest committer date among them. The same parents give the same date, so a car
+   * rebuilt on the same base with the same heads is the same commit and keeps its CI run.
+   */
+  async fixedDate(parents: readonly string[]): Promise<string> {
+    const out = await this.must(["show", "-s", "--format=%ct", ...parents]);
+    const latest = Math.max(0, ...out.split("\n").map((l) => Number(l.trim())).filter(Number.isFinite));
+    return `${latest} +0000`;
   }
 }
 

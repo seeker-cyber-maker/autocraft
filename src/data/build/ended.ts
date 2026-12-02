@@ -2,10 +2,11 @@
 // a cancel, a queued task no environment can run, a lost task) calls taskEnded after it: this process's waiters wake at once,
 // and on Postgres every other process's waiters through NOTIFY. A waiter reads the task again on each wake, so a wake is a
 // hint, never the data. The runner's tick also wakes this process's waiters (wakeWaiters), for an end written by another
-// process on SQLite, which has no NOTIFY.
+// process on SQLite, which has no NOTIFY. A job parked on the task (`build:<id>`, src/runner/park.ts) wakes in the same call.
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { BUILD_CHECK_STEP } from "./types.ts";
 
 export const ENDED_CHANNEL = "build_task_ended";
@@ -20,6 +21,9 @@ export async function taskEnded(db: Db, ids: readonly number[]): Promise<void> {
   // After the current turn, so a waiter that reads the task at once sees the write that ended it.
   setImmediate(() => { for (const id of ids) for (const w of [...waiters]) w(id); });
   for (const id of ids) await db.notify(ENDED_CHANNEL, String(id)).catch(() => { /* this process's waiters woke; another process's wake on the runner's tick */ });
+  // After the end committed, which a park's look waits for (it reads the task for share): see wakeJobs. A wake lost here is the
+  // parked job's `wake_at` backstop.
+  await wakeJobs(db, ids.map((id) => wakeKey.build(id))).catch((e: unknown) => console.error(`build: the jobs parked on tasks ${ids.join(", ")} were not woken: ${e instanceof Error ? e.message : String(e)}`));
   await headBuildsEnded(db, ids).catch((e: unknown) => console.error(`build: the end of tasks ${ids.join(", ")} was not sent to the item core: ${e instanceof Error ? e.message : String(e)}`));
 }
 

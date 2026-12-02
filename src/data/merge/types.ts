@@ -18,9 +18,6 @@ export const CLOSED_BY_PERSON = "the batch PR was closed by a person";
 export const BLOCKED_BY_REVIEW = "a maintainer requested changes on the batch PR";
 /** Summary prefix of a batch whose branch could not be pushed or PR opened: its PRs go back to the queue. */
 export const PUBLISH_FAILED = "could not open the batch PR";
-export const MAX_BATCH = 50;
-/** A repo's batch size until its batches pass or fail. */
-export const START_BATCH = 20;
 export type BatchMember = { number: number; head_oid: string };
 export type BatchRow = {
   id: number; repo: string; branch: string; state: BatchState; base_sha: string; commit_sha: string; parent_id: number | null;
@@ -44,7 +41,6 @@ export type BatchRow = {
   side?: number;
 };
 export type BatchView = BatchRow & { members: BatchMember[] };
-export type BatchRun = { active: BatchView[]; size: number };
 export type BatchPatch = Partial<Pick<BatchRow, "state" | "commit_sha" | "task_id" | "retries" | "pr_number" | "pr_url" | "summary" | "fork" | "merge_sha" | "build_state" | "build_tries" | "ci_reruns" | "ci_rerun_at" | "base_sha" | "opened_at">>;
 export type NewBatch = {
   repo: string; baseSha: string; commitSha: string; parentId: number | null; taskId: number | null; members: BatchMember[]; at: string;
@@ -77,15 +73,14 @@ export type { HiddenRepos };
 export type BatchByTask = { id: number; repo: string; branch: string; commitSha: string; baseSha: string; fork: string | null; members: number[] };
 export type BatchDue = { repo: string; id: number; memberRefs: RefKey[] };
 export type BatchEnd = { id: number; state: "superseded" | "merged" | "failed"; summary: string | null; stage?: StageRow[]; audit?: AuditRow[] };
-export type BatchUpdate = { id: number; at: string; set: BatchPatch; onlyIf?: BatchState[]; size?: "grow" | "shrink" };
-export type BatchLanded = { batchId: number; runId: string; at: string; mergeSha: string; members: { number: number; head: string; path: string; ci: string | null; mergeable: string | null }[]; by: string };
+export type BatchUpdate = { id: number; at: string; set: BatchPatch; onlyIf?: BatchState[] };
 
 export type PrBuildView = {
   repo: string; number: number; headSha: string; baseSha: string | null; scope: string; taskId: number | null; retried: number; state: string;
   summary: string | null; ciOverall: string | null; disagree: boolean; createdAt: string; finishedAt: string | null; taskState: string | null;
 };
 export type PendingBuild = PrBuildView & { itemState: "OPEN" | "CLOSED"; currentHead: string | null };
-export type NewPrBuild = { repo: string; number: number; head: string; base: string | null; scope: "outside" | "all"; plan: TaskStep[]; warm: Warm | null; /** The job that queues the build. */ jobId: number | null };
+export type NewPrBuild = { repo: string; number: number; head: string; base: string | null; scope: "outside" | "all"; plan: TaskStep[]; /** The repo's toolchain (src/build/toolchain-choice.ts). */ toolchain: string; warm: Warm | null; /** The job that queues the build. */ jobId: number | null };
 export type PrBuildSettle = { key: HeadRef; from?: "queued" | "failed"; set: { state: string; summary?: string | null; ciOverall?: string | null; disagree?: boolean; finishedAt?: string } };
 export type LateDisagreement = { repo: string; number: number; head: string; summary: string | null };
 

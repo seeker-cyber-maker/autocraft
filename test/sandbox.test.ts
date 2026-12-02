@@ -29,7 +29,10 @@ describe("sandbox command", () => {
     assert.deepEqual(pairs(args, "--bind"), [], "nothing is writable");
     assert.equal(REPO_PATH, "/repo");
     assert.deepEqual(pairs(args, "--tmpfs").map((t) => t.split(" ")[0]), ["/tmp", "/home/sandbox", "/home/sandbox/.claude", "/work"]);
-    assert.ok(!args.some((a) => a === "--dev-bind" || a === "--bind-try" || a === homedir() || a.startsWith(`${homedir()}/`)));
+    assert.ok(!args.some((a) => a === "--dev-bind" || a === "--bind-try"));
+    // A bind's first argument is the host path; the others are the sandbox's own paths (its /tmp is a tmpfs even where HOME=/tmp).
+    const hostPaths = ["--ro-bind", "--bind"].flatMap((f) => pairs(args, f).map((p) => p.split(" ")[0]!));
+    assert.ok(!hostPaths.some((a) => a === homedir() || a.startsWith(`${homedir()}/`)), hostPaths.join(", "));
   });
 
   test("the workspace is mounted read-only: /repos/<name>, the agents file and extra mounts", () => {

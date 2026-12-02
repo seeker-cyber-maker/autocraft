@@ -3,7 +3,7 @@
 // activity folded into one line per stretch (it opens the GitHub tab), and the open question last. Bookkeeping stays in Events.
 // The log opens at the bottom and follows new entries while the reader is there; scrolled up, a New messages button shows.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDownIcon, AtIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
+import { ArrowDownIcon, ArrowUUpLeftIcon, AtIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { ItemEntry, ItemResponse, Part } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
@@ -32,7 +32,8 @@ const onGithub = (e: ItemEntry) => e.group === "github" || (e.kind === "write" &
 export function chatRows(entries: ItemEntry[]): Row[] {
   const out: Row[] = [];
   for (const e of entries) {
-    if (e.group === "bookkeeping" || e.kind === "question") continue;
+    // A withdraw shows on the message it took back.
+    if (e.group === "bookkeeping" || e.kind === "question" || (e.kind === "event" && e.event === "withdraw")) continue;
     if (onGithub(e)) {
       const last = out[out.length - 1];
       if (last?.k === "github") last.list.push(e);
@@ -51,7 +52,7 @@ export function chatRows(entries: ItemEntry[]): Row[] {
 /** How long the chat is in view before the notes to the reader count as read, when none of them is on screen. */
 const NOTES_READ_AFTER_MS = 2000;
 
-export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, visible, composer, onNotesSeen }: {
+export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, onWithdraw, visible, composer, onNotesSeen }: {
   d: ItemResponse;
   entries: ItemEntry[];
   sent: Sent[];
@@ -62,6 +63,8 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
   /** Opens the GitHub tab, or Events at one entry. */
   onShow: (v: "github" | "events", event?: string) => void;
   onDismiss: (id: string) => void;
+  /** Withdraws a message whose work waits for a Task Runner; resolves to the refusal's reason, or null once withdrawn. */
+  onWithdraw: (key: string) => Promise<string | null>;
   /** False while another tab covers the chat. */
   visible: boolean;
   composer: ReactNode;
@@ -125,7 +128,8 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
           <li className="flex justify-center"><Button onClick={older} loading={loadingOlder}>{t("Show earlier messages")}</Button></li>
         )}
         {rows.length === 0 && !d.question && <li className="text-sm text-ink/60">{t("Nothing yet.")}</li>}
-        {withDays(rows, (r) => <ChatRow key={r.id} r={r} me={me} onShow={onShow} onDismiss={onDismiss} />)}
+        {withDays(rows, (r) => <ChatRow key={r.id} r={r} me={me} onShow={onShow} onDismiss={onDismiss} onWithdraw={onWithdraw} />)}
+        {d.plan && <li><PlanCard plan={d.plan} /></li>}
         {d.question && (
           <li>
             <section aria-label={t("AutoCraft asks")} className="rounded-xl border border-line-strong bg-raised p-3">
@@ -152,6 +156,30 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
   );
 }
 
+/** An issue's newest plan: what the implementation follows, or what a maintainer answers with implement or changes. */
+function PlanCard({ plan: p }: { plan: NonNullable<ItemResponse["plan"]> }) {
+  const head = t("Plan, revision {rev}", { rev: p.rev });
+  const list = (title: string, items: { key: string; text: ReactNode }[]) => items.length > 0 && (
+    <>
+      <h4 className="mt-2 text-xs font-medium text-ink/70">{title}</h4>
+      <ul className="mt-0.5 list-disc pl-5 text-sm">{items.map((x) => <li key={x.key} className="break-words">{x.text}</li>)}</ul>
+    </>
+  );
+  return (
+    <section aria-label={head} className="rounded-xl border border-line bg-raised p-3">
+      <h3 className="mb-1 flex flex-wrap items-center gap-2 text-xs font-medium text-ink/70">
+        <Logo size={14} />{head}
+        <Badge>{t("size {size}", { size: p.plan.size })}</Badge>
+        {!p.current && <Badge tone="warn">{t("not current: the issue was reviewed after it")}</Badge>}
+      </h3>
+      <p className="whitespace-pre-wrap break-words text-sm">{p.plan.approach}</p>
+      {list(t("Files to change"), p.plan.files.map((f) => ({ key: f.path, text: <><code className="text-xs">{f.path}</code>: {f.change}</> })))}
+      {list(t("Tests"), p.plan.tests.map((x, i) => ({ key: `${i}`, text: <>{x.path && <><code className="text-xs">{x.path}</code>: </>}{x.change}</> })))}
+      {list(t("Risks and open choices"), p.plan.risks.map((r, i) => ({ key: `${i}`, text: r })))}
+    </section>
+  );
+}
+
 function Parts({ parts }: { parts: Part[] }) {
   return (
     <ol className="mt-2 flex flex-col gap-1 text-sm">
@@ -169,8 +197,8 @@ function Meta({ children, end }: { children: ReactNode; end?: boolean }) {
   return <p className={cn("mb-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-ink/65", end && "justify-end")}>{children}</p>;
 }
 
-function Bubble({ text, dim, failed }: { text: string; dim?: boolean; failed?: boolean }) {
-  return <p className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-bubble bg-bubble px-3.5 py-2 text-sm", dim && "opacity-70", failed && "border border-bad/60")}>{text}</p>;
+function Bubble({ id, text, dim, failed }: { id?: string; text: string; dim?: boolean; failed?: boolean }) {
+  return <p id={id} className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-bubble bg-bubble px-3.5 py-2 text-sm", dim && "opacity-70", failed && "border border-bad/60")}>{text}</p>;
 }
 
 function Confirmation({ text, warn }: { text: string; warn?: boolean }) {
@@ -181,16 +209,34 @@ function Confirmation({ text, warn }: { text: string; warn?: boolean }) {
   );
 }
 
-function Aside({ icon, text }: { icon: "at" | "spin"; text: string }) {
+function Aside({ icon, text }: { icon: "at" | "spin" | "withdrawn"; text: string }) {
   return (
     <p className="mt-1 flex max-w-[85%] items-start gap-1.5 text-xs text-ink/70">
-      {icon === "spin" ? <CircleNotchIcon aria-hidden className="mt-0.5 shrink-0 animate-spin" /> : <AtIcon aria-hidden className="mt-0.5 shrink-0" />}
+      {icon === "spin" ? <CircleNotchIcon aria-hidden className="mt-0.5 shrink-0 animate-spin" /> : icon === "withdrawn" ? <ArrowUUpLeftIcon aria-hidden className="mt-0.5 shrink-0" /> : <AtIcon aria-hidden className="mt-0.5 shrink-0" />}
       <span className="min-w-0 break-words">{text}</span>
     </p>
   );
 }
 
-function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v: "github" | "events", event?: string) => void; onDismiss: (id: string) => void }) {
+/** Withdraw on a message whose work waits for a Task Runner, and the reason when the server refuses it (a Task Runner took the work first). */
+function Withdraw({ id, onWithdraw, end }: { id: string; onWithdraw: () => Promise<string | null>; end: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
+  const run = async () => {
+    setBusy(true);
+    setRefused(await onWithdraw());
+    setBusy(false);
+  };
+  return (
+    <div role="status" className={cn("mt-1 flex max-w-[85%] flex-wrap items-center gap-x-2 text-xs", end && "justify-end")}>
+      {busy ? <span className="flex items-center gap-1.5 text-ink/65"><CircleNotchIcon aria-hidden className="animate-spin" />{t("Withdrawing")}</span>
+        : <TextButton aria-describedby={id} onClick={() => void run()}>{t("Withdraw")}</TextButton>}
+      {refused && <span className="flex items-start gap-1.5 text-warn"><WarningCircleIcon aria-hidden className="mt-0.5 shrink-0" /><span className="min-w-0 break-words">{refused}</span></span>}
+    </div>
+  );
+}
+
+function ChatRow({ r, me, onShow, onDismiss, onWithdraw }: { r: Row; me: string; onShow: (v: "github" | "events", event?: string) => void; onDismiss: (id: string) => void; onWithdraw: (key: string) => Promise<string | null> }) {
   switch (r.k) {
     case "said": {
       const mine = r.e.actor === me;
@@ -198,10 +244,12 @@ function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v:
       return (
         <li className={cn("flex flex-col", mine ? "items-end" : "items-start")} data-note-to-me={toMe || undefined}>
           <Meta end={mine}><span className="font-medium text-ink/85">{r.e.actor ?? t("Someone")}</span>{viaWords(r.e.via) && <span>{viaWords(r.e.via)}</span>}<span>{clock(r.at)}</span></Meta>
-          <Bubble text={r.e.text} />
+          <Bubble id={`said-${r.id}`} text={r.e.text} dim={!!r.e.withdrawnBy} />
           {r.e.to ? <Aside icon="at" text={t("A note to {people}. It runs nothing.", { people: r.e.to.map((x) => `@${x}`).join(", ") })} />
             : r.e.waiting ? <Aside icon="spin" text={t("Waiting for a Task Runner")} />
             : r.e.reply && <Confirmation text={r.e.reply} />}
+          {r.e.withdrawnBy && <Aside icon="withdrawn" text={t("Withdrawn by {login}", { login: r.e.withdrawnBy })} />}
+          {r.e.withdrawable && r.e.key && <Withdraw id={`said-${r.id}`} end={mine} onWithdraw={() => onWithdraw(r.e.key!)} />}
         </li>
       );
     }

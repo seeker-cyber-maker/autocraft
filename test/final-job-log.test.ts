@@ -1,5 +1,5 @@
 // Finished jobs release their slot even when the last log copy fails; a later runner pass must still store that tail.
-// The log text and injected database errors are original test fixtures; the child runs the existing local test steps.
+// The log text and injected database errors are original test fixtures; real children and workers run local test steps.
 import assert from "node:assert/strict";
 import childProcess, { type SpawnOptions } from "node:child_process";
 import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
@@ -17,18 +17,20 @@ const { enqueue, getJob } = await import("../src/runner/jobs.ts");
 const { Runner } = await import("../src/runner/runner.ts");
 const { storedLogTail } = await import("../src/runner/job-log.ts");
 const { DB_LOST_EXIT } = await import("../src/runner/lifecycle.ts");
+const { saveSettings } = await import("../src/data/control/settings.ts");
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, pooled = false) {
   const dir = mkdtempSync(join(SCRATCH, "final-job-log-"));
   const dbFile = join(dir, "jobs.db");
   const db = await connectDb(dbFile);
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }));
   await putRepos(db, { name: "app" });
+  if (pooled) await saveSettings(db, [{ key: "runner_pool_steps", value: "test-echo,test-other" }], "test");
   const logs = join(dir, "logs");
   const lines: string[] = [];
   let onLog = (_line: string): void => {};
   const runner = new Runner({
-    db, dbTarget: dbFile, logs, maxJobs: 1, log: (line) => { lines.push(line); onLog(line); },
+    db, dbTarget: dbFile, logs, maxJobs: 1, workers: 1, log: (line) => { lines.push(line); onLog(line); },
     detect: async () => ({ proposals: [], logs: [] }),
   });
   t.after(async () => {
@@ -45,12 +47,18 @@ async function setup(t: TestContext) {
   };
 }
 
-test("a completed job's failed final log copy is retried with its unterminated tail and does not occupy a job slot", { timeout: 60_000 }, async (t) => {
-  const w = await setup(t);
+for (const pooled of [false, true]) test(`a completed ${pooled ? "pooled " : ""}job's failed final log copy is retried with its unterminated tail and does not occupy a job slot`, { timeout: 60_000 }, async (t) => {
+  const w = await setup(t, pooled);
   const first = await enqueue(w.db, "test-echo", { n: 7 }, "boss");
   const tail = "final result without a newline";
   let ended = false, refused = 0;
+  const starts: { pid: number | undefined; pooled: boolean }[] = [];
   w.onLog((line) => {
+    const started = /^job (\d+): started /.exec(line);
+    if (started) {
+      const proc = w.runner.running.get(Number(started[1]))?.proc;
+      if (proc) starts.push({ pid: proc.pid, pooled: proc.pooled });
+    }
     if (line === `job ${first.id}: done`) {
       ended = true;
       appendFileSync(w.path(first.id), tail);
@@ -76,6 +84,12 @@ test("a completed job's failed final log copy is retried with its unterminated t
   await w.runner.tick();
   await w.runner.idle();
   assert.equal((await getJob(w.db, second.id)).state, "done", "another job can use the released capacity");
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every((s) => s.pooled === pooled && s.pid !== undefined), "both jobs use the selected execution path");
+  if (pooled) {
+    assert.equal(starts[0]!.pid, starts[1]!.pid, "the same live worker accepts another job after the failed final copy");
+    assert.equal(w.runner.poolWorkers, 1);
+  }
   const copied = await w.text(first.id);
   assert.ok(copied.endsWith(tail), `a later pass must store the final partial line; got ${JSON.stringify(copied)}`);
   assert.equal(copied.split(tail).length - 1, 1);

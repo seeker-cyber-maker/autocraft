@@ -1,6 +1,8 @@
 // Sync bookkeeping: `sync_state`, runs, requests and repo failures (M02 mirror-b).
+// Every write here is a row write: single upserts, compare-and-sets and deletes of bookkeeping rows with no invariant across rows.
 // reads: control.tracked_repos
 import type { Db } from "../../db/index.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { COLUMNS } from "../../db/types.ts";
@@ -35,39 +37,39 @@ export async function saveSyncState(db: Db, patch: Partial<SyncState>): Promise<
   for (const n of names) if (!known.includes(n)) throw new Error(`sync_state has no column ${n}`);
   const q = queryDb(db);
   const values = { id: 1, ...Object.fromEntries(names.map((c) => [c, set[c]])) };
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 1, async () => {
     await q.run((q.k as any).insertInto("main.sync_state").values(values).onConflict((oc: any) => oc.column("id").doUpdateSet(kx.excluded(names))));
-  });
+  }));
 }
 
 /** Compare-and-set, forward only; false when the stored value is not older. */
 export async function advanceOrgHighWater(db: Db, t: string): Promise<boolean> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  return await retryRows(db, () => atomically(db, 1, async () => {
     const r = await q.run(q.k.insertInto("main.sync_state").values({ id: 1, org_high_water: t })
       .onConflict((oc) => oc.column("id").doUpdateSet(kx.excluded(["org_high_water"]))
         .where((eb) => eb.or([eb("main.sync_state.org_high_water", "is", null), eb("main.sync_state.org_high_water", "<", eb.ref("excluded.org_high_water"))]))));
     return r.changes > 0;
-  });
+  }));
 }
 
-/** Inserts a run, prunes runs older than two days and returns the id; one `db.write`. */
+/** Inserts a run, prunes runs older than two days and returns the id in one row write. */
 export async function startSyncRun(db: Db, startedAt: string): Promise<number> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  return await retryRows(db, () => atomically(db, 2, async () => {
     const row = await q.get(q.k.insertInto("sync_runs").values({ started_at: startedAt }).returning(kx.rowid("sync_runs").as("rowid")));
     await q.run(q.k.deleteFrom("sync_runs").where("started_at", "<", iso(Date.parse(startedAt) - TWO_DAYS_MS)));
     return Number(row!.rowid);
-  });
+  }));
 }
 
 /** Closes a run; only the given fields are written. */
 export async function finishSyncRun(db: Db, id: number, r: { endedAt: string; mode?: string; items?: number; error?: string | null }): Promise<void> {
   const q = queryDb(db);
   const set = { ended_at: r.endedAt, ...(r.mode !== undefined ? { mode: r.mode } : {}), ...(r.items !== undefined ? { items: r.items } : {}), ...(r.error !== undefined ? { error: r.error } : {}) };
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 1, async () => {
     await q.run(q.k.updateTable("sync_runs").set(set).where(kx.rowid("sync_runs"), "=", id));
-  });
+  }));
 }
 
 /** Recent runs, newest first. */
@@ -94,12 +96,12 @@ export async function queueSyncRequests(db: Db, rows: { repo: string; number: nu
     if (o.replace || !one.has(k)) one.set(k, { repo: r.repo, number: r.number, event: r.event, requested_at: r.requestedAt });
   }
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 2, async () => {
     for (const part of kx.batches([...one.values()])) {
       await q.run(q.k.insertInto("main.sync_requests").values(part)
         .onConflict((oc) => o.replace ? oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["event", "requested_at"])) : oc.columns(["repo", "number"]).doNothing()));
     }
-  });
+  }));
 }
 
 /** Oldest first. */
@@ -112,17 +114,20 @@ export async function loadSyncRequests(db: Db, limit: number): Promise<SyncReque
 export async function removeSyncRequests(db: Db, rows: { repo: string; number: number; requestedAt: string }[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.chunks(rows)) {
+  // Each request named with its time, so one queued again since stays: a row write.
+  const parts = kx.chunks(rows);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) {
       await q.run(q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number", "requested_at"], part.map((r) => [r.repo, r.number, r.requestedAt]), ["text", "bigint", "text"])));
     }
-  });
+  }));
 }
 
-/** Whether any request is queued. */
-export async function hasSyncRequests(db: Db): Promise<boolean> {
+/** Whether any request is queued, or with `of` one for that item. */
+export async function hasSyncRequests(db: Db, of?: { repo: string; number: number }): Promise<boolean> {
   const q = queryDb(db);
-  return (await q.get(q.k.selectFrom("main.sync_requests").select((eb) => eb.lit(1).as("one")).limit(1))) !== undefined;
+  return (await q.get(q.k.selectFrom("main.sync_requests").select((eb) => eb.lit(1).as("one"))
+    .$if(!!of, (b) => b.where("repo", "=", of!.repo).where("number", "=", of!.number)).limit(1))) !== undefined;
 }
 
 /**
@@ -149,9 +154,9 @@ export async function requestReadsAfter(db: Db, wants: { ref: RefKey; after: str
   if (ask.length) {
     const at = now.replace(/\.\d+Z$/, "Z");
     const rows = ask.map((ref) => ({ repo: ref.slice(0, ref.lastIndexOf("#")), number: Number(ref.slice(ref.lastIndexOf("#") + 1)), event: "issue_comment", requested_at: at }));
-    await db.write(async () => {
+    await retryRows(db, () => atomically(db, 2, async () => {
       for (const part of kx.batches(rows)) await q.run(q.k.insertInto("main.sync_requests").values(part).onConflict((oc) => oc.columns(["repo", "number"]).doNothing()));
-    });
+    }));
   }
   return { stale, asked: ask };
 }
@@ -161,7 +166,7 @@ export async function recordRepoFailures(db: Db, rows: RepoFailure[]): Promise<v
   if (!rows.length) return;
   const last = new Map(rows.map((r) => [r.repo, r]));
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 2, async () => {
     for (const part of kx.batches([...last.values()])) {
       await q.run(q.k.insertInto("main.sync_repo_errors").values(part.map((r) => ({ repo: r.repo, kind: r.kind, message: r.message, moved_to: r.movedTo, since: r.at, at: r.at })))
         .onConflict((oc) => oc.column("repo").doUpdateSet((eb) => ({
@@ -169,20 +174,20 @@ export async function recordRepoFailures(db: Db, rows: RepoFailure[]): Promise<v
           since: eb.case().when("main.sync_repo_errors.kind", "=", eb.ref("excluded.kind")).then(eb.ref("main.sync_repo_errors.since")).else(eb.ref("excluded.since")).end(),
         }))));
     }
-  });
+  }));
 }
 
 /** Deletes the failure rows of `repos`, only of the given kinds and only those recorded before `before`. */
 export async function clearRepoFailures(db: Db, repos: string[], o: { kinds?: string[]; before?: string } = {}): Promise<void> {
   if (!repos.length || (o.kinds && !o.kinds.length)) return;
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 2, async () => {
     for (const part of kx.chunks(repos)) {
       await q.run(q.k.deleteFrom("main.sync_repo_errors").where(kx.inList(db, "repo", part))
         .$if(!!o.kinds, (b) => b.where(kx.inList(db, "kind", o.kinds!)))
         .$if(!!o.before, (b) => b.where("at", "<", o.before!)));
     }
-  });
+  }));
 }
 
 /** Errors of tracked repos, oldest streak first. */
@@ -214,10 +219,10 @@ export async function loadRedeliveries(db: Db, guids: string[]): Promise<Map<str
   return out;
 }
 
-/** Records one more request for `guid` (`accepted`: GitHub took it, at `at`) and prunes rows not touched since `pruneBefore`; one `db.write`. */
+/** Records one more request for `guid` (`accepted`: GitHub took it, at `at`) and prunes rows not touched since `pruneBefore` in one row write. */
 export async function noteRedelivery(db: Db, guid: string, accepted: boolean, at: string, pruneBefore: string): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 2, async () => {
     await q.run(q.k.insertInto("main.webhook_redeliveries").values({ guid, asked: 1, asked_at: accepted ? at : null, updated_at: at })
       .onConflict((oc) => oc.column("guid").doUpdateSet((eb) => ({
         asked: eb("main.webhook_redeliveries.asked", "+", 1),
@@ -225,5 +230,5 @@ export async function noteRedelivery(db: Db, guid: string, accepted: boolean, at
         ...(accepted ? { asked_at: eb.ref("excluded.asked_at") } : {}),
       }))));
     await q.run(q.k.deleteFrom("main.webhook_redeliveries").where("updated_at", "<", pruneBefore));
-  });
+  }));
 }

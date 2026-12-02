@@ -1,5 +1,6 @@
 // The environment claim and launcher pass (package build-a).
 import type { Db } from "../../db/index.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { loadTrackedRepos } from "../control/index.ts";
@@ -99,7 +100,8 @@ export async function savePodRuns(db: Db, rows: { taskId: number; patch: PodRunP
     const k = cols.join(",");
     (groups.get(k) ?? groups.set(k, []).get(k)!).push({ taskId: r.taskId, patch: r.patch as Record<string, unknown> });
   }
-  return await db.write(async () => {
+  // Values computed before the write, set on the tasks' own rows: a row write.
+  return await retryRows(db, () => atomically(db, groups.size, async () => {
     let changed = 0;
     for (const [k, group] of groups) {
       const cols = k.split(",");
@@ -108,7 +110,7 @@ export async function savePodRuns(db: Db, rows: { taskId: number; patch: PodRunP
       else changed += await kx.updateFrom(db, "build_pod_runs", ["task_id"], group.map((g) => ({ task_id: g.taskId, ...g.patch }) as unknown as Record<string, never>), cols);
     }
     return changed;
-  });
+  }));
 }
 
 /** Deletes the pod runs of tasks; returns how many. 1 statement. */

@@ -17,9 +17,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
 import { envSettings, hashKey, newPodKey, type EnvHealth } from "./envs.ts";
-import { computeCapacity, feedbackCapacity, overQuota, quotaHard, quotaRoom, toCapNode, type Capacity, type CapNode, type Res } from "./capacity.ts";
+import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, type Capacity, type CapNode, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KubeApi } from "./kube-api.ts";
+import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
 import { decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
@@ -29,19 +30,20 @@ import { WarmPlacer } from "./warm-place.ts";
 import { CacheReporter } from "./caches.ts";
 import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
-  ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
-  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
-  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, type PodCtx, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
+  ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
+  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
+  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, type PodCtx, planCpu, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
-import { appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
+import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
+import { atomically, retryRows } from "../db/rows.ts";
 
 export const PASS_MS = 5000;
 /** Beyond a deadline Kubernetes should have enforced, the runner gives up on the pod itself. */
@@ -98,10 +100,15 @@ type CapView = {
   tooLarge: (r: Res) => { text: string; by: "nodes" | "quota" } | null;
   /** The most allocatable memory of any node of the arch, or null with none. */
   nodeMaxMem: number | null;
+  /** Every environment's build runs per node, counting those placed this pass (placeOrder). */
+  runs: Map<string, number>;
+  /** Each node's CPU use in millicores from the metrics API, or null when it cannot be read. */
+  cpuUse: Map<string, number> | null;
 } | { error: string };
 /** Reads made once per pass: the nodes, each namespace's quota, and the capacity views built from them. */
 class PassReads {
   nodes: Promise<CapNode[]> | null = null;
+  cpuUse: Promise<Map<string, number> | null> | null = null;
   quotas = new Map<string, Promise<KResourceQuota[]>>();
   views = new Map<string, Promise<CapView>>();
 }
@@ -119,6 +126,8 @@ export class LauncherState {
   unknownSince = new Map<string, number>();
   /** Runs whose next pod the quota refused, with the health text shown while they wait for the retry. */
   quotaWait = new Map<number, string>();
+  /** Why the nodes' CPU use could not be read, logged when it changes (readView). */
+  cpuUseError: string | null = null;
   /** Warm store volumes (`namespace/name`) found missing, so the launcher says so once (warmVolumeThere). */
   warmVolumeMissing = new Set<string>();
 }
@@ -137,6 +146,12 @@ const keptOf = (s: string | null): Kept | null => {
   const r = parsePrepared(JSON.stringify({ ...o, ok: true }));
   return r.ok ? { ...r.prepared, image: o.image } : null;
 };
+/**
+ * The AutoCraft image of the run's pods: the one fixed when its first pod was created, so a deploy that moves the runner's own
+ * image mid-task neither mixes versions within a task nor makes a later stage pull a new image. Runs of before it take the
+ * environment's current one.
+ */
+const runImage = (c: { image: string | null }, run: Run): string => run.image ?? c.image!;
 const minutes = (ms: number) => `${Math.max(1, Math.round(ms / 60_000))} min`;
 const statusOf = (pod: KPod, name: string): ContainerStatus | undefined =>
   [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].find((c) => c.name === name);
@@ -248,7 +263,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     const unschedulable = cluster ? ctx.pods.find((p) => live.has(p.metadata.name) && feedbackCapacity(null, p).stop) : undefined;
     let active = current.length;
     // Read before claiming, outside its write transaction, and only when a task waits.
-    const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, ["rust-stable"]) } : undefined;
+    const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
     const inputs = !unschedulable && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
     const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes"]);
     ctx.inputs = inputs;
@@ -258,7 +273,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       // No task was queued at the read: one queued since waits for the next pass's read.
       if (!view) return "stop";
       if ("error" in view) return "fit";
-      const { res } = await requestOf(ctx, t.repo, t.step);
+      const { res } = await requestOf(ctx, t.repo, t.step, t.requires, t.plan);
       const large = view.tooLarge(res);
       if (large) {
         const text = `${large.text}; lower the repository's size with \`tasks sizes\``;
@@ -284,7 +299,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       if (!pick) break;
       const key = newPodKey(pick.id);
       const claimed = await claimRun(db, {
-        envId: env.id, taskId: pick.id, keyHash: hashKey(key), pvc: `acb-${pick.id}-${randomBytes(3).toString("hex")}`, stage: STAGE_TASK, at: new Date(now()).toISOString(),
+        envId: env.id, taskId: pick.id, keyHash: hashKey(key), pvc: `acb-${pick.id}-${randomBytes(3).toString("hex")}`, stage: STAGE_TASK, at: new Date(now()).toISOString(), image,
         ...(pick.head ? { heads: { head: pick.head, base: pick.base ?? null, plan: pick.plan } } : {}),
       });
       // Another process claimed it first.
@@ -382,19 +397,21 @@ const quotaRefused = (e: unknown): boolean => e instanceof KubeError && e.status
 const sizingOf = async (c: EnvCtx, repo: string) => c.inputs?.sizings.get(repo) ?? await repoSizing(c.d.db, repo);
 
 /**
- * The repository's step memory and what one of its runs reserves on its node (pods.ts taskRequest), with an in-memory warm
- * target: a producer's, or a consumer's sized from the key's last published version (decideWarm checks the node's version
- * against what was reserved).
+ * The repository's step memory and what one of its runs reserves on its node (pods.ts taskRequest): its largest step's CPU
+ * request (planCpu) and its memory, with an in-memory warm target: a producer's, or a consumer's sized from the key's last
+ * published version (decideWarm checks the node's version against what was reserved).
  */
-async function requestOf(c: EnvCtx, repo: string, step: string): Promise<{ res: Res; memory: StepMemory }> {
+async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires, plan: readonly TaskStep[]): Promise<{ res: Res; memory: StepMemory }> {
   const sizing = await sizingOf(c, repo);
   const memory = memoryOf(sizing, c.s);
   const key = warmKeyOf(repo);
   let extra = 0;
   if (step === WARM_STEP && c.s.warmWriter) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes, volume: sizing.reflink }) ?? 0;
   else if (step !== WARM_STEP && !c.s.warmWriter && sizing.warmTarget === "tmpfs") extra = warmCopyMemory(sizing.warmBytes) ?? 0;
-  const lim = taskLimits(c.s, memory, extra);
-  return { res: { ...toRes(taskRequest(c.s, memory, extra)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
+  // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
+  const postgres = !!requires.services?.includes("postgres");
+  const lim = taskLimits(c.s, memory, extra, postgres);
+  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, sizing.cpu, plan))), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
 }
 
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
@@ -418,17 +435,19 @@ async function readView(c: EnvCtx): Promise<CapView> {
       q = api.getQuota(ns);
       reads.quotas.set(ns, q);
     }
-    const [nodes, quotas] = await Promise.all([reads.nodes, q]);
+    reads.cpuUse ??= nodeCpuUse(c);
+    const [nodes, quotas, cpuUse] = await Promise.all([reads.nodes, q, reads.cpuUse]);
     const quota = quotaRoom(quotas), hard = quotaHard(quotas);
     const reserve: Res = { cpu: Math.round(quantity(c.s.nodeReserveCpu) * 1000) || 0, mem: Math.round(quantity(c.s.nodeReserveMemory)) || 0 };
     const archLabel = ARCH_LABEL[c.s.arch];
     // Every environment's runs reserve on the nodes they were placed on, whatever their namespace.
-    const reservations = new Map<string, Res>();
+    const reservations = new Map<string, Res>(), runs = new Map<string, number>();
     for (const r of (await loadEnvPass(c.d.db, "kubernetes")).reservations) {
       const u = reservations.get(r.node) ?? { cpu: 0, mem: 0 };
       u.cpu += r.cpuM;
       u.mem += r.memBytes;
       reservations.set(r.node, u);
+      runs.set(r.node, (runs.get(r.node) ?? 0) + 1);
     }
     // Other pods are not visible to the runner (capacity.ts): only our own reservations are taken off.
     const cap = computeCapacity({ nodes, pods: [], quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });
@@ -443,9 +462,26 @@ async function readView(c: EnvCtx): Promise<CapView> {
       if (room.length && !room.some((n) => n.cpu >= r.cpu && n.mem >= r.mem)) return { text: `${need(r)}, more than any build node offers`, by: "nodes" };
       return null;
     };
-    return { cap, tooLarge, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null };
+    return { cap, tooLarge, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null, runs, cpuUse };
   } catch (e) {
     return { error: (e as Error).message };
+  }
+}
+
+/** The nodes' CPU use from the metrics API, or null when there is no such read or it fails (logged when the reason changes). */
+async function nodeCpuUse(c: EnvCtx): Promise<Map<string, number> | null> {
+  const read = c.d.capacity?.nodeCpuUse;
+  if (!read) return null;
+  try {
+    const use = await read.call(c.d.capacity);
+    if (c.state.cpuUseError !== null) c.d.log("pod launcher: the nodes' CPU use can be read again; placement prefers the least busy node");
+    c.state.cpuUseError = null;
+    return use;
+  } catch (e) {
+    const why = (e as Error).message;
+    if (c.state.cpuUseError !== why) c.d.log(`pod launcher: the nodes' CPU use cannot be read (${why}); placement goes by build runs per node and free room`);
+    c.state.cpuUseError = why;
+    return null;
   }
 }
 
@@ -498,19 +534,17 @@ async function warmTargetOf(c: EnvCtx, t: TaskRow) {
 }
 
 /**
- * Places a run under cluster capacity: picks its node (warm nodes first, then the most free room now; with `avoid`, any
- * other node that fits before it) and records node and reservation. Without a view the node is left to the scheduler
- * and learnt from the pod.
+ * Places a run under cluster capacity: picks its node in placeOrder (warm nodes first unless they hold more build runs than
+ * the others, then fewer build runs, less CPU in use, more free room; with `avoid`, any other node that fits before it) and
+ * records node and reservation. Without a view the node is left to the scheduler, whose choice the task pod's preference
+ * keeps away from heavy step pods (pods.ts AWAY_FROM_HEAVY), and learnt from the pod.
  */
 async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoid?: string | null): Promise<void> {
-  const { res } = await requestOf(c, t.repo, t.step);
+  const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
   let node: string | null = null;
   if (view && !("error" in view)) {
-    const warm = warmNodes(c, t).filter((n) => n !== avoid);
-    const others = avoid
-      ? [...view.cap.nodes].sort((a, b) => b.free.cpu - a.free.cpu || b.free.mem - a.free.mem).map((n) => n.name).filter((n) => n !== avoid && !warm.includes(n))
-      : [];
-    node = view.cap.take(res, [...warm, ...others]);
+    node = view.cap.take(res, placeOrder(view.cap.nodes, warmNodes(c, t), view.runs, view.cpuUse, avoid));
+    if (node) view.runs.set(node, (view.runs.get(node) ?? 0) + 1);
   }
   Object.assign(run, { node, reserved_cpu_m: res.cpu, reserved_mem_bytes: res.mem });
   await patchRun(c.d.db, run.task_id, { node, reserved_cpu_m: res.cpu, reserved_mem_bytes: res.mem });
@@ -527,7 +561,7 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
     const t = (await taskOf(db, taskId))!;
     await place(c, run, t, c.cluster ? view : null);
     await c.api!.createPvc(c.s.namespace, pvcSpec(c.s, c.env.id, taskId, pvc));
-    await createPod(c, run, STAGE_TASK, (ctx) => taskPod(ctx, c.image!, key));
+    await createPod(c, run, STAGE_TASK, (ctx) => taskPod(ctx, runImage(c, run), key));
     c.d.log(`pod launcher: task ${taskId} started on ${c.env.id}${run.node ? ` (node ${run.node})` : ""}`);
     return null;
   } catch (e) {
@@ -541,11 +575,11 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
 }
 
 /** Records the stage's pod on the run, then creates it on the run's node; throws when the create fails. */
-async function createPod(c: EnvCtx, run: Run, stage: number, spec: (ctx: PodCtx) => object, deadlineSec = APP_POD_SEC, memory?: StepMemory): Promise<void> {
+async function createPod(c: EnvCtx, run: Run, stage: number, spec: (ctx: PodCtx) => object, deadlineSec = APP_POD_SEC, memory?: StepMemory, cpu?: StepCpu): Promise<void> {
   const now = c.now();
   const left = c.s.deadlineSec - (now - Date.parse(run.started_at)) / 1000;
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
-  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, node: run.node };
+  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node };
   const at = new Date(now).toISOString();
   await patchRun(c.d.db, run.task_id, { stage, pod: name, pod_created_at: at });
   Object.assign(run, { stage, pod: name, pod_created_at: at });
@@ -610,7 +644,8 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       }
       took = takeLog(text, pos, true);
     }
-    const done = await db.write(async () => {
+    // The task's log rows and its pod run's row only: a row write, so a log read never waits for the writer lock.
+    const wrote = await retryRows(db, () => atomically(db, 4, async () => {
       // A quarter of the chunk cap in characters stays under it in bytes.
       const pieces: string[] = [];
       for (let i = 0; i < took.text.length; i += MAX_CHUNK_BYTES / 4) pieces.push(took.text.slice(i, i + MAX_CHUNK_BYTES / 4));
@@ -619,12 +654,13 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       // Positions are kept only for the run's current pod.
       const kept = Object.fromEntries(Object.entries(positions).filter(([k]) => k !== id && k.startsWith(`${run.pod}/`)));
       if (!finished && took.pos) kept[id] = took.pos;
-      run.log_positions = JSON.stringify(kept);
-      if (finished) run.logged = JSON.stringify([...json<string[]>(run.logged, []), id]);
-      await patchRun(db, run.task_id, { logged: run.logged, log_positions: run.log_positions });
-      return finished;
-    });
-    if (done || live) return;
+      const patch = { log_positions: JSON.stringify(kept), logged: finished ? JSON.stringify([...json<string[]>(run.logged, []), id]) : run.logged };
+      await patchRun(db, run.task_id, patch);
+      return { finished, patch };
+    }));
+    run.log_positions = wrote.patch.log_positions;
+    run.logged = wrote.patch.logged;
+    if (wrote.finished || live) return;
   }
 }
 
@@ -752,6 +788,7 @@ function disruptionText(pod: KPod): string {
  */
 async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why: string): Promise<void> {
   const { db } = c.d;
+  if (pod) await recordPodPhases(db, { kind: "build", refId: run.task_id, stage: run.stage, pod: pod.metadata.name, podCreatedAt: run.pod_created_at ?? run.started_at, phases: podPhases(pod) }, c.d.log);
   if (!disruptionPolicy(run.disruptions).recreate) return lose(c, run, `The cluster took this task's build pods away ${MAX_DISRUPTIONS + 1} times; the last: ${why}`.slice(0, 300));
   c.d.log(`pod launcher: task ${run.task_id}: stage ${run.stage} pod taken away (${why}); running it again`);
   if (pod && statusOf(pod, WARM_GC_CONTAINER)) await releaseGc(db, c.now());
@@ -771,8 +808,9 @@ async function replace(c: EnvCtx, run: Run, t: TaskRow, why: string): Promise<vo
   const view = c.cluster ? await capacityView(c) : null;
   // The view counts this run's reservation and its pod's quota share; both go with the deleted pod.
   if (view && !("error" in view)) {
-    const { res } = await requestOf(c, t.repo, t.step);
+    const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
     view.cap.release({ ...res, cpu: run.reserved_cpu_m ?? res.cpu, mem: run.reserved_mem_bytes ?? res.mem }, avoid);
+    if (avoid && view.runs.has(avoid)) view.runs.set(avoid, Math.max(0, view.runs.get(avoid)! - 1));
   }
   const replaces = run.replaces + 1;
   await patchRun(c.d.db, run.task_id, { replaces });
@@ -783,6 +821,7 @@ async function replace(c: EnvCtx, run: Run, t: TaskRow, why: string): Promise<vo
 
 async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<void> {
   const { db } = c.d;
+  await recordPodPhases(db, { kind: "build", refId: run.task_id, stage: run.stage, pod: pod.metadata.name, podCreatedAt: run.pod_created_at ?? run.started_at, phases: podPhases(pod) }, c.d.log);
   const plan = json<TaskStep[]>(t.plan, []);
   const groups = groupsOf(plan);
   const up = uploadStage(plan);
@@ -814,7 +853,7 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
     const results = json<TaskResult[]>(run.results, []);
     let failed: string | null = null;
     let ran = run.ran;
-    for (const [name, fallback] of [[DISK_CONTAINER, "the task's volume is over its size"], [MIRROR_WAIT_CONTAINER, "the crate mirror is not reachable"], [PACKAGES_CONTAINER, "the toolchain image lacks packages the CI gate installs"], [TOOLCHAIN_ID_CONTAINER, "the toolchain image could not report its rustc"], [WARM_RESTORE_CONTAINER, "the warm restore failed"], [WARM_COPY_CONTAINER, "the warm copy failed"]] as const) {
+    for (const [name, fallback] of [[DISK_CONTAINER, "the task's volume is over its size"], [MIRROR_WAIT_CONTAINER, "the crate mirror is not reachable"], [POSTGRES_WAIT_CONTAINER, "the Postgres service did not start"], [PACKAGES_CONTAINER, "the toolchain image lacks packages the CI gate installs"], [TOOLCHAIN_ID_CONTAINER, "the toolchain image could not report its rustc"], [WARM_RESTORE_CONTAINER, "the warm restore failed"], [WARM_COPY_CONTAINER, "the warm copy failed"]] as const) {
       const term = statusOf(pod, name)?.state?.terminated;
       if (!term || failed) continue;
       // The restore's and the copy's output say which version the build starts from, or why it starts cold.
@@ -826,6 +865,8 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
       if (probe && node) await saveWarmReflink(db, node, probe[1] === "true");
       if (term.exitCode !== 0) {
         if (!warmLog) await podLog(c, run, name, "environment");
+        // Why the server did not come up is in its own output.
+        if (name === POSTGRES_WAIT_CONTAINER) await podLog(c, run, POSTGRES_CONTAINER, "environment");
         failed = (name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback;
       }
     }
@@ -844,7 +885,8 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
       const oomKilled = term?.reason === "OOMKilled";
       const spec = [...(pod.spec?.initContainers ?? []), ...(pod.spec?.containers ?? [])].find((x) => x.name === stepContainer(i));
       const peak = stepPeak(term?.message, quantity(spec?.resources?.limits?.memory ?? c.s.maxPodMemory));
-      results.push({ step: step.name, exitCode: timedOut ? null : term!.exitCode, durationMs, timedOut, ...(peak ? { peakMemBytes: peak } : {}), ...(oomKilled ? { oomKilled } : {}) });
+      const cpuMs = stepCpuMs(term?.message, quantity(spec?.resources?.limits?.cpu ?? c.s.cpuLimit), durationMs);
+      results.push({ step: step.name, exitCode: timedOut ? null : term!.exitCode, durationMs, timedOut, ...(peak ? { peakMemBytes: peak } : {}), ...(cpuMs ? { cpuMs } : {}), ...(oomKilled ? { oomKilled } : {}) });
       ran = Math.max(ran, i + 1);
       if (timedOut) failed = `${step.name} timed out`;
       else if (oomKilled) {
@@ -920,19 +962,20 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
   let spec: (ctx: PodCtx) => object;
   let deadline: number | undefined;
   let memory: StepMemory | undefined;
+  let cpu: StepCpu | undefined;
   let gcTaken = false;
   if (stage === STAGE_TASK) {
     // Recreated after a disruption or a replace: the task pod reads its task with a new key.
     const key = newPodKey(run.task_id);
     await patchRun(db, run.task_id, { key_hash: hashKey(key) });
-    spec = (ctx) => taskPod(ctx, c.image!, key);
+    spec = (ctx) => taskPod(ctx, runImage(c, run), key);
   } else if (stage === STAGE_SOURCE) {
     // The source pod lists what changed since the version the node holds now; a later version means touching every file. A
     // warm producer restores the store's newest version, which the newest one any node holds names (the restore checks it).
     const commit = t.step === WARM_STEP
       ? c.state.warm?.warmNodesFor(warmKeyOf(t.repo))[0]?.commit ?? null
       : (await warmTargetOf(c, t)) !== "none" ? nodeWarm(c, t.repo, run.node)?.commit ?? null : null;
-    spec = (ctx) => sourcePod(ctx, c.image!, commit);
+    spec = (ctx) => sourcePod(ctx, runImage(c, run), commit);
   }
   else if (stage >= FIRST_GROUP && stage < FIRST_GROUP + groups.length) {
     const index = stage - FIRST_GROUP;
@@ -940,6 +983,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     const kept = keptOf(run.prepared);
     if (!kept) return lose(c, run, "The build pod run lost its source report");
     if (g.network === "mirror" && !c.s.crateMirror) return finish(c, run, run.failed ?? "a step needs the crate mirror, and this environment has none");
+    if (g.steps.some((i) => plan[i]!.postgres) && !c.s.postgresImage) return finish(c, run, run.failed ?? "a step needs a Postgres service, and this environment has no postgres image");
     let warm: WarmPod | undefined;
     gcTaken = false;
     if (t.step === WARM_STEP && index === groups.length - 1) {
@@ -953,6 +997,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
       };
     }
     memory = await repoMemory(db, t.repo, c.s);
+    cpu = (await sizingOf(c, t.repo)).cpu;
     let use: WarmUse | undefined;
     // A network group before an offline group (the dependency fetch) copies CARGO_HOME from the version that group would
     // start from, so the fetch downloads only what it lacks; a warm producer's fetch starts empty, as its publish carries it.
@@ -973,14 +1018,14 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     }
     // The steps' limits, a minute each to copy the source, and two minutes to start the pod and measure its volume.
     deadline = g.steps.reduce((n, i) => n + stepCap(c.s, plan[i]!) + 60, 120) + (warm ? WARM_PHASES_SEC : 0) + (use ? WARM_COPY_SEC : 0);
-    spec = (ctx) => stepPod(ctx, kept.image, c.image!, plan, g, kept, index === 0, t.repo, warm, use);
+    spec = (ctx) => stepPod(ctx, kept.image, runImage(c, run), plan, g, kept, index === 0, t.repo, warm, use);
   } else if (stage === uploadStage(plan)) {
     const key = newPodKey(run.task_id);
     await patchRun(db, run.task_id, { key_hash: hashKey(key) });
-    spec = (ctx) => uploadPod(ctx, c.image!, key, run.ran);
+    spec = (ctx) => uploadPod(ctx, runImage(c, run), key, run.ran);
   } else return lose(c, run, `The build pod run is at an unknown stage ${stage}`);
   try {
-    await createPod(c, run, stage, spec, deadline, memory);
+    await createPod(c, run, stage, spec, deadline, memory, cpu);
     c.state.quotaWait.delete(run.task_id);
     await patchRun(db, run.task_id, { create_tries: 0, failing_since: null, retry_at: null });
   } catch (e) {

@@ -1,11 +1,11 @@
-// Checks and diff facts (M01 mirror-a).
+// Checks, review gates and diff facts (M01 mirror-a).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { KeySource } from "../keys.ts";
 import { keepKnownMergeableExpr } from "./fragments.ts";
 import { joinKeys, keyChunks, refKey, splitKey, type AnyQ } from "./shared.ts";
-import type { DiffFactsKey, DiffFactsRow, PrChecksRow, PrChecksView, RefKey, RepoCiSignals } from "./types.ts";
+import type { DiffFactsKey, DiffFactsRow, Gate, GateRead, PrChecksRow, PrChecksView, RefKey, RepoCiSignals } from "./types.ts";
 
 const CHECK_COLUMNS = kx.cols("pr_checks", "pc");
 
@@ -179,4 +179,46 @@ export async function removeDiffFacts(db: Db, heads: DiffFactsKey[]): Promise<vo
   if (!heads.length) return;
   const q = queryDb(db);
   await db.write(async () => { for (const c of kx.chunks(heads)) await q.run(q.k.deleteFrom("diff_facts").where(headIn(db, "diff_facts", c))); });
+}
+
+/** The stored readings of each PR's writer reviews (src/merge/changes-requested.ts), from the mirror's sync or a live read. */
+export async function loadGates(db: Db, keys: KeySource): Promise<Map<RefKey, Gate>> {
+  const q = queryDb(db);
+  const out = new Map<RefKey, Gate>();
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all((joinKeys(db, q.k.selectFrom("review_gates as g"), k, "g") as AnyQ).select(GATE_COLUMNS.map((c) => `g.${c}`) as never), { label: "mirror.loadGates" })));
+  for (const rows of parts) for (const r of rows as Gate[]) out.set(refKey(r.repo, r.number), r);
+  return out;
+}
+const GATE_COLUMNS = ["repo", "number", "blocked", "by_login", "reviews", "read_at", "failures", "failed_at"] as const;
+
+/**
+ * Stores readings of PRs' writer reviews. A reading older than the stored one leaves it as it is; a newer one replaces it and
+ * resets the failed reads. A newer reading of the same opinions with no failed reads to reset writes nothing.
+ */
+export async function saveGates(db: Db, rows: GateRead[]): Promise<void> {
+  const last = [...new Map(rows.map((r) => [refKey(r.repo, r.number), r])).values()];
+  if (!last.length) return;
+  const q = queryDb(db);
+  await db.write(async () => {
+    for (const part of kx.batches(last)) {
+      await q.run(q.k.insertInto("review_gates").values(part.map((r) => ({ repo: r.repo, number: r.number, blocked: r.blocked, by_login: r.by_login, reviews: r.reviews, read_at: r.read_at, failures: 0, failed_at: null })))
+        .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["blocked", "by_login", "reviews", "read_at", "failures", "failed_at"]))
+          .where((eb) => eb.and([
+            eb.or([eb("review_gates.read_at", "is", null), eb("review_gates.read_at", "<=", eb.ref("excluded.read_at"))]),
+            // Unchanged opinions with no failed reads to reset leave the row (and its read time) as it is.
+            eb.or([eb("review_gates.reviews", "is", null), eb("review_gates.reviews", "<>", eb.ref("excluded.reviews")), eb("review_gates.failures", ">", 0), eb("review_gates.failed_at", "is not", null)]),
+          ]))));
+    }
+  });
+}
+
+/** Counts a failed live read of the PR's reviews at `at`; returns the failed reads in a row. */
+export async function markGateFailures(db: Db, repo: string, number: number, at: string): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    await q.run(q.k.insertInto("review_gates").values({ repo, number, failures: 1, failed_at: at })
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({ failures: eb("review_gates.failures", "+", 1), failed_at: eb.ref("excluded.failed_at") }))));
+    const r = await q.get(q.k.selectFrom("review_gates").select("failures").where("repo", "=", repo).where("number", "=", number));
+    return Number(r?.failures ?? 1);
+  });
 }

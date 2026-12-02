@@ -11,6 +11,7 @@ import { ResizeHandle } from "../../../ui/atoms/ResizeHandle";
 import { cn } from "../../../ui/cn";
 import { itemPath } from "../../../lib/links";
 import { useShortcutHelp } from "../../../shell/keyboard";
+import { LayoutBoundary } from "../../../shell/LayoutBoundary";
 import { layoutStorage } from "../../../shell/layoutStorage";
 import { useIsPhone, useWidth } from "../../../shell/useMedia";
 import { ItemPane } from "./ItemPane";
@@ -54,24 +55,30 @@ export function ItemsV2View({ user }: ViewProps) {
   };
   const full = () => { if (open) nav(itemPath(open.repo, open.number)); };
   // One group whose list panel stays mounted when an item opens or closes, so the list keeps its scroll, pages and ticks.
+  // The list panel's constraints never change: the library re-fits a panel whose constraints change in the same commit that
+  // registers the item panel, while its layout still has one entry, and that asserts ("Previous layout not found").
   return (
     <>
       <p className="sr-only" aria-live="polite">{open ? t("Showing {item}", { item: `${open.repo}#${open.number}` }) : ""}</p>
-      <PanelGroup direction="horizontal" autoSaveId="items:split" storage={storage} className="h-full">
-        <Panel id="list" order={0} defaultSize={open ? 34 : 100} minSize={open ? 22 : 100} maxSize={open ? 60 : 100}>
-          <div ref={listRef} className={cn("h-full", !open && "mx-auto max-w-4xl border-x border-line")}>
-            <ItemsList open={open} compact={listWidth > 0 && listWidth < NARROW_LIST} hrefOf={hrefOf} onMove={(k) => nav(splitHref(k), { replace: true })} onFull={full} onClose={close} />
-          </div>
-        </Panel>
-        {open && (
-          <>
-            <ResizeHandle label={t("Resize the item list")} />
-            <Panel id="item" order={1} defaultSize={66} minSize={40}>
-              <ItemPane key={openKey(open)} item={open} mode="split" fullHref={itemPath(open.repo, open.number)} listHref={closeHref} onClose={close} />
-            </Panel>
-          </>
+      <LayoutBoundary autoSaveId="items:split" storage={storage}>
+        {(gen) => (
+        <PanelGroup key={gen} direction="horizontal" autoSaveId="items:split" storage={storage} className="h-full">
+          <Panel id="list" order={0} defaultSize={open ? 34 : 100} minSize={22}>
+            <div ref={listRef} className={cn("h-full", !open && "mx-auto max-w-4xl border-x border-line")}>
+              <ItemsList open={open} compact={listWidth > 0 && listWidth < NARROW_LIST} hrefOf={hrefOf} onMove={(k) => nav(splitHref(k), { replace: true })} onFull={full} onClose={close} />
+            </div>
+          </Panel>
+          {open && (
+            <>
+              <ResizeHandle label={t("Resize the item list")} />
+              <Panel id="item" order={1} defaultSize={66} minSize={40}>
+                <ItemPane key={openKey(open)} item={open} mode="split" fullHref={itemPath(open.repo, open.number)} listHref={closeHref} onClose={close} />
+              </Panel>
+            </>
+          )}
+        </PanelGroup>
         )}
-      </PanelGroup>
+      </LayoutBoundary>
     </>
   );
 }

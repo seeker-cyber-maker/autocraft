@@ -1,10 +1,13 @@
 // Reads and writes of item_sessions (design 8.1; takes over fix_sessions), and the few task and run columns the session
-// itself sets: which session a task ran in, and the call and workspace of a run. T1.5.
+// itself sets: which session a task ran in, and the call and workspace of a run. T1.5. Each write here is one statement on one row
+// (a compare-and-set, an insert the unique index guards), run as a row write (src/db/rows.ts): it takes no writer lock, so the
+// session's turns, a park and a resume never wait for the writes of other items.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, Outcome, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
+import type { ItemSession, Outcome, PassRecord, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 
 type Raw = Record<string, any>;
 const str = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
@@ -30,10 +33,10 @@ export async function liveSession(db: Db, item: ItemKey, form: SessionForm): Pro
 /** Inserts a live session; the unique index refuses a second live pushing session for the item. 1 statement. */
 export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" | "turns" | "cost" | "endedAt">): Promise<ItemSession> {
   const q = queryDb(db);
-  const r = await db.write(async () => await q.get(q.k.insertInto("main.item_sessions").values({
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.insertInto("main.item_sessions").values({
     repo: s.item.repo, number: s.item.number, form: s.form, workspace_id: s.workspaceId, head: s.head, last_call_id: s.lastCallId,
     state: "live", turns: 0, cost: 0, started_at: s.startedAt, ended_at: null,
-  }).returningAll()));
+  }).returningAll())));
   if (!r) throw new Error(`item session of ${s.item.repo}#${s.item.number} not inserted`);
   return sessionOf(r);
 }
@@ -41,21 +44,21 @@ export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" 
 /** Moves a live session on; false when it was not live. 1 statement. */
 export async function updateSession(db: Db, id: number, patch: { workspaceId?: string | null; head?: string | null; lastCallId?: string | null; addTurns?: number; addCost?: number }): Promise<boolean> {
   const q = queryDb(db);
-  const r = await db.write(async () => await q.get(q.k.updateTable("main.item_sessions").set((eb) => ({
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set((eb) => ({
     ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
     ...(patch.head !== undefined && { head: patch.head }),
     ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
     turns: eb("turns", "+", patch.addTurns ?? 0),
     cost: eb("cost", "+", patch.addCost ?? 0),
-  })).where("id", "=", id).where("state", "=", "live").returning("id")));
+  })).where("id", "=", id).where("state", "=", "live").returning("id"))));
   return !!r;
 }
 
 /** Ends a live session once; false when it had ended. 1 statement. */
 export async function endSessionRow(db: Db, id: number, at: string): Promise<boolean> {
   const q = queryDb(db);
-  const r = await db.write(async () => await q.get(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
-    .where("id", "=", id).where("state", "=", "live").returning("id")));
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
+    .where("id", "=", id).where("state", "=", "live").returning("id"))));
   return !!r;
 }
 
@@ -76,21 +79,45 @@ export async function liveSessions(db: Db): Promise<ItemSession[]> {
 /** Records the session a task runs in (tasks.session_id). 1 statement. */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId)));
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId))));
 }
 
-/** Records the workspace and the latest model call of a live run, and adds a turn's cost (`addCostUnreported`: turns that reported none). 1 statement. */
-export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number }): Promise<void> {
-  if (p.callId === undefined && p.workspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts) return;
+/** Records the workspace and the latest model call of a live run (its first in first_call_id), and adds a turn's cost (`addCostUnreported`: turns that reported none). 1 statement. */
+export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number }): Promise<void> {
+  if (p.callId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts) return;
   const q = queryDb(db);
-  await db.write(async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
+    ...(p.callId != null && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
     ...(p.workspaceId !== undefined && { workspace_id: p.workspaceId }),
+    ...(p.requestedWorkspaceId !== undefined && { requested_workspace_id: p.requestedWorkspaceId }),
     ...(p.addTurns && { turns: eb("turns", "+", p.addTurns) }),
     ...(p.addCost && { cost: eb("cost", "+", p.addCost) }),
     ...(p.addCostUnreported && { cost_unreported: eb("cost_unreported", "+", p.addCostUnreported) }),
     ...(p.addLoginCuts && { login_cuts: eb("login_cuts", "+", p.addLoginCuts) }),
-  })).where("id", "=", runId).where("ended_at", "is", null)));
+  })).where("id", "=", runId).where("ended_at", "is", null))));
+}
+
+/**
+ * A task job that did not run the open run before takes it over from a job that ended (src/runner/core-steps.ts taskStep): counts
+ * that job's end on the run. False, counting nothing, when `max` jobs have ended on it already or it ended. 1 statement.
+ */
+export async function takeOverRun(db: Db, runId: number, max: number): Promise<boolean> {
+  const q = queryDb(db);
+  return !!(await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.task_runs").set((eb) => ({ job_ends: eb("job_ends", "+", 1) }))
+    .where("id", "=", runId).where("ended_at", "is", null).where("job_ends", "<", max).returning("id")))));
+}
+
+/** A run's passes record (task_runs.pass_record), null when it has none. 1 statement. */
+export async function loadPassRecord(db: Db, runId: number): Promise<PassRecord | null> {
+  const q = queryDb(db);
+  return parse<PassRecord>((await q.get(q.k.selectFrom("main.task_runs").select("pass_record").where("id", "=", runId)))?.pass_record);
+}
+
+/** Replaces a live run's passes record (null clears it). 1 statement. */
+export async function savePassRecord(db: Db, runId: number, record: PassRecord | null): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ pass_record: record === null ? null : JSON.stringify(record) }).where("id", "=", runId).where("ended_at", "is", null))));
 }
 
 /** The turns of a task's runs cut by a renewal of their Task Runner's harness login (task_runs.login_cuts). 1 statement. */

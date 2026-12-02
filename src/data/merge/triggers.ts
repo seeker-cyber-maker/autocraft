@@ -10,6 +10,10 @@ registerTriggerSource("queue",
   { table: "merges" },
   { table: "merge_batches" },
   { table: "merge_batch_prs" },
+  // The merge train page: a car's checks, its runs and the PRs ejected from it.
+  { table: "merge_car_checks" },
+  { table: "merge_car_runs" },
+  { table: "merge_ejections" },
   { table: "overlap_tries" },
 );
 

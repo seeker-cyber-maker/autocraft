@@ -3,11 +3,12 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { loadPermissionDenials } from "../access/index.ts";
 import { loadTrackedRepos } from "../control/index.ts";
 import { loadStartedWork } from "../control/started.ts";
 import { loadQueue } from "./calls-read.ts";
-import { ASK_PROMPT, FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, TASK_PROMPT_LIKE, onInteractiveLane } from "./calls-shared.ts";
+import { ASK_PROMPT, FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, TASK_PROMPT_LIKE, onInteractiveSlots } from "./calls-shared.ts";
 import { withdrawCalls } from "./calls-queue.ts";
 import { DROP_REASON } from "./cooloffs.ts";
 import { runnerCredentials, runnerRowOf, STATUS_FRESH_MS } from "./helpers.ts";
@@ -46,25 +47,26 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
     q.all(runnerCredentials(db, now).orderBy("t.id")),
     q.all(q.k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
       .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso))),
-    q.all(q.k.selectFrom("main.remote_cooloffs").select(["login", "until", "reason"]).where("until", ">", now)),
+    q.all(q.k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now)),
     q.all(q.k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
-        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveLane(eb, "c.lane", "c.prompt_id")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveSlots(db, eb, "c")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.for_login", "is not", null).then(1).else(0).end()), eb.lit(0)).as("bound"),
-        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or([eb("c.prompt_id", "like", TASK_PROMPT_LIKE), eb("c.prompt_id", "=", ASK_PROMPT)])).then(1).else(0).end()), eb.lit(0)).as("asks")])
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or([eb("c.prompt_id", "like", TASK_PROMPT_LIKE), eb("c.prompt_id", "=", ASK_PROMPT)])).then(1).else(0).end()), eb.lit(0)).as("asks"),
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("c.for_login", "is", null), eb("c.fallback_login", "is", null), eb.not(onInteractiveSlots(db, eb, "c"))])).then(1).else(0).end()), eb.lit(0)).as("yielding")])
       .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
   ]));
   const logins = [...new Set(creds.map((r) => r.login))];
 
-  const perToken = new Map<number, { leased: number; own: number; beat: number | null }>();
+  const perToken = new Map<number, { leased: number; own: number; yielding: number; beat: number | null }>();
   const leasedByLogin = new Map<LowerLogin, LoginLeases>();
   for (const l of leases) {
     const n = Number(l.n), own = Number(l.own_lane) === 1;
     if (l.token_id !== null) {
-      const t = perToken.get(Number(l.token_id)) ?? { leased: 0, own: 0, beat: null };
-      if (own) t.own += n; else t.leased += n;
+      const t = perToken.get(Number(l.token_id)) ?? { leased: 0, own: 0, yielding: 0, beat: null };
+      if (own) t.own += n; else { t.leased += n; t.yielding += Number(l.yielding); }
       if (l.beat !== null && (t.beat === null || Number(l.beat) > t.beat)) t.beat = Number(l.beat);
       perToken.set(Number(l.token_id), t);
     }
@@ -84,19 +86,19 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
   const runners = creds.map((c) => {
     const row = runnerRowOf(c);
     const t = perToken.get(row.tokenId);
-    return { ...row, leased: t?.leased ?? 0, ownLaneLeased: t?.own ?? 0, beatAt: t?.beat ?? null };
+    return { ...row, leased: t?.leased ?? 0, yielding: t?.yielding ?? 0, ownLaneLeased: t?.own ?? 0, beatAt: t?.beat ?? null };
   });
   return {
     at: now, runners, settings: settingsByLogin(settingRows, logins),
-    cooled: new Map(cooled.map((c) => [c.login.toLowerCase(), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
+    cooled: new Map(cooled.map((c) => [Number(c.token_id), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
     denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started),
   };
 }
 
-/** Runner credentials that may take calls now: live, fresh, ready, and their login not cooling off. On `t` joined to its status `h`. */
+/** Runner credentials that may take calls now: live, fresh, ready, and not cooling off. On `t` joined to its status `h`. */
 const takerExpr = (eb: kx.Eb, now: number) => eb.and([
   eb("t.kind", "=", "runner"), eb("t.expires_at", ">", new Date(now).toISOString()), eb("h.readiness", "=", "ready"), eb("h.reported_at", ">=", now - STATUS_FRESH_MS),
-  eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.remote_cooloffs as co").select(eb.lit(1).as("one")).where("co.login", "=", eb.ref("t.login")).where("co.until", ">", now))),
+  eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.remote_runner_cooloffs as co").select(eb.lit(1).as("one")).where("co.token_id", "=", eb.ref("t.id")).where("co.until", ">", now))),
 ]);
 
 const lastSignature = new WeakMap<Db, string>();
@@ -182,18 +184,23 @@ export async function loadSweepState(db: Db, now: number): Promise<SweepState> {
 }
 
 /**
- * Applies a sweep plan in one transaction: `remote_no_taker` rows inserted (an existing mark keeps its time) and deleted, `no_taker_since`
- * set on and cleared from queued calls, then the withdrawals. Returns the number withdrawn.
+ * Applies a sweep plan: `remote_no_taker` rows inserted (an existing mark keeps its time) and deleted, `no_taker_since` set on and
+ * cleared from queued calls, then the withdrawals. The marks are a row write: values the plan computed, set by compare-and-set on
+ * a call's queued state, which no other write needs to stand still. The withdrawals take their calls' domains (withdrawCalls).
+ * Returns the number withdrawn.
  */
 export async function saveTakerSweep(db: Db, plan: TakerSweepPlan, now: number): Promise<number> {
   const q = queryDb(db);
-  const withdrawn = await db.write(async () => {
-    if (plan.deleteRepos.length) await q.run(q.k.deleteFrom("main.remote_no_taker").where(kx.inList(db, "repo", plan.deleteRepos)));
-    if (plan.insertRepos.length) await q.run(q.k.insertInto("main.remote_no_taker").values(plan.insertRepos.map((repo) => ({ repo, since: now }))).onConflict((oc) => oc.doNothing()));
-    if (plan.mark.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: now }).where(kx.inList(db, "id", plan.mark, "bigint")).where("state", "=", "queued"));
-    if (plan.clear.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: null }).where(kx.inList(db, "id", plan.clear, "bigint")).where("state", "=", "queued"));
-    return plan.withdraw.length ? (await withdrawCalls(db, plan.withdraw, { states: ["queued"], now })).length : 0;
-  });
+  const statements = [plan.deleteRepos, plan.insertRepos, plan.mark, plan.clear].filter((l) => l.length).length;
+  if (statements) {
+    await retryRows(db, () => atomically(db, statements, async () => {
+      if (plan.deleteRepos.length) await q.run(q.k.deleteFrom("main.remote_no_taker").where(kx.inList(db, "repo", plan.deleteRepos)));
+      if (plan.insertRepos.length) await q.run(q.k.insertInto("main.remote_no_taker").values(plan.insertRepos.map((repo) => ({ repo, since: now }))).onConflict((oc) => oc.doNothing()));
+      if (plan.mark.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: now }).where(kx.inList(db, "id", plan.mark, "bigint")).where("state", "=", "queued"));
+      if (plan.clear.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: null }).where(kx.inList(db, "id", plan.clear, "bigint")).where("state", "=", "queued"));
+    }));
+  }
+  const withdrawn = plan.withdraw.length ? (await withdrawCalls(db, plan.withdraw, { states: ["queued"], now })).length : 0;
   dropSnapshotCache(db);
   return withdrawn;
 }

@@ -3,14 +3,12 @@
 // is compared with that base only. GitHub and git are faked (test/world-db.ts).
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
-import { installFactsDeps, loadFacts } from "../src/item/facts.ts";
+import { installFactsDeps } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
-import { reduce, recheckItem } from "../src/item/reduce.ts";
+import { reduce } from "../src/item/reduce.ts";
 import { noNewFailures } from "../src/mainci/no-new.ts";
 import { saveMainFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
-import { mainMark } from "../src/merge/ci-state.ts";
 import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -25,7 +23,7 @@ const keys = (test: string) => JSON.stringify({ [CHECK]: { steps: [{ step: "test
  */
 async function setup(n: number, fresh: boolean, red = true): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ freshness: async () => (fresh ? { fresh: true } : { fresh: false, why: "main moved" }), sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => [] });
   await w.pr(n);
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
   await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
@@ -45,60 +43,6 @@ async function redMain(w: World, sha: string): Promise<void> {
 
 /** The PR head's failed log as read: it names `test`. */
 const prLog = (w: World, sha: string, test: string) => w.db.prepare("INSERT INTO pr_head_failures (repo, head_sha, state, keys, reason, read_at) VALUES ('app', ?, 'read', ?, NULL, ?)").run(sha, keys(test), T1);
-
-/** One merge pass; its batch deps are the world's for all passes of a test, so a batch PR keeps its tip. */
-const deps = new WeakMap<World, ReturnType<World["gh"]["batchDeps"]>>();
-const pass = async (w: World) => {
-  const events: MergeEvent[] = [];
-  const batch = deps.get(w) ?? deps.set(w, w.gh.batchDeps()).get(w)!;
-  await runQueue(w.db, "app", { id: 1, resumes: 0 }, { merge: w.gh.mergeDeps(), batch, log: () => {}, apply: async (e) => { events.push(e); } });
-  return events;
-};
-
-test("a PR whose only failing check fails with the red default branch's failure merges directly", async () => {
-  const w = await setup(5, true);
-  w.gh.live(5, { ci: "failure" });
-  await prLog(w, "sha5", "parser::empty");
-  const events = await pass(w);
-  assert.deepEqual(events.filter((e) => e.kind === "refused"), [], "not refused");
-  assert.ok(w.gh.writesOf("merge").some((m) => m.number === 5), "merged while the default branch is red");
-});
-
-test("a batch PR whose only failing check fails with the default branch at its base lands", async () => {
-  const w = await setup(7, false, false);
-  await pass(w);
-  const car = (await w.rows("SELECT pr_number, commit_sha, base_sha FROM merge_batches WHERE state = 'open'"))[0] as { pr_number: number; commit_sha: string; base_sha: string };
-  w.gh.live(car.pr_number, { ci: "failure" });
-  await redMain(w, car.base_sha);
-  await prLog(w, car.commit_sha, "parser::empty");
-  await pass(w);
-  assert.ok(w.gh.writesOf("merge").some((m) => m.number === car.pr_number), "the batch PR merges while the default branch is red");
-});
-
-test("a merge refused for its CI is planned again on the default branch's next CI event, and a new failure is refused", async () => {
-  const w = await setup(6, true);
-  w.gh.live(6, { ci: "failure" });
-  await prLog(w, "sha6", "lexer::eof");
-  const refused = (await pass(w)).filter((e) => e.kind === "refused");
-  assert.equal(refused.length, 1, "a failure of the PR's own is refused");
-  assert.ok(refused[0]!.main !== undefined, "judged against the default branch");
-  assert.equal(refused[0]!.main, mainMark({ head_sha: MAIN, state: "red" }));
-  // A PR the planner reads green whose merge was refused so (the merge's own read disagreed): it waits for the default branch's CI.
-  w.close();
-  const w2 = await setup(8, true);
-  await w2.db.prepare("UPDATE item_state SET merge_refused = ? WHERE repo = 'app' AND number = 8")
-    .run(JSON.stringify({ head: "sha8", at: T1, reason: "not ready at merge time: CI failure, mergeable mergeable", canClear: true, missingToken: false, main: refused[0]!.main }));
-  const item = { repo: "app", number: 8 };
-  const waiting = await recheckItem(w2.db, item, T1, "recheck");
-  assert.ok(waiting.next.type === "wait" && waiting.next.wait.kind === "ci" && waiting.next.wait.ref === "main:app", `waits on the default branch: ${waiting.next.why}`);
-  const green = "g".repeat(40);
-  await w2.db.prepare(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('app', ?, 'main', 'green', '[]', '[]', ?, ?, ?)`).run(green, T1, T1, T1);
-  const after = await reduce(w2.db, { kind: "main-ci", repo: "app", head: green, red: false, failing: [], at: T1, keys: [{ kind: "ci", ref: "main:app" }] });
-  const mine = after.find((r) => r.item.number === 8);
-  assert.ok(mine && mine.next.type === "merge", `the main-ci event plans the merge again: ${mine?.next.why}`);
-  const facts = await loadFacts(w2.db, item, T1);
-  assert.ok(facts?.kind === "pr" && facts.merge.refused === null && next(facts).type === "merge", "the refusal no longer counts");
-});
 
 test("a pull_request run that names its base is compared with that base, not with every head it may have merged", async () => {
   const w = (current = await (await world()).repo());

@@ -1,7 +1,5 @@
 // The text side of a repin: the pull request a command names, the branch after `via`, and the steps a session follows to set a
 // pin (an autorepin's, an implementation's that bumps a pin). Pure.
-import type { ItemKey } from "../../item/contract.ts";
-import { ownedBy } from "../../owners.ts";
 import { parseBranch } from "../../github/branch-name.ts";
 
 /** A pull request as a command names it: `owner/name#12`, `name#12` (owner null: whichever owner the tracked repo has) or its GitHub URL. */
@@ -18,6 +16,14 @@ export function parsePrRef(s: string): PrRef | null {
   return number > 0 ? { owner: m[1] ?? m[4] ?? null, name: (m[2] ?? m[5])!, number } : null;
 }
 
+const PIN = new RegExp(`^(?:(${OWNER})/)?(${NAME})@([0-9a-f]{7,40})$`, "i");
+
+/** A pin as `ignore` names it, `[owner/]<repo>@<commit>` (the commit's first 7 or more characters): the owner (null: whichever owner the tracked repo has), the repo's name and the commit. */
+export function parsePinRef(s: string): { owner: string | null; name: string; commit: string } | null {
+  const m = PIN.exec(s);
+  return m ? { owner: m[1] ?? null, name: m[2]!, commit: m[3]!.toLowerCase() } : null;
+}
+
 /** The pull request an autorepin follows, and the branch it pins through. */
 export type RepinTarget = { ref: PrRef; via: string | null };
 
@@ -29,13 +35,6 @@ export function repinTarget(text: string | null): RepinTarget | "off" | null {
   const ref = parsePrRef(m[1]!);
   const via = m[2] === undefined ? null : parseBranch(m[2]);
   return ref && (m[2] === undefined || via) ? { ref, via } : null;
-}
-
-/** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
-export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
-  const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());
-  if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
-  return { repo: name, number: ref.number };
 }
 
 /**

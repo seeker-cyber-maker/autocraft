@@ -8,8 +8,9 @@ const DAY = 86_400_000;
 const TOUCH_EVERY = 60_000;
 /** A Task Runner credential lasts this long after its last use. */
 const RUNNER_TOKEN_TTL = 90 * DAY;
-/** Per login and kind. */
-export const TOKENS_PER_LOGIN = 5;
+/** Live tokens per login and kind: Connector tokens, and Task Runners (one per machine or Claude subscription). */
+export const TOKENS_PER_LOGIN = { connector: 5, runner: 10 } as const;
+const limitOf = (kind: string): number => (kind === "runner" ? TOKENS_PER_LOGIN.runner : TOKENS_PER_LOGIN.connector);
 /** Runner logins stay this long past their expiry, for the runner to read the outcome. */
 const LOGIN_KEEP_MS = 3_600_000;
 
@@ -17,7 +18,7 @@ const LOGIN_KEEP_MS = 3_600_000;
 export class TokenLimitError extends Error {
   readonly kind: string;
   constructor(kind: string) {
-    super(`a login holds at most ${TOKENS_PER_LOGIN} live tokens of kind ${kind}`);
+    super(`a login holds at most ${limitOf(kind)} live tokens of kind ${kind}`);
     this.kind = kind;
   }
 }
@@ -39,7 +40,7 @@ export async function listAllTokens(db: Db): Promise<(McpTokenRow & { login: str
     .orderBy(kx.nocase(db, "login")).orderBy("created_at", "desc").orderBy("id", "desc"));
 }
 
-/** Guarded insert (at most 5 live tokens per login and kind) in one statement; null is the 409. */
+/** Guarded insert (at most TOKENS_PER_LOGIN live tokens per login and kind) in one statement; null is the 409. */
 export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | null> {
   const q = queryDb(db);
   const k = q.k as any;
@@ -47,14 +48,14 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   const runner = row.kind === "runner";
   const values = {
     login: row.login, token_hash: row.hash, label: row.label, kind: row.kind, can_answer: row.scopes.canAnswer ? 1 : 0,
-    can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt,
+    can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt, parent_id: row.parentId ?? null,
   };
-  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text" } as const;
+  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint" } as const;
   const names = Object.keys(types);
   const inserted = await q.get(k.insertInto("mcp_tokens").columns(names)
     .expression((eb: any) => eb.selectFrom(kx.valuesTable(db, [values], types, "v")).select(names.map((n) => `v.${n}`))
       .where((w: any) => w(w.selectFrom("mcp_tokens as t").select(w.fn.countAll().as("n"))
-        .where("t.login", "=", row.login).where("t.kind", "=", row.kind).where("t.expires_at", ">", now), "<", TOKENS_PER_LOGIN)))
+        .where("t.login", "=", row.login).where("t.kind", "=", row.kind).where("t.expires_at", ">", now), "<", limitOf(row.kind))))
     .returning(TOKEN_COLS)) as McpTokenRow | undefined;
   return inserted ?? null;
 }
@@ -99,13 +100,27 @@ export async function loadRunnerTokensOf(db: Db, login: Login): Promise<RunnerTo
 /** Deletes one of the login's own tokens of `kind`. */
 export async function revokeToken(db: Db, login: Login, id: number, kind: string): Promise<boolean> {
   const q = queryDb(db);
-  return Number((await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", id).where("login", "=", login).where("kind", "=", kind))).changes) === 1;
+  const gone = Number((await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", id).where("login", "=", login).where("kind", "=", kind))).changes) === 1;
+  if (gone) await deleteDescendants(db, [id]);
+  return gone;
+}
+
+/** Deletes the tokens made by the given tokens, and those they made in turn. Run inside the revoking write. */
+async function deleteDescendants(db: Db, parents: number[]): Promise<void> {
+  const q = queryDb(db);
+  let frontier = parents;
+  while (frontier.length) {
+    const rows = await q.all(q.k.deleteFrom("mcp_tokens").where(kx.inList(db, "parent_id", frontier, "bigint")).returning("id"));
+    frontier = rows.map((r) => Number(r.id));
+  }
 }
 
 /** Admin revoke: delete returning. */
 export async function revokeAnyToken(db: Db, id: number): Promise<{ login: string; kind: string } | null> {
   const q = queryDb(db);
-  return (await q.get(q.k.deleteFrom("mcp_tokens").where("id", "=", id).returning(["login", "kind"]))) ?? null;
+  const gone = (await q.get(q.k.deleteFrom("mcp_tokens").where("id", "=", id).returning(["login", "kind"]))) ?? null;
+  if (gone) await deleteDescendants(db, [id]);
+  return gone;
 }
 
 /** Batched delete: every token of the logins. */
@@ -123,12 +138,12 @@ export async function endAnswerTokens(db: Db, login: Login): Promise<number> {
     + Number((await q.run(q.k.updateTable("mcp_tokens").set({ can_answer: 0 }).where("login", "=", login).where("can_answer", "=", 1).where("kind", "=", "runner"))).changes));
 }
 
-/** Joins `access` for the role; moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
+/** Joins `access` for the role and the workspaces permission; moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
 export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "a.role"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)));
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "a.role", "a.workspaces"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)));
   if (!row) return null;
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")

@@ -124,3 +124,24 @@ test("a message whose reading was lost says what its reading ran when the same p
   const lost = await unrepliedMessages(w.db, { since: at(0), before: at(10) });
   assert.deepEqual(lost.map((m) => [m.key, m.ran]), [["message:a", "Approved for merge by op."], ["message:b", null]]);
 });
+
+test("a running try shows the tool calls its workspace made since the claim, not seeding or earlier calls; an ended try shows none", async () => {
+  const w = (current = await (await world()).repo());
+  await w.pr(1);
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 1, 'pr', 'working', ?)", T0);
+  await run("INSERT INTO tasks (id, repo, number, kind, scope, state, created_at) VALUES (1, 'app', 1, 'review', 'full', 'running', ?)", at(1));
+  await run("INSERT INTO task_runs (task_id, try, runner_login, claimed_at, workspace_id, turns, cost) VALUES (1, 1, 'op', ?, '7', 0, 0)", at(2));
+  const call = "INSERT INTO workspace_calls (workspace_id, tool, state, created_at) VALUES (?, ?, 'done', ?)";
+  await run(call, 7, "seed", at(3));
+  await run(call, 7, "run", at(4));
+  await run(call, 7, "run", at(5));
+  await run(call, 7, "run", at(0));
+  await run(call, 8, "run", at(5));
+  const r = await itemEvents(w.db, as("op", "operator"), { repo: "app", number: 1 }, { before: null, limit: 50 });
+  const task = r.entries.find((e): e is Extract<ItemEntry, { kind: "task" }> => e.id === "t1")!;
+  assert.equal(task.runs[0]!.toolCalls, 2);
+  await run("UPDATE task_runs SET ended_at = ?, end_kind = 'outcome', outcome = 'replied'", at(9));
+  const done = await itemEvents(w.db, as("op", "operator"), { repo: "app", number: 1 }, { before: null, limit: 50 });
+  assert.equal((done.entries.find((e): e is Extract<ItemEntry, { kind: "task" }> => e.id === "t1")!).runs[0]!.toolCalls, undefined);
+});

@@ -4,15 +4,17 @@
 //   node scripts/test.ts [--concurrency N] [--slowest N] [--file-timeout MIN] [test files...]
 //
 // Without files it runs every test/**/*.test.ts, the longest of the last run first, so the last ones to finish are short; on
-// Postgres without those of test/no-database.txt. Over `node --test` it saves what every test process would do again: the
+// Postgres without those of test/no-database.txt. Without times of a last run (a fresh checkout, a CI pod) the files of
+// test/long-files.txt start first, in its order. Over `node --test` it saves what every test process would do again: the
 // migrated SQLite database that new ones are copies of is built once, and the compiled modules are kept in .test-cache.
 // Prints the totals, the failures per file and the slowest files and tests; the spec output goes to a log file. A test file
 // whose process still runs after --file-timeout minutes (default 10, 0 for none) is killed with the processes it started and
 // fails, so a hung file is named and the run goes on: node:test's own timeout fails a hung test but waits for its process.
-import { createWriteStream, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, loadavg, tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { execFile } from "node:child_process";
+import { finished } from "node:stream/promises";
 import { run } from "node:test";
 import { spec } from "node:test/reporters";
 import { parseArgs, promisify } from "node:util";
@@ -35,6 +37,8 @@ const fileTimeoutMin = Number(values["file-timeout"] ?? process.env.AUTOCRAFT_TE
 if (!(fileTimeoutMin >= 0)) throw new Error("--file-timeout needs a number of minutes (0 for none)");
 
 const CACHE = join(ROOT, ".test-cache");
+/** The most of the failing-tests section a failed run prints. */
+const FAILURE_LINES = 300, FAILURE_BYTES = 24_000;
 mkdirSync(CACHE, { recursive: true });
 const TIMES = join(CACHE, `times-${pg ? "postgres" : "sqlite"}.json`);
 
@@ -47,14 +51,23 @@ function lastTimes(): Record<string, number> {
   }
 }
 
+/** test/long-files.txt: each listed file with its place in the list. */
+function longFiles(): Map<string, number> {
+  const names = readFileSync(join(ROOT, "test/long-files.txt"), "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const missing = names.filter((n) => !existsSync(join(ROOT, "test", n)));
+  if (missing.length) throw new Error(`test/long-files.txt names files that do not exist: ${missing.join(", ")}`);
+  return new Map(names.map((n, i) => [`test/${n}`, i]));
+}
+
 const times = lastTimes();
 const listed = new Set(noDatabaseFiles());
 const files = positionals.length
   ? positionals.map((f) => relative(ROOT, resolve(f)))
   : globSync("test/**/*.test.ts").filter((f) => !pg || !listed.has(f));
 const left = !positionals.length && pg ? listed.size : 0;
-// A file that has not been timed goes by its size: it may be long.
-const weight = new Map(files.map((f) => [f, times[f] ?? statSync(f).size / 1000]));
+// A file that has not been timed goes by the long-files list, else by its size: it may be long.
+const long = longFiles();
+const weight = new Map(files.map((f) => [f, times[f] ?? (long.has(f) ? 10_000 - long.get(f)! : statSync(f).size / 1000)]));
 files.sort((a, b) => weight.get(b)! - weight.get(a)!);
 
 const scratch = join(homedir(), ".cache/autocraft-scratch");
@@ -79,7 +92,7 @@ const fails = (): void => void (process.exitCode = 1);
 events.on("test:fail", (d) => {
   if (d.todo === undefined || d.todo === false) fails();
 });
-events.compose(spec).pipe(createWriteStream(log));
+const specOut = events.compose(spec).pipe(createWriteStream(log));
 
 const seconds: Record<string, number> = {};
 let done = 0;
@@ -93,7 +106,22 @@ const killed = fileTimeoutMin > 0 ? watchFiles(fileTimeoutMin) : null;
 const why = (file: string) => killed?.files.includes(file) ? `killed: still running after ${fileTimeoutMin} min` : undefined;
 for await (const text of events.compose(report(slowest, why))) process.stdout.write(text as string);
 killed?.stop();
+if (process.exitCode) await showFailures();
 writeFileSync(TIMES, JSON.stringify({ ...times, ...seconds }, null, 1));
+
+/**
+ * Prints the start of the spec output's failing-tests section, each failure with its full error: a CI pod's log is the only
+ * copy of a run there, and the summary keeps one line per file.
+ */
+async function showFailures(): Promise<void> {
+  await finished(specOut).catch(() => undefined);
+  const text = readFileSync(log, "utf8");
+  const at = text.lastIndexOf("✖ failing tests:");
+  if (at < 0) return;
+  const lines = text.slice(at).split("\n");
+  const shown = lines.slice(0, FAILURE_LINES).join("\n").slice(0, FAILURE_BYTES);
+  process.stdout.write(`\n${shown}\n${lines.length > FAILURE_LINES || shown.length === FAILURE_BYTES ? `(cut short: the whole output is in ${log})\n` : ""}`);
+}
 
 /**
  * Kills each test file process (a child of this one, `node ... <file>`) that has run longer than `min`, with every process

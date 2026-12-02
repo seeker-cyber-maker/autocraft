@@ -17,11 +17,12 @@
  * of awaits, runs in that transaction.
  */
 import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
+import type { LockKind } from "./lock-stats.ts";
 
 export type Dialect = "sqlite" | "postgres";
 
 /** What a process (or worker thread) uses its handle for; on Postgres it sets the connection pool size. */
-export type DbRole = "dashboard" | "dashboard-remote" | "runner" | "job" | "planner" | "periodic" | "cli";
+export type DbRole = "dashboard" | "dashboard-remote" | "runner" | "worker" | "job" | "planner" | "periodic" | "cli";
 
 /** The table types Kysely queries are checked against, generated from the migrated schema (scripts/gen-db-types.ts). */
 export type { DB } from "./types.ts";
@@ -35,6 +36,12 @@ export type NamedParams = Record<string, Param>;
 export interface RunResult {
   changes: number;
   lastInsertRowid: number;
+}
+
+/** What one statement of `batch` (src/db/query-db.ts) returned: its rows, and the rows an INSERT, UPDATE or DELETE changed. */
+export interface BatchResult {
+  rows: Row[];
+  changes: number;
 }
 
 /** A statement from `db.prepare(text)`: node:sqlite's API, async. Rows are plain objects. */
@@ -56,18 +63,43 @@ export interface WriteOptions {
   /**
    * Postgres: a named lock the transaction takes in place of the one writer lock, so it runs alongside other writes and
    * waits only for transactions under the same name. For a transaction whose read-then-write concerns only rows that
-   * writes under this name change, its other writes being compare-and-set. A fenced process takes the writer lock too. A
-   * write inside an open transaction must name the same lock. SQLite runs every write alone and ignores it.
+   * writes under this name change, its other writes being compare-and-set. A write inside an open transaction must name
+   * the same lock. SQLite runs every write alone and ignores it.
    */
   lock?: string;
+  /**
+   * Postgres: the writer-lock domains (src/db/domains.ts) the transaction's reads and writes stay inside, such as
+   * `item:<repo>#<n>`. While the setting `writer_lock_domains` enables every class named, it takes the writer lock shared
+   * and each domain's lock exclusive, so it waits only for transactions of the same domains and for undeclared ones;
+   * otherwise it takes the writer lock exclusive. It is run again, up to 3 more times, after a deadlock or serialization
+   * failure, so `fn` must be safe to run again (effects outside it, as everywhere). Code that reaches state outside the
+   * domains calls Db.requireWriter. A nested write with `locks` must name domains of the open transaction (or join one
+   * under the writer lock exclusive); a nested write without them joins. SQLite ignores it.
+   */
+  locks?: readonly string[];
+  /**
+   * Postgres: the transaction takes no writer lock, only its row locks (and a fenced process's fence check), so it waits
+   * only for transactions that hold the same rows. For writes whose correctness needs no other row: a single-row
+   * compare-and-set, an upsert of values computed beforehand, or an append whose order one writer keeps. A write that
+   * locks several rows can deadlock with another transaction that locks them in another order, which Postgres ends by
+   * failing one of the two; callers run such writes through retryRows (src/db/rows.ts). With the setting `row_writes`
+   * stored as "off" it takes the writer lock as before (a lone statement on a rowWrites handle, `lone`, still takes none).
+   * Joins any open write transaction; a write without `rows` inside a `rows` transaction throws. SQLite ignores it.
+   */
+  rows?: boolean;
+  /**
+   * With `rows`: `fn` sends one statement. Where a write statement outside a transaction takes no writer lock anyway
+   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it.
+   */
+  lone?: boolean;
 }
 
 /** One event for `db.observe`. */
 export type DbEvent =
   /** One round trip: a statement, a script, BEGIN or COMMIT. `bytes` is the size of the result rows as JSON. */
   | { kind: "query"; sql: string; rows: number; bytes: number; ms: number; site: string }
-  /** A write transaction ended; `holdMs` is how long it held the write lock. */
-  | { kind: "write-lock"; holdMs: number; site: string };
+  /** A write transaction ended; `holdMs` is how long it held the write lock, `waitMs` how long it waited for it. */
+  | { kind: "write-lock"; holdMs: number; waitMs: number; site: string; lock: LockKind };
 
 /** Options of `db.observe`. */
 export interface ObserveOpts {
@@ -106,6 +138,8 @@ export interface DbStats {
 export interface ListenOptions {
   /** The subscription does not keep the process alive: a cache that drops entries on a notification, not a wait for one. */
   background?: boolean;
+  /** Called with the new value each time the subscription's `listening()` changes. */
+  onListening?: (on: boolean) => void;
 }
 
 /** One `Db.listen` registration. */
@@ -139,11 +173,28 @@ export interface Db {
    */
   read<T>(fn: () => Promise<T>): Promise<T>;
   /**
-   * Runs `fn` in one write transaction (SQLite BEGIN IMMEDIATE; Postgres READ COMMITTED with the global writer lock),
+   * Runs `fn` in one write transaction (SQLite BEGIN IMMEDIATE; Postgres READ COMMITTED with the global writer lock, or the lock `opts` names),
    * committed when `fn` resolves and rolled back when it throws. Inside an open write transaction it joins that one;
-   * inside a read snapshot it throws. Never retries itself.
+   * inside a read snapshot it throws. Retries itself only with `opts.locks` (a deadlock or serialization failure).
    */
   write<T>(fn: () => Promise<T>, opts?: WriteOptions): Promise<T>;
+  /**
+   * For code that reads or writes state outside the domains of the open transaction (WriteOptions.locks): when that
+   * transaction holds the writer lock shared, it throws, and the outermost db.write rolls back and runs `fn` again under the
+   * writer lock exclusive (also when the throw was caught on the way). Does nothing anywhere else. `why` names the state.
+   * With `keys`, only when the transaction's domains do not cover them.
+   */
+  requireWriter(why: string, keys?: readonly string[]): void;
+  /**
+   * Postgres: takes the insert locks of streams (`stream:<table>:<key>`, src/db/domains.ts streamDomain) until the open
+   * write transaction ends, in the domains' one order. A transaction that inserts into a stream takes its lock before the
+   * insert, so the stream's inserts commit in the order of their ids and a reader that pages it by `id > cursor` skips none.
+   * Taken whatever `writer_lock_domains` says: the inserts they order are row writes (WriteOptions.rows), which run alongside
+   * each other and alongside every transaction under the writer lock. A transaction that declared a key (WriteOptions.locks)
+   * took it at BEGIN; any other takes it here, after its other locks, as the stream class is the last in the order. Throws
+   * outside a write transaction (a lock would end with its one statement). SQLite writes one at a time and ignores it.
+   */
+  lockStreams(keys: readonly string[]): Promise<void>;
   /**
    * Runs `fn` with its Kysely SELECTs gathered into waves: the ones issued in the same event-loop turn go out together.
    * Postgres sends a wave as one statement, which reads one snapshot (each read a JSON array column of it; top-level

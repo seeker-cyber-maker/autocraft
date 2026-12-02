@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { connectDb } from "./helpers/raw-db.ts";
 import { batchAgain } from "../src/operator-actions.ts";
-import { loadFailedBatches } from "../src/data/merge/index.ts";
+import { loadEjectionsAt, loadReleasedHeads, recordEjections } from "../src/data/merge/index.ts";
 import { optionalChecks, optionalChecksOf, seenChecks, setOptionalCheck } from "../src/optional-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -34,15 +34,15 @@ test("optional checks are kept per repo, only for tracked repos, and listed from
   assert.deepEqual(await optionalChecks(db, "app"), []);
 });
 
-test("a PR held by a failed single-PR batch at its current head is released by superseding that batch", async () => {
+test("a PR held by a merge-car ejection at its current head is released by setting that ejection aside", async () => {
   const db = await world();
-  const batch = (state: string, summary: string) => db.get(db.k.insertInto("main.merge_batches")
-    .values({ repo: "app", branch: "b", state, base_sha: "m", commit_sha: "c", summary, created_at: t, updated_at: t }).returning("id"));
-  const failed = (await batch("failed", "conflict"))!.id;
-  await db.run(db.k.insertInto("main.merge_batch_prs").values({ batch_id: failed, number: 1, head_oid: "h1", position: 0 }));
-  const held = async () => (await loadFailedBatches(db, [{ repo: "app", number: 1 }])).has("app#1@h1");
+  await recordEjections(db, [{ repo: "app", number: 1, head: "h1", car: 7, at: t, source: "split", reason: "it failed alone" }]);
+  const held = async () => {
+    const at = await loadEjectionsAt(db, [{ repo: "app", number: 1, head: "h1" }]);
+    const released = await loadReleasedHeads(db, [{ repo: "app", number: 1 }]);
+    return at.has("app#1@h1") && !released.has("app#1@h1");
+  };
   assert.equal(await held(), true);
   await batchAgain(db, "op", "app", 1);
-  assert.equal((await db.get(db.k.selectFrom("main.merge_batches").select("state").where("id", "=", failed)))!.state, "superseded");
   assert.equal(await held(), false);
 });

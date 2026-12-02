@@ -4,15 +4,15 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type By, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
-  type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import type { TaskSpec } from "../../task/contract.ts";
 
-export { ciMedianMsOf } from "./ci-duration.ts";
+export { ciMedianMsOf, medianMs } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
@@ -32,23 +32,23 @@ const keyOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 // ---- item_state
 
 type StateDbRow = {
-  repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string;
-  started_by: string | null; started_at: string | null; started_via: string | null;
-  approved_by: string | null; approved_at: string | null; approved_via: string | null;
-  accepted_head: string | null; seen_head: string | null; weight: number | string; parts: string;
+  repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string; after_review: string | null;
+  started_by: string | null; started_at: string | null; started_via: string | null; started_head: string | null;
+  approved_by: string | null; approved_at: string | null; approved_via: string | null; approved_head: string | null;
+  accepted_head: string | null; seen_head: string | null; weight: number | string; weight_auto?: number | string; parts: string;
   author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
   requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
-  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null;
+  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
 };
 
-const by = (login: string | null, at: string | null, via: string | null): By | null =>
-  login === null || at === null ? null : { login, at, via: (via ?? "github") as Via };
+const by = (login: string | null, at: string | null, via: string | null, head?: string | null): By | null =>
+  login === null || at === null ? null : { login, at, via: (via ?? "github") as Via, ...(head ? { head } : {}) };
 
 function itemRowOf(r: StateDbRow): ItemRow {
-  const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, mode: r.merge_mode as MergeQueued["mode"], at: r.merge_queued_at as string };
+  const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
   const started: MergeStarted | null = r.merge_started_head === null ? null
     : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
   const wait = r.wait_kind === null ? null : ({
@@ -62,23 +62,29 @@ function itemRowOf(r: StateDbRow): ItemRow {
     state: r.state as State,
     goal: r.goal as ItemRow["goal"],
     fullReview: Number(r.full_review) === 1,
-    started: by(r.started_by, r.started_at, r.started_via),
-    approved: by(r.approved_by, r.approved_at, r.approved_via),
+    afterReview: (r.after_review ?? null) as AfterReview | null,
+    started: by(r.started_by, r.started_at, r.started_via, r.started_head),
+    approved: by(r.approved_by, r.approved_at, r.approved_via, r.approved_head),
     acceptedHead: r.accepted_head,
     seenHead: r.seen_head,
     weight: Number(r.weight),
+    weightAuto: Number(r.weight_auto ?? 0) === 1,
     parts: parse<Part[]>(r.parts, []),
     authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
     requests: parse<TaskSpec[]>(r.requests, []),
     mergeQueued: queued,
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
+    updateFirst: parse<UpdateFirst | null>(r.update_first, null),
+    droppedWork: parse<DroppedWork[] | null>(r.dropped_work, null),
     triesSince: r.tries_since,
     wait,
     parked,
     prNumber: r.pr_number === null ? null : Number(r.pr_number),
     redMain: parse<FailingTest[] | null>(r.red_main, null),
     ignored: parse<Ignored[]>(r.ignored, []),
+    carry: parse<Carry | null>(r.carry ?? null, null),
+    carriedFrom: parse<CarriedFrom | null>(r.carried_from ?? null, null),
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -88,22 +94,26 @@ function itemRowOf(r: StateDbRow): ItemRow {
 function stateCols(row: ItemRow) {
   const w = row.wait as (Wait & { until?: string }) | null;
   return {
-    kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0,
-    started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null,
-    approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null,
-    accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, parts: json(row.parts),
+    kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0, after_review: row.afterReview,
+    started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null, started_head: row.started?.head ?? null,
+    approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null, approved_head: row.approved?.head ?? null,
+    accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, weight_auto: row.weightAuto ? 1 : 0, parts: json(row.parts),
     author_ask_by: row.authorAsk?.by.login ?? null, author_ask_at: row.authorAsk?.at ?? null, author_ask_via: row.authorAsk?.by.via ?? null,
     author_ask_text: row.authorAsk?.text ?? null,
     requests: json(row.requests),
-    merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued?.mode ?? null, merge_queued_at: row.mergeQueued?.at ?? null,
+    // merge_mode and merge_held stay until their columns are dropped: every queued merge goes through the train.
+    merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued ? "batch" : null, merge_queued_at: row.mergeQueued?.at ?? null,
     merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
     merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
+    merge_held: null,
+    update_first: jsonOrNull(row.updateFirst ?? null),
+    dropped_work: row.droppedWork?.length ? json(row.droppedWork) : null,
     tries_since: row.triesSince,
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), updated_at: row.updatedAt,
   };
 }
 
@@ -266,9 +276,40 @@ export async function rowsOffMirror(db: Db, limit = 500): Promise<{ item: ItemKe
     .select(["s.repo", "s.number", "s.state", "i.state as github", "i.merged_by", "i.updated_at"])
     .where((eb) => eb.or([
       eb.and([kx.inList(db, "s.state", ["idle", "working", "waiting", "asking", "parked"]), kx.inList(db, "i.state", ["CLOSED", "MERGED"])]),
-      eb.and([eb("s.state", "=", "closed"), eb("i.state", "=", "OPEN")]),
+      // A merge the core recorded that GitHub does not show (a push to the PR raced the landing) revives the item too.
+      eb.and([kx.inList(db, "s.state", ["closed", "merged"]), eb("i.state", "=", "OPEN")]),
     ])).orderBy("s.repo").orderBy("s.number").limit(limit));
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, state: r.state as State, github: r.github as "OPEN" | "CLOSED" | "MERGED", mergedBy: r.merged_by ?? null, updatedAt: r.updated_at ?? null }));
+}
+
+/** A full review that read the code ended at the pull request's current head (the mirror's): the head it was started at. */
+export async function fullReviewedAtHead(db: Db, item: ItemKey): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
+    .select("t.id").where("t.repo", "=", item.repo).where("t.number", "=", item.number).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done")
+    .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
+    .whereRef("t.head_at_start", "=", "i.head_oid").limit(1));
+  return !!r;
+}
+
+/** Which unstarted items may get a first status comment: those opened after `since` (the release) and the `backfill` set. */
+export type UnstartedScope = { since: string; backfill: readonly ItemKey[] };
+
+/** The `n` most recently updated open items per repo that nobody started, for the one-time backfill of status comments. */
+export async function recentUnstarted(db: Db, n: number): Promise<ItemKey[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .select(["s.repo", "s.number"]).where("i.state", "=", "OPEN").where("s.goal", "is", null).where("s.started_by", "is", null)
+    .where(kx.inList(db, "s.state", ["merged", "closed"], "text", true)).orderBy("s.repo").orderBy("i.updated_at", (o) => o.desc().nullsLast()).orderBy("s.number"));
+  const count = new Map<string, number>();
+  const out: ItemKey[] = [];
+  for (const r of rows) {
+    const c = count.get(r.repo) ?? 0;
+    if (c >= n) continue;
+    count.set(r.repo, c + 1);
+    out.push({ repo: r.repo, number: Number(r.number) });
+  }
+  return out;
 }
 
 /** What the status-comment pass (src/prstatus/write.ts) may render for: an item and the line its comment shows (null before the first post). */
@@ -280,15 +321,22 @@ export type StatusCandidate = { item: ItemKey; line: string | null };
  * changed at or after it, or that are named. With `sweep`, only open started items and those whose row changed after their
  * comment's last write: a line that changes without a row change (CI counts, a runner's state) is a started item's.
  */
-export async function statusCandidates(db: Db, o: { changedSince?: string; items?: readonly ItemKey[]; sweep?: boolean } = {}): Promise<StatusCandidate[]> {
+export async function statusCandidates(db: Db, o: { changedSince?: string; items?: readonly ItemKey[]; sweep?: boolean; unstarted?: UnstartedScope } = {}): Promise<StatusCandidate[]> {
   const since = o.changedSince, named = o.items?.length ? o.items : undefined;
   if (since === undefined && o.items !== undefined && named === undefined) return [];
   const q = queryDb(db);
   let sel = q.k.selectFrom("main.item_state as s")
     .leftJoin("main.pr_status_comments as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
+    .leftJoin("main.tracked_repos as t", "t.name", "s.repo")
+    .leftJoin("main.items as oi", (j) => j.onRef("oi.repo", "=", "s.repo").onRef("oi.number", "=", "s.number"))
     .select(["s.repo", "s.number", "c.line"])
     .where((eb) => eb.or([
       eb.and([eb("c.line", "is not", null), eb("c.final", "=", 0)]),
+      // Open, not started, no comment yet, in a repo that is On (pull requests and issues alike).
+      ...(o.unstarted ? [eb.and([
+        eb("c.line", "is", null), eb("c.comment_id", "is", null), eb("t.pipeline", "=", 1), kx.inList(db, "s.state", ["merged", "closed"], "text", true), eb("s.goal", "is", null), eb("s.started_by", "is", null),
+        eb.or([eb("oi.created_at", ">", o.unstarted.since), ...(o.unstarted.backfill.length ? [kx.refIn(db, "s", o.unstarted.backfill.map((i): [string, number] => [i.repo, i.number]))] : [])]),
+      ])] : []),
       // Open and started with no comment yet, or with a final one from when it was closed (reopened since).
       eb.and([
         eb.or([eb("c.line", "is", null), eb.and([eb("c.final", "=", 1), eb("c.comment_id", "is not", null)])]),
@@ -298,6 +346,7 @@ export async function statusCandidates(db: Db, o: { changedSince?: string; items
     ]));
   if (o.sweep) {
     sel = sel.where((eb) => eb.or([
+      eb("c.line", "is", null),
       eb("s.updated_at", ">", eb.ref("c.updated_at")),
       eb.and([kx.inList(db, "s.state", ["merged", "closed"], "text", true), eb.or([eb("s.goal", "is not", null), eb("s.started_by", "is not", null)])]),
     ]));
@@ -516,6 +565,41 @@ export async function saidEventOf(db: Db, item: ItemKey, eventKey: string): Prom
   if (!r) return null;
   const data = parse<{ commands?: unknown } | null>(r.data, null);
   return { line: r.line, ran: r.kind === "command" || (r.kind === "answer" && Array.isArray(data?.commands)) };
+}
+
+/** Who sent the person's command, answer or message under `eventKey` on the item; null when the item has none under the key. */
+export async function saidByOf(db: Db, item: ItemKey, eventKey: string): Promise<{ kind: "command" | "answer" | "message"; by: By } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select(["kind", "data"]).where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("event_key", "=", eventKey).where("kind", "in", ["command", "answer", "message"]));
+  const by = parse<{ by?: By } | null>(r?.data, null)?.by;
+  return r && by && typeof by.login === "string" ? { kind: r.kind as "command" | "answer" | "message", by } : null;
+}
+
+/**
+ * Each person's latest command or answer on the items (item_events) that `counts` accepts, by item id and then lower-case login, at
+ * the time the person sent it: the instructions a changes-requested review they gave before no longer holds against
+ * (src/merge/changes-requested.ts).
+ */
+export async function latestInstructions(db: Db, items: readonly ItemKey[], counts: (kind: string, data: Record<string, unknown> | null) => boolean): Promise<Map<string, Map<string, string>>> {
+  const out = new Map<string, Map<string, string>>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("item_events").select(["repo", "number", "actor", "at", "kind", "data"])
+      .where(kx.refIn(db, "item_events", part)).where("kind", "in", ["command", "answer"]).where("actor", "is not", null));
+    for (const r of rows) {
+      const data = parse<Record<string, unknown> | null>(r.data, null);
+      if (!counts(r.kind, data)) continue;
+      const sent = (data?.by as { at?: unknown } | undefined)?.at;
+      const at = typeof sent === "string" ? sent : r.at;
+      const id = keyOf({ repo: r.repo, number: Number(r.number) }), login = String(r.actor).toLowerCase();
+      const by = out.get(id) ?? out.set(id, new Map()).get(id)!;
+      const was = by.get(login);
+      if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
+    }
+  }
+  return out;
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

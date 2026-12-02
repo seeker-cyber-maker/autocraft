@@ -82,6 +82,7 @@ export async function storeArtifact(db: Db, taskId: number, name: string, tmp: s
     const stored = await addArtifact(db, { taskId, name, bytes, contentType: type, file: rel }, { maxCount: MAX_ARTIFACTS_PER_TASK, maxBytes: MAX_TASK_ARTIFACT_BYTES });
     if ("refused" in stored) {
       if (stored.refused === "missing") throw new ArtifactError(404, "no such task");
+      if (stored.refused === "ended") throw new ArtifactError(409, "this task is not running");
       throw new ArtifactError(413, stored.refused === "count" ? `at most ${MAX_ARTIFACTS_PER_TASK} artifacts per task` : "the task's artifacts would exceed 200 MB");
     }
     renameSync(tmp, join(artifactDir(), rel));

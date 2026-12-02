@@ -94,12 +94,12 @@ both("reseal: all four stores list and swap by compare-and-set", async (db) => {
 both("a login holds at most five live tokens per kind; runner login approval inserts the token once", async (db) => {
   await seedAccess(db, ["alice"]);
   const add = (kind: string, hash: string) => access.addToken(db, { login: "alice", hash, label: null, kind, scopes: { canAnswer: false, canAgent: true }, expiresAt: FAR });
-  for (let i = 0; i < 5; i++) assert.ok(await add("runner", `h${i}`));
-  assert.equal(await add("runner", "h5"), null);
+  for (let i = 0; i < access.TOKENS_PER_LOGIN.runner; i++) assert.ok(await add("runner", `h${i}`));
+  assert.equal(await add("runner", "h-over"), null);
   assert.ok(await add("connector", "c0"), "another kind has its own limit");
-  assert.equal((await access.listTokens(db, "Alice", "runner")).length, 5);
+  assert.equal((await access.listTokens(db, "Alice", "runner")).length, access.TOKENS_PER_LOGIN.runner);
   await access.revokeToken(db, "alice", (await access.listTokens(db, "alice", "runner"))[0]!.id, "runner");
-  assert.ok(await add("runner", "h6"));
+  assert.ok(await add("runner", "h-again"));
 
   await access.addRunnerLogin(db, { user_code: "ABCDEFGH", secret_hash: "sec", label: "box", machine: null, ip: "1.2.3.4", helper_version: "1", created_at: 1000, expires_at: 2_000_000, want_agent: 1, want_answer: 0 });
   assert.equal(await access.addRunnerLogin(db, { user_code: "ABCDEFGH", secret_hash: "sec2", label: null, machine: null, ip: null, helper_version: null, created_at: 1000, expires_at: 2_000_000, want_agent: 1, want_answer: 0 }), "code-taken");

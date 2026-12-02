@@ -118,7 +118,7 @@ export async function overview(db: Db, req: Req): Promise<PipelineOverview> {
     stages, steps,
     runner: { lastSeen: beat, alive: beat !== null && Date.now() - Date.parse(beat) < RUNNER_ALIVE_MS },
     sync: { lastFinishedAt: lastSync?.endedAt ?? high, runs },
-    counts: { queued: facts.counts.get("queued") ?? 0, running: facts.counts.get("running") ?? 0 },
+    counts: { queued: facts.counts.get("queued") ?? 0, running: facts.counts.get("running") ?? 0, waiting: facts.counts.get("waiting") ?? 0 },
   };
 }
 

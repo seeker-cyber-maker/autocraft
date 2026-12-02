@@ -2,7 +2,7 @@
 // main_ci keeps one row per head seen, and the dashboard shows the state of each repo and when it turned red.
 // Read-only: nothing is written to GitHub.
 import type { Querier } from "../mirror.ts";
-import { contextState, type CheckState } from "../github/pr-checks.ts";
+import { contextState, ownMergeCheck, type CheckState } from "../github/pr-checks.ts";
 import { trackedNames } from "../repos.ts";
 import { optionalChecks, optionalChecksOf } from "../optional-checks.ts";
 import { autocraftTexts } from "./fix-status.ts";
@@ -15,6 +15,7 @@ import { openDb } from "../db/open.ts";
 import { warmPass } from "../build/warm-queue.ts";
 import { refreshMirrorSources } from "../build/mirror-sources.ts";
 import type { RedMain } from "./no-new.ts";
+import { CI_CHECK_NAME } from "../autoci/report.ts";
 
 /**
  * Repos whose default branch counts as red (derive()), also while its newest head's checks run after a red result: the settled red
@@ -73,7 +74,7 @@ export function mainCiQuery(repos: string[]): string {
         oid committedDate messageHeadline
         statusCheckRollup { state contexts(first: 100) { nodes {
           __typename
-          ... on CheckRun { name conclusion status detailsUrl }
+          ... on CheckRun { name conclusion status detailsUrl checkSuite { workflowRun { databaseId } } }
           ... on StatusContext { context state targetUrl }
         } } }
       } } }
@@ -83,7 +84,7 @@ export function mainCiQuery(repos: string[]): string {
 }`;
 }
 
-type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null; context?: string; state?: string; targetUrl?: string | null };
+type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null; context?: string; state?: string; targetUrl?: string | null; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
 type RepoNode = {
   defaultBranchRef?: { name: string; target?: { oid?: string; committedDate?: string; messageHeadline?: string; statusCheckRollup?: { contexts?: { nodes?: (Ctx | null)[] } } | null } | null } | null;
 } | null;
@@ -97,7 +98,8 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
     const ref = data[`r${i}`]?.defaultBranchRef;
     const t = ref?.target;
     if (!ref || !t?.oid) return;
-    const checks = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c).map((c) => ({
+    // AutoCraft's own merge check says where a PR is in the merge queue, never what CI found; "AutoCraft CI" (src/autoci) is CI like any other.
+    const checks = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c && !ownMergeCheck(c)).map((c) => ({
       name: c.name ?? c.context ?? "?", state: contextState(c) as CheckState, url: c.detailsUrl ?? c.targetUrl ?? null,
     }));
     out.push({ repo, branch: ref.name, sha: t.oid, committedAt: t.committedDate ?? null, headline: t.messageHeadline ?? null, checks });
@@ -107,9 +109,11 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
 
 /** Stores heads: a new row, or the row of a head seen before with its current checks; state_changed_at moves only when the state does. Returns the state of each head, keyed `repo@sha`. */
 export async function saveHeads(db: Db, heads: Head[], at: string): Promise<Map<string, MainCiState>> {
-  const optional = await optionalChecksOf(db);
+  // Loaded here: the runner's tick loads AutoCraft CI only when its pass runs.
+  const [optional, ours] = await Promise.all([optionalChecksOf(db), import("../autoci/index.ts").then((m) => m.ciRepos(db))]);
   const saved = await saveMainHeads(db, heads.map((h) => ({
-    repo: h.repo, sha: h.sha, branch: h.branch, state: classify(h.checks, optional(h.repo)),
+    // A head of a repo whose CI AutoCraft runs gets its check from AutoCraft: until it is posted the head's CI runs.
+    repo: h.repo, sha: h.sha, branch: h.branch, state: classify(h.checks, optional(h.repo), ours.has(h.repo) ? [CI_CHECK_NAME] : []),
     failing: JSON.stringify(h.checks.filter((c) => c.state === "failure").map((c) => ({ name: c.name, url: c.url }))),
     checks: JSON.stringify(h.checks), committed_at: h.committedAt, headline: h.headline,
   })), at);

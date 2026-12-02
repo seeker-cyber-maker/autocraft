@@ -283,6 +283,68 @@ test("the open-PR references follow an edit of the PR's text, from sync and from
   assert.deepEqual((await issuesWithOpenPr(db, "a")).get(6), { number: 7, closes: true });
 });
 
+test("the sync stores each writer's latest opinion of a PR; a cut-short list or an older read leaves the newer reading", async () => {
+  const { writeItemNode } = await import("../src/mirror.ts");
+  const { loadGates } = await import("../src/data/mirror/index.ts");
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "opinions-")), "m.db"));
+  await putRepos(db, { name: "a" });
+  const pr = (opinions: { login: string; state: string }[], totalCount = opinions.length) => ({
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: 7, title: "Change", body: "", url: "https://github.com/storytold/a/pull/7",
+    author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, comments: { nodes: [] }, reviews: { nodes: [] },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "storytold/a" },
+    baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
+    latestOpinionatedReviews: { totalCount, nodes: opinions.map((o) => ({ id: `R-${o.login}`, author: { login: o.login }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", submittedAt: "2026-11-02T09:30:00Z", state: o.state })) },
+  });
+  const held = async () => (await loadGates(db, [{ repo: "a", number: 7 }])).get("a#7")?.by_login;
+  await writeItemNode(db, "a", pr([{ login: "dana", state: "CHANGES_REQUESTED" }]), new Date("2026-11-02T10:01:00Z"));
+  assert.equal(await held(), "dana");
+  await writeItemNode(db, "a", pr([{ login: "dana", state: "APPROVED" }], 30), new Date("2026-11-02T10:02:00Z"));
+  assert.equal(await held(), "dana", "a list GitHub cut short is not stored");
+  await writeItemNode(db, "a", pr([{ login: "dana", state: "APPROVED" }]), new Date("2026-11-02T10:00:00Z"));
+  assert.equal(await held(), "dana", "a read older than the stored one is not stored");
+  await writeItemNode(db, "a", pr([]), new Date("2026-11-02T10:03:00Z"));
+  assert.equal(await held(), "", "a dismissed review leaves the list");
+});
+
+test("a PR whose writer opinions did not fit the page is read once on its own, and that reading clears a stale hold", async () => {
+  const { writeItemNode } = await import("../src/mirror.ts");
+  const { loadGates } = await import("../src/data/mirror/index.ts");
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "opinions-")), "m.db"));
+  await putRepos(db, { name: "a" });
+  const opinion = (login: string, state: string) => ({ id: `R-${login}`, author: { login }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", submittedAt: "2026-11-02T09:30:00Z", state });
+  const pr = (nodes: unknown[], totalCount: number) => ({
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: 7, title: "Change", body: "", url: "https://github.com/storytold/a/pull/7",
+    author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, comments: { nodes: [] }, reviews: { nodes: [] },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "storytold/a" },
+    baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
+    latestOpinionatedReviews: { totalCount, nodes },
+  });
+  const held = async () => (await loadGates(db, [{ repo: "a", number: 7 }])).get("a#7")?.by_login;
+  await writeItemNode(db, "a", pr([opinion("dana", "CHANGES_REQUESTED")], 1), new Date("2026-11-02T10:01:00Z"));
+  assert.equal(await held(), "dana");
+  const none = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+  let targeted = 0, fail = false;
+  const client = { spent: 0, remaining: 4000, async query(q: string) {
+    if (q.includes("pullRequest(number")) {
+      targeted++;
+      if (fail) throw new Error("GitHub did not answer");
+      return { repository: { pullRequest: { latestOpinionatedReviews: { totalCount: 30, nodes: [opinion("dana", "APPROVED")] } } } };
+    }
+    // The page carries 1 of 30 opinions.
+    return { repository: { items: none, issues: none, pullRequests: { ...none, nodes: [pr([opinion("lee", "COMMENTED")], 30)] } } };
+  } };
+  fail = true;
+  await reconcileRepo(db, client, "a");
+  assert.equal(await held(), "dana", "a failed targeted read keeps the stored reading");
+  assert.equal(Number((await loadGates(db, [{ repo: "a", number: 7 }])).get("a#7")?.failures), 1, "and counts as a failed read");
+  fail = false;
+  await reconcileRepo(db, client, "a");
+  assert.equal(targeted, 2);
+  assert.equal(await held(), "", "the complete reading clears the hold");
+});
+
 test("a search page moves the mark although index lag puts neighbours slightly out of order, but not when the sort is not applied", () => {
   const o = { to: "2026-06-01T12:00:00Z", done: false, sliceNewest: null, settledBefore: "2026-06-01T11:00:00Z", prev: null };
   const lagged = pageMark(page("2026-06-01T10:00:00Z", "2026-06-01T10:05:00Z", "2026-06-01T10:02:00Z"), o);

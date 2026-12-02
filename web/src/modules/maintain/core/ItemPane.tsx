@@ -1,7 +1,7 @@
 // The item pane: one component for the item beside the Items list (split) and for the item's full page. The header never
-// scrolls: the item's ref as the heading, the GitHub button, Full page or Show list, Close in a split, the state line and one
-// line of facts (hidden on phones, where a back link leads to the list). The body below it: the chat beside the GitHub and Events
-// dock from 760 px of pane width, tabs under that.
+// scrolls: the item's ref as the heading, the GitHub button, Full page or Show list, Close in a split, the state line with the
+// duplicates marker, and one line of facts (hidden on phones, where a back link leads to the list). The body below it: the chat
+// beside the GitHub and Events dock from 760 px of pane width, tabs under that.
 import type { KeyboardEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeftIcon, ArrowsOutSimpleIcon, SidebarSimpleIcon, XIcon } from "@phosphor-icons/react";
@@ -17,6 +17,7 @@ import { githubItemUrl, itemPath } from "../../../lib/links";
 import { usePref } from "../../../shell/layoutStorage";
 import { useUser } from "../../../shell/UserContext";
 import { useIsPhone, useWidth } from "../../../shell/useMedia";
+import { Duplicates } from "./Duplicates";
 import { ItemBody, type DockSide } from "./ItemBody";
 import { StateLine } from "./StateLine";
 
@@ -80,7 +81,7 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
             {mode === "split" && <ButtonLink to={listHref} onClick={close} className="px-2" aria-label={t("Close")} title={t("Close (Esc)")}><XIcon aria-hidden /></ButtonLink>}
           </div>
         </div>
-        {d && <StateLine s={d} />}
+        {d && <StateLine s={d}><Duplicates key={`${repo}#${number}`} items={d.duplicates} /></StateLine>}
         {d && !phone && (d.people.approvedBy || d.weight !== 5 || d.link || d.head) && (
           <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-ink/60">
             {d.people.approvedBy && <span>{t("Approved for merge by {who}", { who: d.people.approvedBy })}</span>}
