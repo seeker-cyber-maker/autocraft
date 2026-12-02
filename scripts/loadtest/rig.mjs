@@ -202,6 +202,7 @@ export class Rig {
   async enqueue(kind, opts = {}) {
     const prompts = await import(join(ROOT, "src/prompts/index.ts"));
     const calls = await import(join(ROOT, "src/remote/calls.ts"));
+    const db = this.appDb ??= await (await import(join(ROOT, "src/db/open.ts"))).dbFor(this.db);
     this.cache ??= { prompts, calls, parts: new Map() };
     const nonce = `n${this.calls.size + 1}-${Math.random().toString(36).slice(2, 7)}`;
     const secs = opts.secs ?? (kind.secs[0] + Math.random() * (kind.secs[1] - kind.secs[0]));
@@ -218,7 +219,7 @@ export class Rig {
       hints: { claude: { args: prompts.claudeArgs(id, p.models[0], false, undefined, parts.system) } },
     };
     const repo = this.repos[Math.floor(Math.random() * this.repos.length)];
-    const callId = calls.enqueueCall(this.db, { promptId: id, promptVersion: "rig", tier: kind.tier, effort: p.effort, askedModel: p.models[0], bundle, items: [{ repo, number: 1 + Math.floor(Math.random() * 200) }], level: 2, maxAttempts: 3, ...(opts.parentId !== undefined && { parentId: opts.parentId }) });
+    const callId = await calls.enqueueCall(db, { promptId: id, promptVersion: "rig", tier: kind.tier, effort: p.effort, askedModel: p.models[0], bundle, items: [{ repo, number: 1 + Math.floor(Math.random() * 200) }], level: 2, maxAttempts: 3, ...(opts.parentId !== undefined && { parentId: opts.parentId }) });
     this.calls.set(nonce, { id: callId, nonce, promptId: id, tier: kind.tier, gating: !!kind.gating || opts.parentId !== undefined, followUp: opts.parentId !== undefined, keepSession: !!kind.keepSession, enqueuedAt: Date.now(), delayMs });
     return callId;
   }
@@ -236,16 +237,23 @@ export class Rig {
       await this.enqueue(k.tier === "top" && Math.random() < followUps * 2 ? { ...k, keepSession: true } : k);
     }
   }
+  /** One polling pass at a time, including any follow-up it queues. Drain and shutdown wait for the same pass. */
+  pollJobs() {
+    return this.jobPoll ??= (async () => {
+      const calls = this.cache?.calls ?? await import(join(ROOT, "src/remote/calls.ts"));
+      const db = this.appDb ??= await (await import(join(ROOT, "src/db/open.ts"))).dbFor(this.db);
+      const now = Date.now();
+      // What each polling caller does every 3 s (src/remote/calls.ts pollCall): touch seen_at, end lost leases.
+      this.db.prepare("UPDATE main.remote_calls SET seen_at = ? WHERE state IN ('queued', 'leased')").run(now);
+      await calls.expireLeases(db, now);
+      await this.collectDone();
+    })().finally(() => { this.jobPoll = null; });
+  }
   startJobEmulator() {
     if (this.jobTimer) return;
-    this.jobTimer = setInterval(async () => {
-      try {
-        const now = Date.now();
-        // What each polling caller does every 3 s (src/remote/calls.ts pollCall): touch seen_at, end lost leases.
-        this.db.prepare("UPDATE main.remote_calls SET seen_at = ? WHERE state IN ('queued', 'leased')").run(now);
-        this.cache.calls.expireLeases(this.db, now);
-        await this.collectDone();
-      } catch (e) { this.note(`job emulator: ${e.message}`); }
+    this.jobTimer = setInterval(() => {
+      if (this.jobPoll) return;
+      void this.pollJobs().catch((e) => this.note(`job emulator: ${e.message}`));
     }, Math.max(250, this.sc(3000)));
   }
   /** Queues a follow-up for every finished call that kept its session. */
@@ -258,7 +266,8 @@ export class Rig {
         if (r.state === "done" && c.keepSession && !c.followed) {
           c.followed = true;
           const k = MIX.find((m) => m.tier === "small" && !m.gating);
-          await this.enqueue({ ...k, id: "classify.haiku", gating: true }, { parentId: c.id, secs: 4 });
+          try { await this.enqueue({ ...k, id: "classify.haiku", gating: true }, { parentId: c.id, secs: 4 }); }
+          catch (e) { delete c.final; c.followed = false; throw e; }
         }
       }
     }
@@ -266,7 +275,15 @@ export class Rig {
   openCalls() { return this.db.prepare("SELECT COUNT(*) AS n FROM main.remote_calls WHERE state IN ('queued','leased')").get().n; }
   async waitDrained(maxMs) {
     const end = Date.now() + maxMs;
-    while (Date.now() < end) { if (this.openCalls() === 0) return true; await sleep(2000); }
+    while (Date.now() < end) {
+      await this.pollJobs();
+      if (this.openCalls() === 0) {
+        // A helper can finish after collection but before this count. Collect that completion's follow-up too.
+        await this.pollJobs();
+        if (this.openCalls() === 0) return true;
+      }
+      await sleep(2000);
+    }
     return false;
   }
 
@@ -298,10 +315,11 @@ export class Rig {
 
   async stop() {
     clearInterval(this.permTimer); clearInterval(this.sampleTimer); clearInterval(this.jobTimer);
+    await this.jobPoll?.catch((e) => this.note(`job emulator: ${e.message}`));
     for (const h of this.helpers) if (h) { try { process.kill(-h.pid, "SIGKILL"); } catch { /* gone */ } }
     await this.stopDashboard();
     await this.proxy.stop();
     this.ledgerServer.close();
-    try { this.db.close(); } catch { /* ignore */ }
+    try { if (this.appDb) await this.appDb.close(); else this.db?.close(); } catch { /* ignore */ }
   }
 }
