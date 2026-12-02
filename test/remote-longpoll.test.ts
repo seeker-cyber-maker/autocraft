@@ -60,18 +60,32 @@ describe("long-polling claims", async () => {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const state = async (id: number) => (await db.prepare("SELECT state FROM remote_calls WHERE id = ?").get(id) as { state: string }).state;
 
-  test("a held claim takes a call queued by another process within a second; a repeat of its request id gets the same lease", async () => {
+  test("a held claim takes a call queued by another process within a second; a repeat of its request id gets the same lease", async (t) => {
+    // Queue work only after both HTTP requests have reached the same hold; keep the real hold and attach behavior.
+    const holding = Promise.withResolvers<InstanceType<typeof Ticket>>();
+    const hold = ClaimWaits.prototype.hold;
+    t.mock.method(ClaimWaits.prototype, "hold", function (this: InstanceType<typeof ClaimWaits>, ...args: Parameters<typeof hold>) {
+      const reply = hold.apply(this, args);
+      holding.resolve(args[0]);
+      return reply;
+    });
     const first = claim("bob", { requestId: "longpoll-same-0001" });
-    await sleep(100);
+    const ticket = await Promise.race([holding.promise, first.then(() => { throw new Error("the first claim completed before entering its hold"); })]);
+    const joined = Promise.withResolvers<void>();
+    const attach = ticket.attach.bind(ticket);
+    t.mock.method(ticket, "attach", (signal: AbortSignal) => {
+      attach(signal);
+      joined.resolve();
+    });
     const again = claim("bob", { requestId: "longpoll-same-0001" });
-    await sleep(200);
+    await Promise.race([joined.promise, again.then(() => { throw new Error("the repeated claim completed before joining its hold"); })]);
     const at = Date.now();
     const id = await enqueue();
     const [a, b] = await Promise.all([first, again]);
     assert.equal(a.reply.lease?.id, id);
     assert.equal(b.reply.lease?.secret, a.reply.lease?.secret);
     assert.ok(Date.now() - at < 4000, `answered ${Date.now() - at} ms after the call was queued, well before the 5 s hold ended`);
-    // Under a loaded test run the claim can reach the server late, so only that it was held is fixed.
+    // Both requests joined the hold before the call was queued.
     assert.ok(a.held > 0, "the reply says how long it waited");
   });
 
