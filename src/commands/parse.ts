@@ -6,6 +6,7 @@
 //                                     `it` after a command word is the item (plan it, then implement it)
 //   fix 1 and 3, drop 2, then merge   plan parts by number
 //   urgent / weight 8                 a weight, alone or beside commands
+//   merge urgent / implement weight 3 a weight after a command word, in the same list item (statedWeight finds these for the router)
 //   yes / lgtm / go                   runs the open recommendation (alone, or with a weight)
 //   yes but drop 3                    a yes, then the commands that change it
 //   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate of an item
@@ -18,6 +19,8 @@
 //                                     (doubt.ts colonEnd): one that puts the merge off ("keep it open") is don't merge, any other
 //                                     runs nothing; after a merge, words that doubt or take it back anywhere in the tail
 //                                     ("merge: cancel that") are the router's, and a tail of only yes or thanks adds nothing
+//   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; words that
+//                                     doubt or take it back, a condition or a clause about the process are the router's
 //   Fix-up please. <words>            a first sentence that is only entry commands, then their instructions: the colon form
 //   please stop / merge, thanks       politeness around the whole message (please, thanks); a leading no and a trailing
 //                                     "for now" only beside a hold ("no, wait", "hold for now")
@@ -231,6 +234,22 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   // An update's instructions run as a change: words that take it back ("merge main: cancel that") leave it to the router too.
   if (r.parts.some((p) => p.word === "update") && TAKES_BACK.test(plainTail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
+  // clause about the process.
+  const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
+  if (closes && !r.items.length && !r.yes) {
+    // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
+    const bare = r.parts.some((p) => p.word === "close" && !p.reason);
+    const whole = bare ? readClose(`close ${tail}`) : null;
+    const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
+    const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
+    const said = whole ? "" : named ? split![2]!.trim() : tail;
+    if (said ? instructionTail(said, { plans: false, final: true }) && colonEnd(said) === null : named !== null) {
+      const comment = said.slice(0, COMMAND_TEXT_MAX);
+      const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
+      return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
+    }
+  }
   const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review");
   if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);
@@ -257,9 +276,7 @@ function readList(text: string, repo: string | undefined, titles = false): ListR
   let yes = false;
   let firstRead: boolean | null = null;
   const push = (p: CommandPart): void => { if (!parts.some((q) => JSON.stringify(q) === JSON.stringify(p))) parts.push(p); };
-  for (const raw of inline.text.split(/\s*[,;\n]\s*|[.!]+\s+|\s+(?:and\s+then|then|and|&)\s+/i)) {
-    const seg = raw.trim().replace(/^(?:(?:and then|then|and) )+/i, "").replace(/[.!]+$/, "").trim();
-    if (!seg) continue;
+  for (const seg of listSegments(inline.text)) {
     const ok = readSegment(seg, parts, push, weights, () => { yes = true; }, titles);
     firstRead ??= ok;
     if (!ok) unknown.push(seg);
@@ -272,18 +289,41 @@ function readList(text: string, repo: string | undefined, titles = false): ListR
   return { kind: "read", parts, items: inline.items, yes, weight: weights.size ? [...weights][0]! : null, last: inline.last };
 }
 
+/** The items of a list: split at commas, semicolons, new lines, full stops, `and` or `then`, each without its joining words. */
+function listSegments(text: string): string[] {
+  return text.split(/\s*[,;\n]\s*|[.!]+\s+|\s+(?:and\s+then|then|and|&)\s+/i)
+    .map((raw) => raw.trim().replace(/^(?:(?:and then|then|and) )+/i, "").replace(/[.!]+$/, "").trim())
+    .filter(Boolean);
+}
+
+/**
+ * The weight a message states in the exact match's own forms, for the router (read.ts), which reads the rest: a list item that is
+ * a weight (`low`, `weight 3`) or a command word with one after it (`implement low`), the items split as a command list splits.
+ * Weight words inside prose ("fix the low contrast"), after a colon on their line ("levels: high, low") or on quoted lines never
+ * count. null when there is none, or two different ones.
+ */
+export function statedWeight(text: string, opts: Pick<ParseOptions, "slug" | "repo"> = {}): number | null {
+  let s = text.trim().replace(/[‘’]/g, "'");
+  const names = [opts.slug ?? []].flat().filter(Boolean);
+  if (names.length) s = s.replace(mentionRe(names), "");
+  const lines = commentLines(s).map((line) => line.replace(/:(?!\/\/)[\s\S]*$/, ""));
+  const weights = new Set<number>();
+  for (const seg of listSegments(pullItems(lines.join("\n"), opts.repo).text)) {
+    const low = norm(seg.replace(POLITE_LEAD, "").replace(TRAILER_RE, ""));
+    const joined = JOINED_WEIGHT.exec(low);
+    const n = weightOf(low) ?? (joined && (YES_WORDS.includes(joined[1]!) || bareCommand(joined[1]!)) ? weightOf(joined[2]!) : null);
+    if (n !== null) weights.add(n);
+  }
+  return weights.size === 1 ? [...weights][0]! : null;
+}
+
 /** One segment of a command list; false when it is no command. */
 function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) => void, weights: Set<number>, sayYes: () => void, titles: boolean): boolean {
   const low = norm(seg);
   if (YES_WORDS.includes(low)) { sayYes(); return true; }
-  if (isWeightWord(low)) { weights.add(WEIGHT_WORDS[low]); return true; }
-  const w = /^weight (\d+)$/.exec(low);
-  if (w) {
-    const n = Number(w[1]);
-    if (n < WEIGHT_MIN || n > WEIGHT_MAX) return false;
-    weights.add(n);
-    return true;
-  }
+  const alone = weightOf(low);
+  if (alone !== null) { weights.add(alone); return true; }
+  if (/^weight \d+$/.test(low)) return false;
   const reason = readClose(seg);
   if (reason) { push({ word: "close", reason }); return true; }
   const named = /^(fix|drop|skip|leave out)\s+(?:(?:parts?|findings?)\s+)?(.+)$/i.exec(seg);
@@ -318,12 +358,46 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
     push({ word: "ignore", args: ignore[1]! });
     return true;
   }
+  // "merge urgent", "implement weight 3": a command word with its weight after it.
+  const joined = JOINED_WEIGHT.exec(low);
+  if (joined) {
+    const n = weightOf(joined[2]!);
+    if (n === null) return false;
+    if (YES_WORDS.includes(joined[1]!)) {
+      sayYes();
+      weights.add(n);
+      return true;
+    }
+    const c = bareCommand(joined[1]!);
+    if (!c) return false;
+    push(c);
+    weights.add(n);
+    return true;
+  }
+  const c = bareCommand(low);
+  if (!c) return false;
+  push(c);
+  return true;
+}
+
+/** A list item's words before a trailing weight, and the weight as written: `merge urgent`, `implement it weight 3`. */
+const JOINED_WEIGHT = new RegExp(`^(.+?) (${Object.keys(WEIGHT_WORDS).join("|")}|weight \\d+)$`);
+
+/** A weight as a list item writes it (`urgent`, `weight 3`), or null: other words, or a number out of range. */
+function weightOf(low: string): number | null {
+  if (isWeightWord(low)) return WEIGHT_WORDS[low];
+  const w = /^weight (\d+)$/.exec(low);
+  const n = w ? Number(w[1]) : NaN;
+  return n >= WEIGHT_MIN && n <= WEIGHT_MAX ? n : null;
+}
+
+/** The command a bare command word names, `it` after it allowed ("plan it"); null for anything else. */
+function bareCommand(low: string): CommandPart | null {
   // "plan it", "review it": the item the message is on, as "merge it" is.
   const c = commandOf(low) ?? commandOf(low.replace(OBJECT, ""));
-  if (!c || c.word === "drop" || c.word === "autorepin" || c.word === "ignore") return false;
+  if (!c || c.word === "drop" || c.word === "autorepin" || c.word === "ignore") return null;
   // `fix` with no part is the fix-up: it fixes every finding nobody dropped.
-  push({ word: c.word === "fix" ? "fix-up" : c.word });
-  return true;
+  return { word: c.word === "fix" ? "fix-up" : c.word };
 }
 
 /** Work that runs before a merge, never after it. */

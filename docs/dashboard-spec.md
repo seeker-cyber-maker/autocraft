@@ -35,7 +35,7 @@ Open items count by their label (Not started, Working, Waiting, Waiting for auth
 
 ## Pages
 
-The rail lists Home, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Repos, Downloads, Audit log); an Admin group for operators (Users and access, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits); and Help. A page the reader may not open is left out.
+The rail lists Home, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
 
 The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Items, Work queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
 
@@ -113,7 +113,7 @@ One page from `GET /api/progress`, `GET /api/v2/stats`, `GET /api/v2/stats/headl
 - **Items closed or merged per hour, by anyone**: the last 24 hours, with how many AutoCraft did.
 - **By repo**: a sortable table (cards on phones); repo names link to Items for that repo.
 - **Work of the last 7 days**: per task kind, how many tasks ended and how (pushed, replied, nothing to do, needs decision, failed, cancelled) and the tries lost to infrastructure; staff also see the cost, and how many turns reported none.
-- **Inference cost** (operators and maintainers): a 7, 30 or 90 day period; tiles for spend (and calls that reported no cost), calls and tokens; spend per UTC day stacked by model (the four models with the most spend, the rest as other models); a table by model, by step or by repo with calls, input, output, cache read, cache write and spend.
+- **Inference cost** (operators and maintainers): a 7, 30 or 90 day period; tiles for spend (and calls that reported no cost), calls and tokens; spend per UTC day stacked by step (the default) or by model (the four with the most spend, the rest as other steps or other models); cost per call by step (over the calls that reported a cost; "not reported" when none did); input and output tokens by step; a table by model, by step or by repo with calls, input, output, cache read, cache write and spend.
 - **Details**, folded: model calls per step per hour (last 24 hours) or day (last 7 days), one chart per step with a dot on buckets with failed calls, and the totals as a table. Read only while open.
 
 Charts are drawn by the app (no chart library) and give their numbers as text beside them.

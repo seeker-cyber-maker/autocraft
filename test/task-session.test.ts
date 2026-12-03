@@ -17,7 +17,7 @@ import { lintPlan, readLint } from "../src/task/lint/index.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
-import { logsFirst, runTask, sessionInput, sessionFor, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
+import { DEPENDENCY_FETCH_DOWN, logsFirst, runTask, sessionInput, sessionFor, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -311,5 +311,71 @@ test("a review reads the discussion maintainers first, gets the default branch's
   assert.equal(result?.findings?.[0]?.detail, "", "what the fix turn left is not posted");
   assert.doesNotMatch(result?.reply ?? "", /AGENTS\.txt|repo-docs/);
   assert.deepEqual(result?.conflicts?.map((c) => c.statement), ["demo#3 (2026-01-01): We will not add a second config format."], "a conflict names a listed statement");
+  await t.close();
+});
+
+test("a session that fails after its last fetch_dependencies call failed in AutoCraft's infrastructure ends on that call's layer, not as a try", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const at = new Date().toISOString();
+  const wsId = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "demo", base_sha: HEAD1, env_id: "k", state: "ready", state_at: at, created_at: at, updated_at: at }).returning("id")))!.id);
+  /** A model call whose session made the fetch_dependencies calls `fetches` (their stored results), then a successful read. */
+  const modelCall = async (fetches: object[]): Promise<string> => {
+    const call = Number((await db.get(db.k.insertInto("remote_calls").values({
+      step: "fix", stage: 1, prompt_id: "task.fix", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state: "done",
+      since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
+    }).returning("id")))!.id);
+    const agentRun = Number((await db.get(db.k.insertInto("agent_runs").values({
+      step: "fix", stage: 1, prompt_id: "task.fix", prompt_version: "1", provider: "remote", model: "opus", state: "done", started_at: at, call_id: call,
+    }).returning("id")))!.id);
+    const row = (tool: string, result: object) => ({ workspace_id: wsId, run_id: agentRun, tool, args: "{}", state: "done", result: JSON.stringify(result), created_at: new Date().toISOString() });
+    await db.run(db.k.insertInto("workspace_calls").values([...fetches.map((f) => row("fetch_dependencies", f)), row("read", { text: "fn main() {}" })]));
+    return String(call);
+  };
+  const runWith = async (id: number, fetches: object[]) => {
+    const callId = await modelCall(fetches);
+    const deps: SessionDeps = {
+      turn: async () => ({ callId, report: { outcome: "failed", summary: "Cargo.lock could not be updated" }, cost: 0 }),
+      workspace: {
+        workspaceFor: async (_db, s, seed) => ({ id: String(wsId), repo: s.item.repo, head: seed.ref! }),
+        placeInputs: async () => {},
+        readChange: async () => null,
+        releaseWorkspace: async () => {},
+      },
+      taskState: async () => "running",
+      inputs: {
+        item: async () => ({ title: "Bump craft-libs", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+      },
+    };
+    return await runTask(db, task(id, { kind: "do", scope: "read-only", pushes: false, trigger: {} }), run(id, id), kind("do"), deps);
+  };
+
+  const mirror = { text: "failed: the crate mirror did not accept connections within 30 s", isError: true, infra: true, layer: "network" };
+  const down = await runWith(30, [mirror]);
+  assert.ok(down.end === "infra" && down.layer === "network", JSON.stringify(down));
+  assert.ok(down.end === "infra" && down.error.startsWith(DEPENDENCY_FETCH_DOWN) && down.error.includes("crate mirror"), "the error names the fetch's failure");
+
+  const cargo = { text: "failed: cargo fetch exited 101 after 3 s\nerror: no matching package named `craft-lib`", isError: true };
+  const work = await runWith(31, [cargo]);
+  assert.ok(work.end === "outcome" && work.outcome === "failed", "cargo refusing the change is the work's failure");
+  const fetchedLater = await runWith(32, [mirror, { text: "cargo fetch finished in 3 s through the crate mirror." }]);
+  assert.ok(fetchedLater.end === "outcome" && fetchedLater.outcome === "failed", "a later fetch that worked leaves the failure the work's");
+
+  // Three infra fetch rows in a row are the mirror's failure, not the workspace having stopped.
+  const three = await runWith(33, [mirror, mirror, mirror]);
+  assert.ok(three.end === "infra" && three.layer === "network" && three.error.startsWith(DEPENDENCY_FETCH_DOWN), JSON.stringify(three));
+
+  // Past the cap of earlier ends for the task, the run ends with the outcome the session reported.
+  const tried = new Date().toISOString();
+  await db.run(db.k.insertInto("tasks").values({ id: 34, repo: "demo", number: 7, kind: "do", scope: "read-only", state: "running", created_at: tried }));
+  for (let i = 1; i <= 2; i++) {
+    await db.run(db.k.insertInto("task_runs").values({
+      task_id: 34, try: 1, runner_login: "maintainer", claimed_at: tried, ended_at: tried, end_kind: "infra", layer: "network",
+      error: `${DEPENDENCY_FETCH_DOWN}: the crate mirror did not accept connections`, turns: 1, cost: 0,
+    }));
+  }
+  const capped = await runWith(34, [mirror, mirror, mirror]);
+  assert.ok(capped.end === "outcome" && capped.outcome === "failed", JSON.stringify(capped));
   await t.close();
 });

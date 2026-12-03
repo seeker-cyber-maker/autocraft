@@ -74,6 +74,13 @@ export function startCluster(o) {
       return undefined;
     },
     deletePod(ns, name) { if (pods.delete(key(ns, name))) counts.podDeletes++; },
+    resizePodCpu(ns, name, container, cpu) {
+      const p = pods.get(key(ns, name));
+      const c = p?.spec?.containers?.find((x) => x.name === container);
+      if (!c) throw err(404, `pods "${name}" not found`);
+      c.resources = { ...c.resources, requests: { ...c.resources?.requests, cpu } };
+      return p;
+    },
     podLog: () => "",
     listPvcs: (ns, sel) => [...pvcs.values()].filter((p) => p.metadata.namespace === ns && matches(p.metadata.labels, sel)),
     createPvc(ns, pvc) {

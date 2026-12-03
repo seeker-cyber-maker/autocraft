@@ -2,7 +2,8 @@
 // for the warm store (src/build/pods.ts warmPod, src/warm/). Only environments with `warmWriter` take them (tasks.ts claim).
 // - Which repos (warmCoverage): every repo in the pipeline scope, once any repo's publish was trimmed (src/warm/trim.ts):
 //   until then a publish could grow by a whole target per dependency repin, so only the repos an operator added are built.
-//   An operator's `warm_repos` adds a repo before that, and `warm_repos_excluded` leaves one out.
+//   An operator's `warm_repos` adds a tracked repo, before that point and whatever its pipeline switch, and
+//   `warm_repos_excluded` leaves one out.
 // - The main-CI poll calls warmPass: a repo whose current head (main_ci) has no warm build with the writer's toolchain
 //   image gets one queued task, unless one is already queued or running. A new head or a new toolchain image both count.
 // - At claim the queued task takes the newest head, so merges that land while it waits share one build (warmClaim).
@@ -22,6 +23,7 @@ import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { currentJobId } from "../agents/call.ts";
 import { scopeRepos } from "../runner/scope.ts";
+import { trackedNames } from "../repos.ts";
 import { toolchainImage, type KubeSettings } from "./pods.ts";
 import { repoToolchain, repoToolchains } from "./toolchain-choice.ts";
 
@@ -50,15 +52,16 @@ export type WarmCoverage = {
   /** Since when every pipeline repo is covered (the first trimmed publish), or null while only added repos are. */
   allSince: string | null;
   added: string[]; excluded: string[];
-  /** The repos in the pipeline scope the producer builds, and why. */
+  /** The tracked repos the producer builds, and why. */
   repos: { repo: string; why: "pipeline" | "added" }[];
 };
 
 export async function warmCoverage(db: Db): Promise<WarmCoverage> {
-  const [c, inScope, trimmed] = await Promise.all([readConfig(db, CONFIG_KEYS), scopeRepos(db, { for: "builds" }), loadTrimmedPublish(db)]);
+  const [c, inScope, tracked, trimmed] = await Promise.all([readConfig(db, CONFIG_KEYS), scopeRepos(db, { for: "builds" }), trackedNames(db), loadTrimmedPublish(db)]);
   const added = c.warmRepos, excluded = c.warmReposExcluded;
   const allSince = trimmed ? trimmed.at : null;
-  const repos = [...inScope].sort().filter((r) => !excluded.includes(r) && (allSince || added.includes(r)))
+  // An added repo is covered whatever its pipeline switch: work a person starts runs in a repo that is off too.
+  const repos = [...tracked].sort().filter((r) => !excluded.includes(r) && (added.includes(r) || (allSince !== null && inScope.has(r))))
     .map((repo) => ({ repo, why: added.includes(repo) ? "added" as const : "pipeline" as const }));
   return { allSince, added, excluded, repos };
 }

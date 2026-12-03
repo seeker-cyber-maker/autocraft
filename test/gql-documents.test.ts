@@ -17,6 +17,7 @@ import { authorIdsQuery } from "../src/author-ids.ts";
 import { lockField, visibilityField } from "../src/build/mirror-sources.ts";
 import { aliasedQuery } from "../src/github/aliased.ts";
 import { checksField } from "../src/item/ci-poll.ts";
+import { MERGED_PRS_FIELD } from "../src/deps/on-default.ts";
 
 const SRC = new URL("../src", import.meta.url).pathname;
 
@@ -83,7 +84,7 @@ function scan(file: string, src: string): Found[] {
 const walk = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith(".ts") ? [join(dir, e.name)] : []);
 
-const KNOWN: Record<string, string> = { ORG: "storytold", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS };
+const KNOWN: Record<string, string> = { ORG: "storytold", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD };
 
 // Documents with computed parts, called with plausible arguments. Keyed by source file.
 const BUILT: Record<string, string[]> = {

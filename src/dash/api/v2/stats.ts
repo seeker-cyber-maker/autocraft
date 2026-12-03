@@ -65,7 +65,7 @@ export async function cost(db: Db, req: Req): Promise<CostResponse> {
   const from = new Date(start).toISOString();
   const s = await loadCallSpend(db, { from, vis: { hidden: await hiddenRepos(db, req), staff: true } });
 
-  const perDay = Array.from({ length: days }, (_, i) => ({ day: new Date(start + i * DAY_MS).toISOString().slice(0, 10), usd: 0, calls: 0, models: [] as { model: string; usd: number }[] }));
+  const perDay = Array.from({ length: days }, (_, i) => ({ day: new Date(start + i * DAY_MS).toISOString().slice(0, 10), usd: 0, calls: 0, models: [] as { model: string; usd: number }[], steps: [] as { step: string; usd: number }[] }));
   const dayAt = new Map(perDay.map((d) => [d.day, d]));
   const models = new Map<string, SpendTotals>();
   let total = ZERO;
@@ -78,7 +78,14 @@ export async function cost(db: Db, req: Req): Promise<CostResponse> {
     d.calls += r.calls;
     if (r.usd > 0) d.models.push({ model: r.model, usd: r.usd });
   }
-  for (const d of perDay) d.models.sort((a, b) => b.usd - a.usd);
+  for (const r of s.daySteps) {
+    const d = dayAt.get(r.day);
+    if (d && r.usd > 0) d.steps.push({ step: r.step, usd: r.usd });
+  }
+  for (const d of perDay) {
+    d.models.sort((a, b) => b.usd - a.usd);
+    d.steps.sort((a, b) => b.usd - a.usd);
+  }
   return {
     now: new Date(now).toISOString(), days, from, total, perDay,
     models: [...models].map(([model, t]) => ({ model, ...t })).sort(bySpend),

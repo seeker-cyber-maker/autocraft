@@ -27,8 +27,10 @@ import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead 
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
+import { idleReady } from "../build/workspace-idle.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
+import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
@@ -493,7 +495,8 @@ export type StoredChecksRow = { head: string; overall: string; checks: StoredChe
  */
 export function ciSummary(o: { head: string; stored: StoredChecksRow | null; optional: readonly string[]; noCi: boolean; approvedRunsPending: boolean }): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
   if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unreported", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
-  const checks = o.stored.checks.filter((c) => !o.optional.includes(c.name));
+  const isOptional = optionalMatcher(o.optional);
+  const checks = o.stored.checks.filter((c) => !isOptional(c.name));
   const failed = checks.filter((c) => c.state === "failure");
   const running = checks.filter((c) => c.state === "pending").length;
   // Without check names (an older reading) the stored overall decides.
@@ -956,9 +959,9 @@ const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
 
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
- * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces starting, seeding
- * or ready, below its `workspaceSlots`), or the item's live pushing session already holds a ready workspace (`pool.holds`),
- * which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
+ * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
+ * seeding or ready and running or about to run something, below its `workspaceSlots`), or the item's live pushing session
+ * already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
  */
@@ -977,17 +980,21 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   };
 }
 
-/** The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. */
+/**
+ * The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. A ready
+ * one holds it only while it runs or is about to run something (src/build/workspace-idle.ts): the launcher parks an idle one when
+ * another waits for its slot.
+ */
 const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
 
 /**
- * The session environment's slot use for podsOf: the workspaces that hold a slot, plus the claimed model runs that have none
- * yet (a run's workspace is recorded only once it is ready) and whose session holds no workspace counted already; and, only
- * when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
+ * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
+ * holds no workspace counted already; and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
-async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
+export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
@@ -996,17 +1003,20 @@ async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ acti
   const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
     loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
   ]));
-  const rows = [...workspaces.values()];
+  const all = [...workspaces.values()];
   const readyAt = new Map<string, string>();
-  for (const w of rows) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  // The items whose live pushing session holds a ready workspace among the rows: their next task reuses it.
+  for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
+  // The items whose live pushing session holds a ready workspace among all the rows (idle ones too): their next task reuses it.
   const holders = (): Set<string> => {
-    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+    const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
+  const unplaced = runs.filter((r) => r.runner !== null && r.workspaceId === null);
+  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
+  const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
+  const rows = all.filter((w) => !idle.has(w.id));
   let active = rows.length;
   if (active >= slots) return { active, holders: holders(), readyAt };
-  const unplaced = runs.filter((r) => r.runner !== null && r.workspaceId === null);
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
   const counted = new Set(rows.map((w) => String(w.id)));
   const holding = new Set(sessions.filter((s) => s.workspaceId !== null && counted.has(s.workspaceId)).map((s) => s.id));
@@ -1029,7 +1039,7 @@ async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ acti
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);
-  const pool = await workspacePool(db, envs);
+  const pool = await workspacePool(db, envs, nowMs);
   const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) });
   return pushes ? pods.workspace : pods.readOnly ?? pods.workspace;
 }
@@ -1141,8 +1151,9 @@ function changeOf(it: { changed_files: number | null; additions: number | null; 
  */
 function redMainChangeOf(it: { head_ref: string | null; changed_files: number | null; additions: number | null; deletions: number | null }, now: MainNow | null, fails: MainFailures | null, optional: string[]): NonNullable<PrFacts["redMainChange"]> {
   const targetChecks = fails ? [...new Set(failuresOf(fails.keys).flatMap((t) => (t.check ? [t.check] : [])))] : [];
+  const isOptional = optionalMatcher(optional);
   const main = !now ? null : !now.red || !now.at ? { sha: now.sha, red: now.red }
-    : { sha: now.sha, red: true, at: now.at, checks: targetChecks.length && fails?.headSha === now.at ? targetChecks : (now.failing ?? []).filter((c) => !optional.includes(c)) };
+    : { sha: now.sha, red: true, at: now.at, checks: targetChecks.length && fails?.headSha === now.at ? targetChecks : (now.failing ?? []).filter((c) => !isOptional(c)) };
   return { branch: it.head_ref ?? "", change: changeOf(it), main, ...(fails ? { targetsAt: fails.headSha } : {}) };
 }
 
@@ -1261,7 +1272,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     })).then((xs) => new Map(xs)),
     Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince, releasedAt)] as const)).then((xs) => new Map(xs)),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
-    workspacePool(db, envs),
+    workspacePool(db, envs, nowMs),
     loadLanding(db, prHeads),
     prKeys.length ? githubIdentity(db) : Promise.resolve(null),
     loadEjectionsAt(db, prHeads),
@@ -1510,11 +1521,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       place: placeOf(row, head, membership?.batchId ?? null),
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
-      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}) } : null,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
-      humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? "human-review" : null,
+      humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,
+      carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
       changesRequested: changesRequestedOf(k, row),
       reviewsUnread: reviewsUnreadOf(k),

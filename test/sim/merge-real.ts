@@ -239,7 +239,8 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         branches.set(`${repo}:${to}`, from);
         return ok();
       }
-      case "diff": return ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+      // The simulated trees hold none of the files a dependency reader reads: a name-only diff limited to paths lists none.
+      case "diff": return a.includes("--name-only") && a.includes("--") ? ok("") : ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
       default: return miss(`git ${a[0]}`);
     }
   };

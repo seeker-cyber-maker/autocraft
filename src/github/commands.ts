@@ -12,7 +12,7 @@
 // most one "link your account" answer a week, and only when GitHub reports write access on the repo, so a stranger cannot make the
 // app write. Answers go through write.ts.
 import { actorOf, type AccessRow } from "../data/access/index.ts";
-import { loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
+import { hasSyncRequests, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
@@ -367,6 +367,9 @@ async function waitsForRead(db: Db, r: Row, now: Date): Promise<boolean> {
   return true;
 }
 
+/** Whether the mirror has a copy of the command's item. */
+const inMirror = async (db: Db, r: Row): Promise<boolean> => (await loadItems(db, [{ repo: r.repo, number: r.number }], "ref")).size > 0;
+
 /** The answer posted on GitHub for a carried-out command. */
 export function answerText(r: { login: string; state: string; result: string | null; command?: string }): string {
   return r.state === "done" || r.command === "answer" ? `@${r.login} ${r.result}` : `@${r.login} ${r.command === "autorepin" ? "Autorepin not changed" : "Not added to the merge queue"}: ${r.result}.`;
@@ -435,8 +438,11 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
     if (r.state === "queued") {
       if (!coreOn) continue;
       if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) await expire(db, d, r, now);
-      // No GitHub call while the PR waits for a read since the comment (see waitsForRead); a command that pins no head does not wait.
-      else if (pinned(r) && await waitsForRead(db, r, now)) continue;
+      // No GitHub call while the PR waits for a read since the comment (see waitsForRead); a command that pins no head does not
+      // wait, unless its item is not in the mirror yet (an issue opened a moment ago): then it waits only while a read of the item
+      // is still queued, which this pass makes before it carries commands out, rather than reach request() before the item is known.
+      // Once that read is done or dropped and the item is still missing (moved, other owner), the command runs and request() refuses it.
+      else if (pinned(r) ? await waitsForRead(db, r, now) : !await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) continue;
       else {
         calls++;
         const out = await carryOutAnswer(db, d, r, deps, now);

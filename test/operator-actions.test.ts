@@ -34,6 +34,18 @@ test("optional checks are kept per repo, only for tracked repos, and listed from
   assert.deepEqual(await optionalChecks(db, "app"), []);
 });
 
+test("an optional check may be a workflow prefix ending in *, never a bare *, and the seen checks offer each workflow's prefix", async () => {
+  const db = await world();
+  await assert.rejects(() => setOptionalCheck(db, "op", "app", " * ", true), /every check/);
+  await db.run(db.k.insertInto("pr_checks").values({ repo: "app", number: 1, head_oid: "h1", overall: "failure", checks: JSON.stringify([{ name: "sonarcloud / SonarCloud Scan" }, { name: "build" }]), fetched_at: t }));
+  const seen = await seenChecks(db, "app");
+  assert.ok(seen.includes("sonarcloud / *"), "the workflow's prefix is offered");
+  assert.ok(seen.includes("sonarcloud / SonarCloud Scan") && seen.includes("build"), "next to the names seen");
+  assert.equal(seen.filter((n) => n === "sonarcloud / *").length, 1);
+  assert.equal(await setOptionalCheck(db, "op", "app", "sonarcloud / *", true), true);
+  assert.deepEqual(await optionalChecks(db, "app"), ["sonarcloud / *"]);
+});
+
 test("a PR held by a merge-car ejection at its current head is released by setting that ejection aside", async () => {
   const db = await world();
   await recordEjections(db, [{ repo: "app", number: 1, head: "h1", car: 7, at: t, source: "split", reason: "it failed alone" }]);

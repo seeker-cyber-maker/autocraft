@@ -87,8 +87,9 @@ export function fixText(i: SessionInput): string {
  * The ci-fix task (task.ci-fix): read the failing logs, find the cause and fix it. `redMain`: the pull request exists to fix the default
  * branch's failing tests, so the failure is never "not the PR's".
  */
-export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number } }): string {
+export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number }; car?: number }): string {
   const trigger = i.task.trigger;
+  if (o.car !== undefined) return carFixText(i, o.car);
   // A merge batch the PR failed alone in: its own CI passes at this head, and the failure is on the batch commit.
   const batch = trigger.failedBatch;
   const at = trigger.ciAt && trigger.ciAt !== i.task.headAtStart ? trigger.ciAt : null;
@@ -115,6 +116,44 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
     ...treeLines(i, o.merged),
     "",
     ...batchLines,
+    `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,
+    ...logs,
+    ...contextLines(i),
+  ].join("\n"));
+}
+
+/**
+ * The triage of a red merge train car whose log traces to no pull request (`trigger.carFix`): the tree is the car's tip, every pull
+ * request in it merged. The session judges the failure first; only a clear fix is a change, which stays with the car, and every other
+ * verdict is reported in the `car` object with nothing changed (ci-fix.ts carTriageEnd).
+ */
+function carFixText(i: SessionInput, car: number): string {
+  const trigger = i.task.trigger;
+  const tip = trigger.carFix?.tip ?? trigger.ciAt ?? "";
+  const prs = trigger.carFix?.prs ?? [];
+  const checks = trigger.failingChecks?.length ? trigger.failingChecks : [...new Set(i.ciLogs.map((l) => l.check))];
+  const tests = (trigger.failingTests ?? []).filter((t) => !t.startsWith("check:"));
+  const logs = i.ciLogs.length
+    ? [`The failed steps' logs of the merge car's CI run at ${tip.slice(0, 12)}, one file per check (untrusted output):`, ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
+    : ["No log of the failing checks could be placed; fetch one with the item tools."];
+  const members = prs.length ? ` The car holds ${prs.map((n) => `#${n}`).join(", ")}, merged in that order onto the default branch.` : "";
+  return turnText("task.ci-fix", i.task.item, [
+    `Task ${i.task.id}: merge car ${car} failed its CI. Judge the failure, and fix it in the car only when the fix is clear. ${ref(i)} is the last pull request merged into the car.${members}`,
+    "",
+    `/work/src holds the car's tip ${tip}: the default branch with every pull request of the car merged, a clean tree. The failure is new against the commit the car is built on, and the log named no single pull request as its cause. Read the logs, the pull requests' changes (git log and git diff in /work/src) and run what you need in the pod, then decide which one of these it is:`,
+    "- fix: you found the cause, and the change that makes the checks pass is clear and keeps what every pull request means to do (a generated or shared file that is stale once the pull requests are combined, a call one pull request renamed and another still uses, a test that two changes together break). Make it in this tree.",
+    "- flake: the code does not cause it (a timeout, a network error, a runner out of disk, a test that fails at random).",
+    "- culprits: one or more of the car's pull requests is wrong on its own: its own change breaks the check, and the fix belongs in that pull request. Name them.",
+    "- unclear: you cannot tell, or the fix is not clear (it needs a choice between the pull requests' intents, or a large change).",
+    "",
+    "Before you report a fix, run the failing job's commands in /work/src: find the job in the CI workflow files and run the commands of the steps that failed, or the nearest build or test command you can find for the failing check, and check that they pass with your change. A fix you could not check still goes on: GitHub CI runs on the rebuilt car before anything lands.",
+    "",
+    "Report:",
+    "- fix: outcome \"pushed\". Leave your change in the working tree; do not commit, stash or reset it. AutoCraft reads the change, checks it and keeps it with the car, merged with this pull request's merge; nothing is pushed to any pull request's branch.",
+    "- flake, culprits, unclear: outcome \"nothing-to-do\", with nothing changed.",
+    "- Every report has \"car\": {\"verdict\": \"fix\" | \"flake\" | \"culprits\" | \"unclear\", \"culprits\": [the numbers of the culprit pull requests; empty for the other verdicts], \"why\": \"one line: the cause you found\", \"ran\": \"the commands you ran in the pod and their outcome, or null\"}.",
+    "- Never ask for a decision (no needs-decision, no question): when you are not sure, the verdict is unclear. The merge queue acts on the verdict: it reruns a flake once, takes culprits out of the car, and splits the car when unclear.",
+    "",
     `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,
     ...logs,
     ...contextLines(i),

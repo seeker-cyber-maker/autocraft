@@ -1,19 +1,24 @@
 // The train's car CI on GitHub (src/merge/train/ci.ts): green only on the exact commit with every check ended and passed, the first
 // failed job found while its run still goes on, and a car's failing set compared with its base's. GitHub is a fake `gh api`.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadCarChecks, loadCars, loadTrain, openBurst, updateCars } from "../src/data/merge/index.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
-import type { ExecResult } from "../src/github/exec.ts";
+import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
+import { exec, type ExecResult } from "../src/github/exec.ts";
 import type { Querier } from "../src/mirror.ts";
-import { githubCarCi, judgeTip, SILENT_NOTE, type TipFacts } from "../src/merge/train/ci.ts";
+import { githubCarCi, judgeTip, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
+import { STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { coreOn } from "./helpers/core.ts";
 import { carLines } from "../src/merge/queue-view.ts";
 import { newAgainst } from "../src/mainci/no-new.ts";
 import type { TrainDeps } from "../src/merge/train/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { tmpdir } from "./world-db.ts";
+import { tmpdir, world } from "./world-db.ts";
 
 const NOW = "2026-12-01T10:10:00.000Z";
 const sha = (c: string) => c.repeat(40);
@@ -27,7 +32,8 @@ function fakeGh(tips: Record<string, Tip>, required: string[] = []) {
     if (path.includes("/rules/branches/")) return ok([{ type: "required_status_checks", parameters: { required_status_checks: required.map((context) => ({ context })) } }]);
     if (path.includes("/protection/")) return { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
     const runs = /actions\/runs\?head_sha=([0-9a-f]{40})/.exec(path);
-    if (runs) return ok({ workflow_runs: (tips[runs[1]!]?.runs ?? []).map((r) => ({ head_sha: runs[1], ...r })) });
+    const waiting = (r: object) => !path.includes("status=action_required") || Object.values(r).includes("action_required");
+    if (runs) return ok({ workflow_runs: (tips[runs[1]!]?.runs ?? []).filter(waiting).map((r) => ({ head_sha: runs[1], ...r })) });
     const checks = /commits\/([0-9a-f]{40})\/check-runs/.exec(path);
     if (checks) return ok({ check_runs: tips[checks[1]!]?.checks ?? [] });
     const status = /commits\/([0-9a-f]{40})\/status/.exec(path);
@@ -77,6 +83,26 @@ test("a tip is green only when every run and check on that exact commit ended an
   assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");
 });
 
+test("a repo whose optional list holds only a workflow prefix reads its car green while a shard of that workflow runs or failed", async () => {
+  const tip = sha("2");
+  const sonar = { id: 8, name: "SonarCloud", workflow_id: 2, event: "pull_request", status: "in_progress", conclusion: null, created_at: "2026-12-01T10:00:00Z" };
+  const { db, deps } = await setup({
+    [tip]: {
+      runs: [run(1, "completed", "success"), sonar],
+      checks: [check("test", "completed", "success", 1), check("sonarcloud / Tests 1/4", "in_progress", null, 8), check("sonarcloud / Tests 2/4", "completed", "failure", 8)],
+      jobs: { 8: [job("sonarcloud / Tests 1/4", "in_progress", null), job("sonarcloud / Tests 2/4", "completed", "failure")] },
+    },
+  });
+  await saveSettings(db, [{ key: REPO_SETTINGS.optionalChecks.name, repo: "app", value: JSON.stringify(["sonarcloud / *"]) }], "test");
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
+  const reading = await githubCarCi(db, deps).read(car!);
+  assert.equal(reading.state, "green", "the shards of the optional workflow neither hold nor fail the car");
+  const roles = Object.fromEntries((await loadCarChecks(db, [car!.id])).get(car!.id)!.map((c) => [c.name, c.role]));
+  assert.equal(roles["sonarcloud / Tests 1/4"], "optional");
+  assert.equal(roles["sonarcloud / Tests 2/4"], "optional");
+  assert.notEqual(roles["test"], "optional", "a check outside the prefix stays as it is");
+});
+
 test("a car's first failed job is found while its run is still going", async () => {
   const tip = sha("1");
   const { db, deps } = await setup({
@@ -111,11 +137,31 @@ test("a car's failing set counts only failures its base does not have", async ()
   assert.equal(newAgainst(await failing(3), await failing(3)).length, 1, "a failure that names nothing to compare is always new");
 });
 
+test("a car whose tip is not in the git cache does not start: nothing reaches GitHub and the cache directory is made", async () => {
+  const { db, deps } = await setup({});
+  const gh: string[] = [];
+  const reads: string[] = [];
+  const git: TrainDeps["exec"] = async (cmd, args, o) => {
+    if (cmd !== "git") { gh.push(args.join(" ")); return { code: 1, stdout: "", stderr: "no GitHub in this test" }; }
+    return exec(cmd, args, o);
+  };
+  const querier = { query: async (q: string) => { reads.push(q); throw new Error("no GitHub in this test"); } } as unknown as Querier;
+  const root = tmpdir("train-ci-empty");
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip: sha("1"), below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }] }], NOW, "t");
+  const r = await githubCarCi(db, { ...deps, exec: git, querier, root }).start(car!);
+  assert.deepEqual(r, { ok: false, error: TIP_MISSING });
+  assert.ok(existsSync(join(root, "app")), "git ran in a cache directory that exists");
+  assert.deepEqual(gh, [], "no gh command ran");
+  assert.deepEqual(reads, [], "no GitHub read ran");
+  const pushes = await db.all(db.k.selectFrom("audit").select("action").where("action", "=", "batch-push"));
+  assert.equal(pushes.length, 0, "no push was recorded");
+});
+
 test("a failed tip has ended only when nothing on it still goes, waits for approval or is a required check that never reported", () => {
   const at = "2026-12-01T10:05:00Z";
   const facts = (o: Partial<TipFacts>): TipFacts => ({ sha: sha("f"), checks: [], statuses: [], runs: [], jobs: new Map(), ...o });
   const failed = { name: "test", status: "completed", conclusion: "failure", at, runId: null };
-  const rules = { optional: new Set<string>(), required: new Set(["test", "build"]) };
+  const rules = { optional: () => false, required: new Set(["test", "build"]) };
   const judge = (o: Partial<TipFacts>) => judgeTip(facts(o), rules, NOW);
   const build = { name: "build", status: "completed", conclusion: "success", at, runId: null };
 
@@ -151,4 +197,40 @@ test("the line a car waits on follows its checks: the first check that reports r
   const stored = (await loadCarChecks(db, [car!.id])).get(car!.id)!;
   await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
   assert.deepEqual((await loadCarChecks(db, [car!.id])).get(car!.id), stored, "a read that sees the same checks leaves them as they are");
+});
+
+test("a fork run GitHub keeps at action_required after it stopped accepting approval is approved once per tip, then left to a person", async () => {
+  const tip = sha("a"), member = sha("5");
+  const w = await world();
+  const db = w.db;
+  await coreOn(db);
+  // The car's member is in the merge queue at its car head, and it and the car's PR are open on GitHub there.
+  await w.pr(5, { head: member });
+  await w.pr(9, { head: tip });
+  const row = await ensureItemRow(db, { repo: "app", number: 5 }, "pr", NOW);
+  const by = { login: "op", at: NOW, via: "github" as const };
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+  const fork = { head_repository: { full_name: "pipeline-bot/app" }, repository: { full_name: "o/app" } };
+  const tips: Record<string, Tip> = { [tip]: { runs: [{ ...run(1, "completed", "action_required"), ...fork }] } };
+  const gh = fakeGh(tips);
+  let approvals = 0;
+  const exec = async (cmd: string, args: string[]): Promise<ExecResult> => {
+    if (args.some((a) => /actions\/runs\/\d+\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "This workflow run is not waiting for approval (HTTP 403)" }; }
+    return gh(cmd, args);
+  };
+  const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }], state: "open" }], NOW, "t");
+  await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW } }]);
+  const ci = githubCarCi(db, deps);
+  const read = async () => ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
+
+  assert.equal((await read()).state, "approval");
+  assert.equal(approvals, 1, "the waiting run is approved");
+  assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
+  assert.equal(approvals, 1, "a run GitHub answered for at this tip is not approved again");
+  assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, STALE_RUNS_NOTE, "the car says a person acts on the run");
+
+  tips[tip] = { runs: [{ ...run(1, "completed", "success"), ...fork }], checks: [check("test", "completed", "success")] };
+  assert.equal((await read()).state, "green");
+  assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, null, "the note is gone once nothing waits for approval");
 });

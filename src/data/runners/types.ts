@@ -29,9 +29,18 @@ export type NewCall = {
   /** The workspace whose tools the call uses (remote_calls.workspace_id). */
   workspaceId?: number;
 };
+/**
+ * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the Task Runner login and credential
+ * that ran it, and `tokenLive`: that credential still exists and has not expired.
+ */
+export type SessionParent = { id: number; state: CallState; sessionId: string | null; userLogin: string | null; tokenId: number | null; endedAt: number | null; tokenLive: boolean };
 export type CallSummary = {
   id: number; state: CallState; error: string | null; promptId: string; items: ItemRef[]; userLogin: string | null; ownLane: boolean;
   runId: number | null; since: number; consumedAt: number | null; jobId: number | null;
+  /** When the call last went into the queue (ms), while it is queued. */
+  queuedSince: number | null;
+  /** When the call was last leased (ms). */
+  leasedAt: number | null;
 };
 /** A queued call as claims read it: items parsed, the repos it names, plus the fields the queue view shows. */
 export type QueuedCall = {
@@ -52,7 +61,7 @@ export type PollRow = {
   /** A failed call its helper stopped at a progress limit: JSON {limit, lastText} (remote_calls.stop). */
   stop: string | null;
 };
-/** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats. */
+/** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately (STATUS_FRESH_MS). */
 /** The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall. */
 export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[] };
 export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };

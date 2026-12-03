@@ -255,9 +255,9 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
  * is goal merge with a full review, approved by the same person; `implement` is goal review, started by the issue's starter.
  * The issue's weight goes with it. Null when the issue holds no implement intent. Pure.
  */
-export function handOverCommands(issue: Pick<ItemRow, "kind" | "goal" | "started" | "approved" | "weight">): { by: By; commands: Command[] } | null {
+export function handOverCommands(issue: Pick<ItemRow, "kind" | "goal" | "started" | "approved" | "weight" | "weightGiven">): { by: By; commands: Command[] } | null {
   if (issue.kind !== "issue" || (issue.goal !== "implement" && issue.goal !== "merge")) return null;
-  const weight: Command[] = issue.weight !== WEIGHT_DEFAULT ? [{ word: "weight", weight: issue.weight }] : [];
+  const weight: Command[] = issue.weight !== WEIGHT_DEFAULT || issue.weightGiven ? [{ word: "weight", weight: issue.weight }] : [];
   if (issue.approved) return { by: issue.approved, commands: [{ word: "merge", fullReview: true }, ...weight] };
   if (issue.started) return { by: issue.started, commands: [{ word: "review" }, ...weight] };
   return null;

@@ -10,6 +10,7 @@
 // runs out and a standby takes over.
 import { parentPort, workerData } from "node:worker_threads";
 import type * as Pg from "pg";
+import { loadPg } from "./open.ts";
 import { pgConnectionString, SERVER_KEEPALIVE, setSession, within } from "./postgres.ts";
 import type { LeaderRole } from "./fence.ts";
 
@@ -51,7 +52,7 @@ export const lossAck = (shared: SharedArrayBuffer): Int32Array => new Int32Array
 if (parentPort && (workerData as { leaseThread?: boolean } | null)?.leaseThread) await run(workerData as LeaseThreadData, parentPort);
 
 async function run(d: LeaseThreadData, port: NonNullable<typeof parentPort>): Promise<void> {
-  const pg = (await import("pg")).default;
+  const pg = await loadPg();
   const post = (m: LeaseThreadMessage): void => port.postMessage(m);
   const log = (l: string): void => post({ log: l });
   const tick = mainTick(d.shared), ack = lossAck(d.shared);

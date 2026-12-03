@@ -229,6 +229,19 @@ export async function loadPaceWaits(db: Db, keys: PaceKey[], now: number): Promi
   return out;
 }
 
+/** How many writes other than bulk ones each key may start now (paceRoom), keyed `identity\towner`. */
+export async function loadPaceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!keys.length) return out;
+  const by = new Map<string, Awaited<ReturnType<typeof paceRows>>>();
+  for (const r of await paceRows(db, keys, now)) {
+    const k = `${r.identity}\t${r.owner}`;
+    (by.get(k) ?? by.set(k, []).get(k)!).push(r);
+  }
+  for (const k of keys) out.set(`${k.identity}\t${k.owner}`, paceRoom(by.get(`${k.identity}\t${k.owner}`) ?? [], false, now).room);
+  return out;
+}
+
 /** A resumed job's earlier successful and unfinished write rows (those with a `writeKey`), newest first, by `action\ttarget`. */
 export async function loadMadeBefore(db: Db, jobId: number, before: string): Promise<Map<string, { id: number; at: string; details: Details }[]>> {
   const q = queryDb(db);

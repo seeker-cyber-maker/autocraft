@@ -42,7 +42,11 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number } = {}): P
   }
   for (const [repo, head] of settled) {
     const mark = `${head.sha}:${head.red ? "red" : "green"}`;
-    if (sent.get(repo) === mark) continue;
+    if (sent.get(repo) === mark) {
+      // The failing set of a red head sent before all its checks ended: checks that failed since are read into it.
+      if (head.red && (await loadMainFailures(db, repo, head.sha))?.state === "read") await recordMainFailures(db, o.gh ?? ghExec, repo, head.sha, new Date(nowMs));
+      continue;
+    }
     let failing: FailingTest[] = [];
     if (head.red) {
       let stored = await loadMainFailures(db, repo, head.sha);
