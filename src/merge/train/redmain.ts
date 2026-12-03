@@ -1,13 +1,14 @@
 // "No new failures" for cars: a car's baseline is the failing set of the car below's tip run (or of main's tip), so a red default
 // branch never pauses merging. A failure no car's PRs explain runs CI once on main's tip, and the car waits for that run; failing the
-// same way, it joins the baseline and starts Fix red main.
+// same way, it joins the baseline and starts Fix red main. A failure whose job already passed on the default-branch commit the cars are
+// built on is the cars' own: it points nowhere outside them, and nothing waits for main's CI.
 import { branchOf } from "../../github/fork.ts";
 import { guardRepo } from "../../github/guard.ts";
 import { ghRerunMainFailed, type Writer } from "../../github/write.ts";
 import { failureKey } from "../../data/merge/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { ciReportBoundMs, type FailingTest } from "../../item/contract.ts";
-import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
+import { checkFamily, checkLabel, mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { slugOf } from "../../owners.ts";
 import type { Car, CarCiReading, PassCtx, Train } from "./types.ts";
 
@@ -57,6 +58,54 @@ export function outsideFailures(cars: readonly { car: Car; failing: readonly Fai
     }
   }
   return [...out.values()];
+}
+
+/** A check run on a commit, as GitHub lists it (the latest of each name). */
+export type CommitCheck = { name: string; status: string; conclusion: string | null };
+
+const PASSED = new Set(["success", "skipped", "neutral"]);
+
+/**
+ * The jobs (checkFamily) that passed on a commit, from its check runs: on some runner label every check of the job completed and
+ * passed, at least one of them by running (a skipped job tested nothing), and no check of the job failed on any label. A job still
+ * running on one label and passed on another counts as passed: that commit's tree passed it. Pure.
+ */
+export function passedJobs(checks: readonly CommitCheck[]): Set<string> {
+  type Label = { ok: boolean; ran: boolean };
+  const jobs = new Map<string, { failed: boolean; labels: Map<string, Label> }>();
+  for (const c of checks) {
+    const family = checkFamily(c.name);
+    const job = jobs.get(family) ?? jobs.set(family, { failed: false, labels: new Map() }).get(family)!;
+    const done = c.status === "completed", passed = done && PASSED.has(c.conclusion ?? "");
+    if (done && !passed) job.failed = true;
+    const label = checkLabel(c.name), was = job.labels.get(label) ?? { ok: true, ran: false };
+    job.labels.set(label, { ok: was.ok && passed, ran: was.ran || (passed && c.conclusion === "success") });
+  }
+  const out = new Set<string>();
+  for (const [family, job] of jobs) if (!job.failed && [...job.labels.values()].some((l) => l.ok && l.ran)) out.add(family);
+  return out;
+}
+
+/**
+ * Whether a car failure's job passed on the default-branch commit `root` the cars are built on: a predicate over failing entries, false
+ * for an entry that names no check or when the commit's checks cannot be read. The car's run that landed `root` ran there too, so
+ * the answer is often already there while the default branch's own run still waits for a runner.
+ */
+export async function passedOnRoot(ctx: PassCtx, root: string): Promise<(f: FailingTest) => boolean> {
+  const checks: CommitCheck[] = [];
+  try {
+    const r = await ctx.deps.exec("gh", ["api", "--paginate", `repos/${slugOf(ctx.repo)}/commits/${root}/check-runs?per_page=100&filter=latest`, "--jq", ".check_runs[] | {name, status, conclusion}"]);
+    if (r.code !== 0) return () => false;
+    for (const line of r.stdout.split("\n")) {
+      if (!line.trim()) continue;
+      const c = JSON.parse(line) as { name?: string; status?: string; conclusion?: string | null };
+      if (c.name) checks.push({ name: c.name, status: c.status ?? "", conclusion: c.conclusion ?? null });
+    }
+  } catch {
+    return () => false;
+  }
+  const passed = passedJobs(checks);
+  return (f) => f.check !== undefined && passed.has(checkFamily(f.check));
 }
 
 /** A workflow run on the default branch head, as GitHub lists it. `startedAt`: when its latest attempt started. */

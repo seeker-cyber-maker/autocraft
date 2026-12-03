@@ -29,7 +29,8 @@ export type CommandPart =
   | { word: "review" | "fix-up" | "implement" | "plan" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update"; args?: string }
   /** `args`: the person's own words for the author, as written. */
   | { word: "ask-author"; args?: string }
-  | { word: "close"; reason?: CloseReason }
+  /** `comment`: the person's words after `close:`, as written, posted as the closing comment. */
+  | { word: "close"; reason?: CloseReason; comment?: string }
   | {
     word: "drop" | "fix"; part: number | string; /** A fix's words as written, which the fix-up carries out when they name no part of the plan. */ text?: string;
     /** The words followed an entry word's colon (`merge: X`): that word says how the work starts, not where it ends. */ colon?: true;

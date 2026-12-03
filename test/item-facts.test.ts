@@ -36,6 +36,7 @@ test("CI reads transient only when every failing check timed out or was cancelle
   assert.deepEqual([timedOut.state, timedOut.transient, timedOut.failingRunIds], ["red", true, ["7"]]);
   assert.equal(read([run("test", "TIMED_OUT"), run("build", "FAILURE", 8)]).transient, false);
   assert.equal(read([run("test", "FAILURE"), run("lint", "SUCCESS")], ["test"]).state, "green");
+  assert.equal(read([run("sonarcloud / Tests 3/4", "FAILURE"), run("lint", "SUCCESS")], ["sonarcloud / *"]).state, "green", "a prefix entry matches the workflow's shards");
   assert.equal(ciSummary({ head: "new", stored: { head: "h", overall: "success", checks: [run("lint", "SUCCESS")] }, optional: [], noCi: false, approvedRunsPending: false }).state, "unreported");
 });
 

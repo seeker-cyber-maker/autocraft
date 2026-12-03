@@ -85,8 +85,15 @@ export async function loadLastSyncEnd(db: Db): Promise<string | null> {
 }
 
 /**
+ * The events of re-reads nobody waits for: CI results (a commit status, a completed check suite). Every other request (an issue or
+ * pull request opened or changed, a comment, a review, a read a person asked for) is read before them.
+ */
+export const CHECK_EVENTS: readonly string[] = ["status", "check_suite"];
+
+/**
  * Queues re-reads. By default a ref that already has a request keeps it; with `replace` the later row of the call wins and
- * replaces the stored event and time (a webhook delivery). One row per ref in a statement.
+ * replaces the stored event and time (a webhook delivery), except that a CI event never replaces another event, so a request
+ * someone waits for stays before the CI rows (loadSyncRequests), though behind those queued since. One row per ref in a statement.
  */
 export async function queueSyncRequests(db: Db, rows: { repo: string; number: number; event: string; requestedAt: string }[], o: { replace?: boolean } = {}): Promise<void> {
   if (!rows.length) return;
@@ -99,15 +106,24 @@ export async function queueSyncRequests(db: Db, rows: { repo: string; number: nu
   await retryRows(db, () => atomically(db, 2, async () => {
     for (const part of kx.batches([...one.values()])) {
       await q.run(q.k.insertInto("main.sync_requests").values(part)
-        .onConflict((oc) => o.replace ? oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["event", "requested_at"])) : oc.columns(["repo", "number"]).doNothing()));
+        .onConflict((oc) => o.replace
+          ? oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
+            requested_at: eb.ref("excluded.requested_at"),
+            event: eb.case().when(eb.and([eb("main.sync_requests.event", "not in", [...CHECK_EVENTS]), eb("excluded.event", "in", [...CHECK_EVENTS])]))
+              .then(eb.ref("main.sync_requests.event")).else(eb.ref("excluded.event")).end(),
+          }))
+          : oc.columns(["repo", "number"]).doNothing()));
     }
   }));
 }
 
-/** Oldest first. */
-export async function loadSyncRequests(db: Db, limit: number): Promise<SyncRequestRow[]> {
+/** Requests someone waits for first, then CI events (CHECK_EVENTS), oldest first within each; with `only: "person"` the first only. */
+export async function loadSyncRequests(db: Db, limit: number, o: { only?: "person" } = {}): Promise<SyncRequestRow[]> {
   const q = queryDb(db);
-  return await q.all(q.k.selectFrom("main.sync_requests").select(["repo", "number", "event", "requested_at"]).orderBy("requested_at").orderBy("repo").orderBy("number").limit(Math.floor(limit)));
+  return await q.all(q.k.selectFrom("main.sync_requests").select(["repo", "number", "event", "requested_at"])
+    .$if(o.only === "person", (b) => b.where("event", "not in", [...CHECK_EVENTS]))
+    .orderBy((eb) => eb.case().when("event", "in", [...CHECK_EVENTS]).then(1).else(0).end())
+    .orderBy("requested_at").orderBy("repo").orderBy("number").limit(Math.floor(limit)));
 }
 
 /** Deletes rows still at that request time; a request that arrived after the read stays. */
@@ -151,11 +167,16 @@ export async function requestReadsAfter(db: Db, wants: { ref: RefKey; after: str
     return !read || Date.parse(read) <= Date.parse(after.get(ref)!);
   });
   const ask = stale.filter((ref) => !has.has(ref));
-  if (ask.length) {
+  if (stale.length) {
     const at = now.replace(/\.\d+Z$/, "Z");
-    const rows = ask.map((ref) => ({ repo: ref.slice(0, ref.lastIndexOf("#")), number: Number(ref.slice(ref.lastIndexOf("#") + 1)), event: "issue_comment", requested_at: at }));
+    const rows = stale.map((ref) => ({ repo: ref.slice(0, ref.lastIndexOf("#")), number: Number(ref.slice(ref.lastIndexOf("#") + 1)), event: "issue_comment", requested_at: at }));
     await retryRows(db, () => atomically(db, 2, async () => {
-      for (const part of kx.batches(rows)) await q.run(q.k.insertInto("main.sync_requests").values(part).onConflict((oc) => oc.columns(["repo", "number"]).doNothing()));
+      for (const part of kx.batches(rows)) {
+        // A queued CI row becomes a person's row, so the read someone asked for is not left behind the CI rows; its time stays.
+        await q.run(q.k.insertInto("main.sync_requests").values(part).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
+          event: eb.case().when("main.sync_requests.event", "in", [...CHECK_EVENTS]).then(eb.ref("excluded.event")).else(eb.ref("main.sync_requests.event")).end(),
+        }))));
+      }
     }));
   }
   return { stale, asked: ask };

@@ -18,6 +18,7 @@ import { CI_READ_MS } from "../src/runner/core-schedule.ts";
 import { ciReadIsDue, readPlan } from "../src/item/ci-poll.ts";
 import { CHECKS_PER_QUERY } from "../src/github/pr-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { createEnv } from "../src/build/envs.ts";
 
 const HEAD = "sha1";
 
@@ -54,6 +55,9 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
     VALUES ('app', 1, 'pr', 'waiting', 'merge', 'maint', ?, 'github', 'maint', ?, 'github', ?, ?, 'ci', ?, ?, ?, ?)`)
     .run(now, now, HEAD, HEAD, `head:${HEAD}`, now, JSON.stringify({ head: HEAD, running: 0, total: 0 }), now);
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+
+  // Item sessions run in the one Kubernetes environment.
+  await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
 
   // maint, a maintainer, has a Task Runner online that takes only what maint asks for.
   await w.db.prepare("INSERT INTO access (login, role) VALUES ('maint', 'maintainer')").run();

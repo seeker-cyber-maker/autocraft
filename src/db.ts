@@ -192,6 +192,11 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "run_ids", "TEXT"],
   ["merge_batches", "burst_id", "INTEGER"],
   ["merge_batches", "split_of", "INTEGER"],
+  // A red car's triage (a ci-fix of the car that judges the failure and fixes it where clear): when it was asked, and its task.
+  ["merge_batches", "fix_at", "TEXT"],
+  ["merge_batches", "fix_task", "INTEGER"],
+  // The car CI fixes a car was built with (JSON [car_fixes.id]).
+  ["merge_batches", "car_fixes", "TEXT"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
@@ -461,6 +466,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["pr_commits", "seen_at", "TEXT"],
   // The AutoCraft image every pod of a build pod run uses, fixed when its first pod is created (src/build/launcher.ts).
   ["build_pod_runs", "image", "TEXT"],
+  // Restarts of a build pod run from its first stage on a new volume when its volume's node stayed full (src/build/launcher.ts).
+  ["build_pod_runs", "restarts", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
@@ -618,6 +625,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "dropped_work", "TEXT"],
   // 1 while the row's weight is the automatic rule's default, not a number a person gave (src/item/contract.ts ItemRow.weightAuto).
   ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
+  // 1 when a person's `weight` command set the row's weight, so the automatic rule keeps it (src/item/contract.ts ItemRow.weightGiven).
+  ["item_state", "weight_given", "INTEGER NOT NULL DEFAULT 0"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.

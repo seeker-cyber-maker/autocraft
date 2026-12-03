@@ -1,10 +1,10 @@
 // Parked jobs (state `waiting`, src/runner/park.ts): the park, the wakes and the rollback (M07 jobs).
-import { sql, type Compilable, type RawBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
 import { JOBS_DOMAIN } from "../../db/domains.ts";
 import * as kx from "../../db/kx.ts";
+import { parkStatement } from "../../db/park-statement.ts";
 import { TERMINAL } from "../build/types.ts";
 import { STARTING } from "../build/workspaces.ts";
 import { releaseLeases } from "./leases.ts";
@@ -63,7 +63,7 @@ export async function parkJob(db: Db, id: number, o: {
 }): Promise<"waiting" | "queued" | null> {
   const q = queryDb(db);
   if (db.dialect === "postgres") {
-    const stmt = parkStatement(db, id, o);
+    const stmt = parkStatement(db, id, { ...o, wakeText: wakeKeyText(o.keys), starting: STARTING, terminal: TERMINAL });
     // Inside an open write the park joins it, which commits later.
     const rows = db.inTransaction("write") ? await jobsWrite(db, async () => (await q.batch([stmt]))[0]!.rows) : (await q.batch([stmt], { locks: [JOBS_DOMAIN] }))[0]!.rows;
     const state = rows[0]?.state;
@@ -82,57 +82,6 @@ export async function parkJob(db: Db, id: number, o: {
     if (!ready && calls.length > 0 && o.stampCalls) await o.stampCalls(calls, o.wakeAt);
     return ready ? "queued" : "waiting";
   });
-}
-
-const OPEN_CALL = sql.join(["queued", "leased"].map((s) => sql.lit(s)));
-const lits = (states: readonly string[]): RawBuilder<unknown> => sql.join(states.map((s) => sql.lit(s)));
-
-/**
- * The park as one Postgres statement: CTEs that read the wait's rows for share, the look over them (`ready`, and the keys of the
- * job's open calls besides the named ones), the job's update, the release of its work leases once it parked, and the caller
- * stamp of its calls once it waits. It returns the job's new state, or no row when it did not park. The values are ids,
- * numbers, a time and the wake keys (wakeKeyText checks them), so a batch may write them in.
- */
-function parkStatement(db: Db, id: number, o: { wakeAt: number; keys: readonly string[]; wait: ParkWait }): Compilable<{ state: string }> {
-  const q = queryDb(db);
-  const T = (name: string) => sql.table(name);
-  const w = o.wait;
-  const inList = (list: readonly number[], not = false) => kx.inList(db, "id", [...list], "bigint", not);
-  // The job's calls, read once and locked: its open ones, and (with `since`) those that ended unread since its run began, as
-  // callsEndedSince counts them. A call that ends while the park waits for its lock is read as it is after that end, so its end
-  // either makes the park ready or the call stays among the wake keys.
-  const endedUnread = w.since === undefined ? sql`` : sql` OR (ended_at >= ${sql.lit(w.since)} AND state IN ('done', 'failed') AND consumed_at IS NULL)`;
-  const ctes: RawBuilder<unknown>[] = [
-    sql`mine AS (SELECT id, state FROM ${T("main.remote_calls")} WHERE job_id = ${sql.lit(id)} AND (state IN (${OPEN_CALL})${endedUnread}) FOR SHARE)`,
-    sql`own AS (SELECT id FROM mine WHERE state IN (${OPEN_CALL}))`,
-  ];
-  const ended: RawBuilder<unknown>[] = [];
-  // Each wait's rows, locked for share, and its end: fewer of them still waiting than it named.
-  const rows = (name: string, table: string, list: readonly number[], waiting: RawBuilder<unknown>): void => {
-    if (!list.length) return;
-    ctes.push(sql`${sql.raw(name)} AS (SELECT id, state FROM ${T(table)} WHERE ${inList(list)} FOR SHARE)`);
-    ended.push(sql`(SELECT count(*) FROM ${sql.raw(name)} WHERE ${waiting}) < ${sql.lit(list.length)}`);
-  };
-  rows("named", "main.remote_calls", w.calls, sql`state IN (${OPEN_CALL})`);
-  rows("ws", "main.workspaces", w.workspaces, sql`state IN (${lits(STARTING)})`);
-  rows("tk", "main.tasks", w.tasks, sql`state = 'running'`);
-  rows("bt", "build_tasks", w.builds, sql`state NOT IN (${lits(TERMINAL)})`);
-  if (w.since !== undefined) ended.push(sql`EXISTS (SELECT 1 FROM mine WHERE state IN ('done', 'failed'))`);
-  const others = w.calls.length ? sql`WHERE ${inList(w.calls, true)}` : sql``;
-  ctes.push(sql`look AS (SELECT ${ended.length ? sql.join(ended, sql` OR `) : sql`false`} AS ready,
-    (SELECT string_agg('call:' || id, '|' ORDER BY id) FROM own ${others}) AS more)`);
-  ctes.push(sql`parked AS (UPDATE ${T("jobs")} AS j SET
-    state = CASE WHEN look.ready THEN 'queued' ELSE 'waiting' END,
-    wake_key = CASE WHEN look.ready THEN NULL ELSE ${wakeKeyText(o.keys)} || coalesce(look.more || '|', '') END,
-    wake_at = CASE WHEN look.ready THEN NULL ELSE ${new Date(o.wakeAt).toISOString()} END,
-    waits = j.waits + 1, resumes = j.resumes + 1, pid = NULL, progress = NULL
-    FROM look WHERE j.id = ${sql.lit(id)} AND j.state = 'running' AND j.cancel_requested_at IS NULL AND j.error IS NULL RETURNING j.state)`);
-  ctes.push(sql`released AS (DELETE FROM ${T("work_leases")} WHERE job_id = ${sql.lit(id)} AND EXISTS (SELECT 1 FROM parked) RETURNING key)`);
-  const named = w.calls.length ? sql` OR ${inList(w.calls)}` : sql``;
-  ctes.push(sql`stamped AS (UPDATE ${T("main.remote_calls")} SET seen_at = ${sql.lit(o.wakeAt)}
-    WHERE (id IN (SELECT id FROM own)${named}) AND EXISTS (SELECT 1 FROM parked WHERE state = 'waiting') RETURNING id)`);
-  const stmt = sql<{ state: string }>`WITH ${sql.join(ctes)} SELECT state FROM parked`;
-  return { compile: () => stmt.compile(q.k) };
 }
 
 /**

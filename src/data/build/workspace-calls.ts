@@ -39,6 +39,14 @@ export async function loadWorkspaceCallSince(db: Db, workspaceId: number, callId
   return { firstWorkAt: first?.created_at ?? null, stats };
 }
 
+/** The newest tool call in the workspace that any run (lease) of remote call `callId` made: its tool, state and times; null for none. 1 statement. */
+export async function loadLastCallOf(db: Db, workspaceId: number, callId: number): Promise<{ tool: string; state: string; createdAt: string; startedAt: string | null; finishedAt: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.workspace_calls").select(["tool", "state", "created_at", "started_at", "finished_at"]).where("workspace_id", "=", workspaceId)
+    .where("run_id", "in", runsOfCall(db, callId)).orderBy("id", "desc").limit(1));
+  return r ? { tool: r.tool, state: r.state, createdAt: r.created_at, startedAt: r.started_at, finishedAt: r.finished_at } : null;
+}
+
 /**
  * Batched insert returning ids, in row order: one statement per batch, after the insert locks of the workspaces' call streams,
  * so a workspace's calls commit in id order and the dashboard's live refresh (loadWorkspaceCalls `after`) skips none.

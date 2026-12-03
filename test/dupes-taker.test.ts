@@ -1,6 +1,7 @@
 // Duplicate pairs of a repo no Task Runner takes are not sent to Jev, and pairs whose Haiku batch no
 // Task Runner took do not count as handled, so the dupes job ends idle and the planner parks it. A job
-// stopped part way keeps every answer it got, and the next one asks only the pairs without one.
+// stopped part way keeps every answer it got, and the next one asks only the pairs without one. The Jev
+// requests running at once store their answers one write at a time, so they do not queue on a job's one connection.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { VectorIndex } from "../src/embed/vectors.ts";
@@ -12,6 +13,9 @@ import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { setUserRepos } from "../src/remote/my-repos.ts";
 import { fillEmbedHashes } from "../src/itemhash.ts";
 import { pruneJevUnsure } from "../src/agents/step.ts";
+import { DUPES_JEV } from "../src/agents/steps.ts";
+import { saveSettings } from "../src/data/control/index.ts";
+import { loadUnsure } from "../src/data/inference/index.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { T0, world } from "./world-db.ts";
 
@@ -104,6 +108,77 @@ test("an item with three candidates makes one Jev request, and a pair Jev is uns
   assert.equal(asks[0]!.candidates.length, 3);
   assert.deepEqual(haiku, ["app#1~2"]);
   assert.deepEqual([c.checked, c.verdicts.duplicate, c.verdicts.distinct], [3, 1, 2]);
+});
+
+test("Jev answers that come at once are stored one write at a time, and unsure ones stay kept until Haiku settles them", async () => {
+  const w = await (await world()).repo();
+  const width = 4, asks = 3 * width;
+  for (let i = 1; i <= 2 * asks; i++) await w.issue(i, { title: `crash ${i}` });
+  await fillEmbedHashes(w.db);
+  await runnerOf(w.db);
+  await saveSettings(w.db, [{ key: "jev_parallel", value: String(width) }], "test");
+  // One candidate per item: pairs 1~2, 3~4, ...; a third each sure duplicates, sure distinct and unsure.
+  const keys: PairKey[] = [];
+  for (let k = 0; k < asks; k++) keys.push({ repo: "app", a: 2 * k + 1, b: 2 * k + 2, a_hash: await hashOf(w.db, 2 * k + 1), b_hash: await hashOf(w.db, 2 * k + 2), similarity: 0.9 });
+  await w.db.run(w.db.k.insertInto("duplicate_pairs").values(keys.map((k) => ({ ...k, created_at: T0 }))));
+  const answer = (ref: string): number => [0.97, 0.02, 0.5][keys.findIndex((k) => pairRef(k.repo, k.a, k.b) === ref) % 3]!;
+  const unsure = keys.map((k) => pairRef(k.repo, k.a, k.b)).filter((ref) => answer(ref) === 0.5);
+
+  // Writes started and not ended; one nested in another is part of it.
+  let inFlight = 0, most = 0;
+  const write = w.db.write.bind(w.db);
+  w.db.write = async (fn, opts) => {
+    if (w.db.inTransaction("write")) return write(fn, opts);
+    most = Math.max(most, ++inFlight);
+    try { return await write(fn, opts); } finally { inFlight--; }
+  };
+  // Each round of requests answers together, once all of them are waiting.
+  let waiting: (() => void)[] = [];
+  const keptAtHaiku: string[] = [];
+  const check = {
+    jev: async (a: DupeAsk) => {
+      await new Promise<void>((r) => { waiting.push(r); if (waiting.length === width) for (const go of waiting.splice(0)) go(); });
+      return Object.fromEntries(a.candidates.map((c) => [c.ref, answer(c.ref)]));
+    },
+    haiku: async (ps: { ref: string }[]) => {
+      keptAtHaiku.push(...(await loadUnsure(w.db, DUPES_JEV.id, ps.map((p) => p.ref))).keys());
+      return JSON.stringify(ps.map((p) => ({ ref: p.ref, verdict: "distinct", reason: "" })));
+    },
+    now: () => new Date(T0),
+  };
+  const c = await checkPairs(w.db, keys, check);
+  assert.equal(most, 1, "no write starts before the one before it ends");
+  assert.deepEqual(keptAtHaiku.sort(), [...unsure].sort(), "Jev's unsure answers are kept while Haiku is asked");
+  assert.deepEqual([c.checked, c.verdicts.duplicate, c.verdicts.distinct], [asks, asks / 3, 2 * asks / 3]);
+  const stored = await w.db.all(w.db.k.selectFrom("duplicate_pairs").select("a").where("checked_at", "is not", null));
+  assert.equal(stored.length, asks, "every pair's verdict is stored");
+  assert.equal((await loadUnsure(w.db, DUPES_JEV.id, unsure)).size, 0, "the kept answers go once Haiku settled their pairs");
+});
+
+test("a verdict that cannot be stored does not take the answers stored with it along", async () => {
+  const w = await (await world()).repo();
+  const width = 4;
+  for (let i = 1; i <= 2 * width; i++) await w.issue(i, { title: `crash ${i}` });
+  await fillEmbedHashes(w.db);
+  await runnerOf(w.db);
+  await saveSettings(w.db, [{ key: "jev_parallel", value: String(width) }], "test");
+  const keys: PairKey[] = [];
+  for (let k = 0; k < width; k++) keys.push({ repo: "app", a: 2 * k + 1, b: 2 * k + 2, a_hash: await hashOf(w.db, 2 * k + 1), b_hash: await hashOf(w.db, 2 * k + 2), similarity: 0.9 });
+  await w.db.run(w.db.k.insertInto("duplicate_pairs").values(keys.map((k) => ({ ...k, created_at: T0 }))));
+  // All answer together as sure duplicates; the item of the first pair is gone by the time its verdict is stored.
+  let waiting: (() => void)[] = [];
+  const check = {
+    jev: async (a: DupeAsk) => {
+      await new Promise<void>((r) => { waiting.push(r); if (waiting.length === width) for (const go of waiting.splice(0)) go(); });
+      await w.db.run(w.db.k.deleteFrom("items").where("repo", "=", "app").where("number", "=", 2));
+      return Object.fromEntries(a.candidates.map((c) => [c.ref, 0.97]));
+    },
+    haiku: async () => null,
+    now: () => new Date(T0),
+  };
+  await assert.rejects(checkPairs(w.db, keys, check), /is not in the database/);
+  const stored = await w.db.all(w.db.k.selectFrom("duplicate_pairs").select("a").where("checked_at", "is not", null));
+  assert.deepEqual(stored.map((s) => s.a).sort((x, y) => x - y), [3, 5, 7], "the other pairs' verdicts are stored");
 });
 
 test("pairs of two repos with the same numbers go in separate requests, each answer named for its own pair", () => {

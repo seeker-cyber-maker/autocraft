@@ -30,7 +30,13 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: { concurrency: { type: "string" }, slowest: { type: "string" }, "file-timeout": { type: "string" } },
 });
-const concurrency = Number(values.concurrency ?? process.env.AUTOCRAFT_TEST_CONCURRENCY ?? Math.max(1, availableParallelism() - 2));
+const guaranteed = guaranteedCpus();
+const auto = Math.max(2, Math.min(guaranteed?.cpus ?? Infinity, availableParallelism() - 1));
+const concurrency = Number(values.concurrency ?? process.env.AUTOCRAFT_TEST_CONCURRENCY ?? auto);
+// Tests that spread work over processes of their own (test/core-property.test.ts) use as many as the container has CPUs.
+if (guaranteed) process.env.AUTOCRAFT_TEST_CPUS ??= String(guaranteed.cpus);
+const concurrencyWhy = values.concurrency ? "--concurrency" : process.env.AUTOCRAFT_TEST_CONCURRENCY ? "AUTOCRAFT_TEST_CONCURRENCY"
+  : `${guaranteed ? `${guaranteed.why}, ` : ""}${availableParallelism()} CPUs seen`;
 if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error("--concurrency needs a number of test files to run at once");
 const slowest = Number(values.slowest ?? 15);
 const fileTimeoutMin = Number(values["file-timeout"] ?? process.env.AUTOCRAFT_TEST_FILE_TIMEOUT ?? 10);
@@ -41,6 +47,56 @@ const CACHE = join(ROOT, ".test-cache");
 const FAILURE_LINES = 300, FAILURE_BYTES = 24_000;
 mkdirSync(CACHE, { recursive: true });
 const TIMES = join(CACHE, `times-${pg ? "postgres" : "sqlite"}.json`);
+
+/**
+ * The CPUs this process's container is guaranteed, from its cgroup v2 at the root of its cgroup namespace (a host process
+ * sees the host root there, which has neither file): the CPU request behind cpu.weight, capped by the cpu.max quota. A pod
+ * on a busy node gets its request, not the CPUs it sees, so more test files at once only slows each one down.
+ */
+function guaranteedCpus(): { cpus: number; why: string } | undefined {
+  const read = (name: string): string | undefined => {
+    try {
+      return readFileSync(join("/sys/fs/cgroup", name), "utf8").trim();
+    } catch {
+      return undefined;
+    }
+  };
+  const found: { cpus: number; why: string }[] = [];
+  const weight = Number(read("cpu.weight"));
+  // 100 is the default weight of a cgroup nobody set a request for.
+  if (Number.isInteger(weight) && weight > 0 && weight !== 100) {
+    const milli = requestOfWeight(weight);
+    if (milli) found.push({ cpus: Math.max(1, Math.round(milli / 1000)), why: `cpu.weight ${weight} = ${milli / 1000} CPUs requested` });
+  }
+  const [quota, period] = (read("cpu.max") ?? "max").split(" ");
+  if (quota !== "max" && Number(quota) > 0 && Number(period) > 0) {
+    const cpus = Number(quota) / Number(period);
+    found.push({ cpus: Math.max(1, Math.floor(cpus)), why: `cpu.max quota ${cpus} CPUs` });
+  }
+  return found.sort((a, b) => a.cpus - b.cpus)[0];
+}
+
+/**
+ * The CPU request (millicores) that Kubernetes turned into this cgroup v2 cpu.weight, by way of cpu.shares (1024 a CPU).
+ * runc and crun changed the shares-to-weight formula from linear to a curve that keeps 1024 shares at the default weight
+ * 100, so a node may run either: the request is the one on a 50-millicore grid that either formula maps to exactly this
+ * weight, the roundest if both do.
+ */
+function requestOfWeight(weight: number): number | undefined {
+  const linear = (shares: number) => 1 + Math.floor(((shares - 2) * 9999) / 262142);
+  const curve = (shares: number) => {
+    const l = Math.log2(shares);
+    return Math.min(10_000, Math.ceil(10 ** ((l * l + 125 * l) / 612 - 7 / 34)));
+  };
+  const roundness = (milli: number) => [1000, 500, 250, 100].findIndex((step) => milli % step === 0) >>> 0;
+  let best: number | undefined;
+  for (let milli = 50; milli <= 256_000; milli += 50) {
+    const shares = Math.max(2, Math.floor((milli * 1024) / 1000));
+    if (linear(shares) !== weight && curve(shares) !== weight) continue;
+    if (best === undefined || roundness(milli) < roundness(best)) best = milli;
+  }
+  return best;
+}
 
 /** Seconds per file of the last runs on this backend. */
 function lastTimes(): Record<string, number> {
@@ -85,7 +141,7 @@ const preload = `--import=${join(ROOT, "test/suite-preload.ts")}`;
 if (pg) process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, preload].filter(Boolean).join(" ");
 
 const log = join(mkdtempSync(join(tmpdir(), "autocraft-test-")), "spec.log");
-console.error(`${files.length} test files on ${pg ? "Postgres" : "SQLite"}, ${concurrency} at once (load ${loadavg()[0]!.toFixed(0)} on ${availableParallelism()} CPUs)${left ? `, ${left} files without a database left to the SQLite suite` : ""}; spec output in ${log}`);
+console.error(`${files.length} test files on ${pg ? "Postgres" : "SQLite"}, ${concurrency} at once (${concurrencyWhy}; load ${loadavg()[0]!.toFixed(0)})${left ? `, ${left} files without a database left to the SQLite suite` : ""}; spec output in ${log}`);
 
 const events = run({ files, concurrency, execArgv: ["--no-warnings", ...(pg ? [] : [preload])] });
 const fails = (): void => void (process.exitCode = 1);

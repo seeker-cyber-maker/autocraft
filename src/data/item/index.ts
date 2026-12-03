@@ -35,7 +35,7 @@ type StateDbRow = {
   repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string; after_review: string | null;
   started_by: string | null; started_at: string | null; started_via: string | null; started_head: string | null;
   approved_by: string | null; approved_at: string | null; approved_via: string | null; approved_head: string | null;
-  accepted_head: string | null; seen_head: string | null; weight: number | string; weight_auto?: number | string; parts: string;
+  accepted_head: string | null; seen_head: string | null; weight: number | string; weight_auto?: number | string; weight_given?: number | string; parts: string;
   author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
   requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
@@ -69,6 +69,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     seenHead: r.seen_head,
     weight: Number(r.weight),
     weightAuto: Number(r.weight_auto ?? 0) === 1,
+    weightGiven: Number(r.weight_given ?? 0) === 1,
     parts: parse<Part[]>(r.parts, []),
     authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
     requests: parse<TaskSpec[]>(r.requests, []),
@@ -97,7 +98,7 @@ function stateCols(row: ItemRow) {
     kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0, after_review: row.afterReview,
     started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null, started_head: row.started?.head ?? null,
     approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null, approved_head: row.approved?.head ?? null,
-    accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, weight_auto: row.weightAuto ? 1 : 0, parts: json(row.parts),
+    accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, weight_auto: row.weightAuto ? 1 : 0, weight_given: row.weightGiven ? 1 : 0, parts: json(row.parts),
     author_ask_by: row.authorAsk?.by.login ?? null, author_ask_at: row.authorAsk?.at ?? null, author_ask_via: row.authorAsk?.by.via ?? null,
     author_ask_text: row.authorAsk?.text ?? null,
     requests: json(row.requests),
@@ -367,6 +368,19 @@ export async function infraWaitLayers(db: Db): Promise<string[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_state").select("wait_ref").distinct().where("state", "=", "waiting").where("wait_kind", "=", "infra"));
   return rows.map((r) => r.wait_ref).filter((x): x is string => typeof x === "string");
+}
+
+/**
+ * How many items wait for a slot of the workspace pool: a `pod` wait on the workspace pool with no workspace of their own yet and
+ * no unhealthy pool named. 1 statement.
+ */
+export async function workspaceSlotWaiters(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select("wait_detail").where("state", "=", "waiting").where("wait_kind", "=", "pod").where("wait_ref", "like", "workspace:%"));
+  return rows.filter((r) => {
+    const d = parse<{ workspaceId?: unknown; unhealthy?: unknown }>(r.wait_detail, {});
+    return d.workspaceId == null && d.unhealthy == null;
+  }).length;
 }
 
 /** Items in any of the states that `login` started, approved or put on hold, most recently changed first. */

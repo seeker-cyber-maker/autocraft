@@ -15,7 +15,7 @@ import { AUTO_RULE, automatic, itemId, mergeApproved, onMergePath, personOf, typ
 import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
-import { countQueuedInteractive, loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
+import { countQueuedInteractive, loadRunnerSnapshot, noteDrops, STATUS_FRESH_MS, type CoolRunner, type UserSettings } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { liveRunLanes, queuedRouteCands } from "../data/task/index.ts";
@@ -86,8 +86,12 @@ export function tiersFor(kind: TaskKind, scope: TaskScope | null): Tier[] {
   return [...tiers];
 }
 
-/** `room`: the slots a task may take now; `idle`: of them, those free now rather than held by a background call it goes past. */
-type LoginState = { ok: true; room: number; idle: number } | { ok: false; why: RunnerWhy; offlineSince?: string };
+/**
+ * `room`: the slots a task may take now; `idle`: of them, those free now rather than held by a background call it goes past.
+ * `fault`: the credentials whose own state is the reason (offline, not ready, quota-held, not claiming), not yet cooling off; a
+ * give-back for that reason counts toward their cool-off (giveBackCheck).
+ */
+type LoginState = { ok: true; room: number; idle: number } | { ok: false; why: RunnerWhy; offlineSince?: string; fault?: CoolRunner[] };
 
 /** Where a login's runners take the task: their slots (or own lane), or their user's Interactive slots. */
 type Lane = "slots" | "interactive";
@@ -106,21 +110,23 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
   const s = v.snapshot, key = lower(login), now = v.now;
   const mine = s.runners.filter((r) => lower(r.login) === key && takesCalls(r));
   const fresh = mine.filter((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS);
+  // Only the claude harness runs turns, the calls a give-back returns.
+  const fault = (rs: RunnerRow[]): CoolRunner[] => rs.filter((r) => r.harness === "claude" && !s.cooled.has(r.tokenId)).map((r) => ({ tokenId: r.tokenId, login: r.login }));
   if (!fresh.length) {
     const seen = mine.flatMap((r) => (r.reportedAt ? [r.reportedAt] : []));
-    return { ok: false, why: "offline", ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
+    return { ok: false, why: "offline", fault: fault(mine), ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
   }
   if (!canWriteOf(s)(login, repo)) return { ok: false, why: "not-ready" };
   const ready = fresh.filter((r) => freshReady(s, r, now));
   if (!ready.length) {
     const why = fresh.some((r) => s.cooled.has(r.tokenId)) ? "not-ready" : fresh.some((r) => r.readiness === "quota-held") ? "quota-held" : fresh.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
-    return { ok: false, why };
+    return { ok: false, why, ...(why !== "login-refresh" && { fault: fault(fresh) }) };
   }
   // A harness login that renews soon leaves every core turn (an hour's limit) for after its refresh (src/remote/view.ts LOGIN_CUT_MIN_MS).
   const roomy = ready.filter((r) => (r.loginRenewsAt ?? 0) <= now);
   if (!roomy.length) return { ok: false, why: "login-refresh" };
   const active = roomy.filter((r) => isActive(r, now));
-  if (!active.length) return { ok: false, why: "not-ready" };
+  if (!active.length) return { ok: false, why: "not-ready", fault: fault(roomy) };
   const offers = (r: RunnerRow, t: Tier) => tiersOf(r.models, v.accepted).has(t);
   const able = active.filter((r) => r.harness === "claude");
   const turn = tiers[0];
@@ -622,22 +628,38 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * it: offline, not ready, quota-held, its harness login refreshing, not claiming, or without the turn's model) once that has
  * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. Given back, the run ends as infra on the
- * runner layer, and after the retry rule's backoff the task is bound again to whichever runner can take it then.
+ * runner layer, and the task is bound again at once to whichever runner can take it then (src/task/retry.ts). `gaveBack`, called
+ * once the call is withdrawn, counts the give-back as a drop of the credentials at fault (loginState `fault`: offline, not ready,
+ * quota-held, not claiming; not a missing model or a login refresh) toward their cool-off (noteDrops), so a runner that keeps
+ * giving calls back stops being bound new ones.
  */
 export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots"): GiveBack {
-  let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null;
+  let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null, fault: CoolRunner[] = [];
   return Object.assign(async (nowMs: number) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) {
       checked = nowMs;
       const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
       const st = loginState({ snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs }, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
       why = st.ok || full(st.why) ? null : st.why;
+      fault = !st.ok && st.fault ? st.fault : [];
       if (why === null) since = null;
       else since ??= nowMs;
     }
     return why !== null && since !== null && nowMs - since >= GIVE_BACK_AFTER_MS ? `${login}'s Task Runner can no longer take it (${why})` : null;
-  }, { unable: () => why !== null || checked === -Infinity });
+  }, {
+    unable: () => why !== null || checked === -Infinity,
+    gaveBack: async (callId: number, nowMs: number) => {
+      const words = why ? WHY_WORDS[why] : undefined;
+      if (words && fault.length) await noteDrops(db, fault.map((r) => ({ ...r, callId, gaveBack: words })), nowMs);
+    },
+  });
 }
 
-/** giveBackCheck's check; `unable`: the bound runner could not take the call at the last look (or none was made yet), so the wait may end in a give-back. */
-export type GiveBack = ((nowMs: number) => Promise<string | null>) & { unable: () => boolean };
+/** The give-back reasons that count toward a cool-off, as its reason names them. */
+const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not-ready": "not ready", "quota-held": "holding for its reserve" };
+
+/**
+ * giveBackCheck's check; `unable`: the bound runner could not take the call at the last look (or none was made yet), so the wait
+ * may end in a give-back; `gaveBack`: records the give-back of the withdrawn call.
+ */
+export type GiveBack = ((nowMs: number) => Promise<string | null>) & { unable: () => boolean; gaveBack: (callId: number, nowMs: number) => Promise<void> };

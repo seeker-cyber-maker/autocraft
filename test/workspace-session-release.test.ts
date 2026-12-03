@@ -26,6 +26,7 @@ class FakeKube implements KubeApi {
   async createPvc() {}
   async deletePvc() {}
   async canI() { return true; }
+  async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
   async exec(): Promise<ExecResult> {
     return { exitCode: 2, stdout: Buffer.from("WS error usage unknown\n"), stderr: Buffer.alloc(0), truncated: false };
   }

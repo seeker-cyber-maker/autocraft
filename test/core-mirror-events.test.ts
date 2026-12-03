@@ -256,3 +256,28 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   assert.equal(r.checked, items.length, "the report counts the earlier run's re-runs");
   assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
 });
+
+test("a PR the mirror sees for the first time links the open PRs whose text already named it, by number and link, and not a longer number", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} }, 2: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    await q.run(q.k.insertInto("main.tracked_repos").values({ name: "lib", added_by: "op", added_at: START, pipeline: 1 }));
+    await q.run(q.k.insertInto("main.repos").values({ name: "lib", owner: TEST_OWNER, default_branch: "main", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER })));
+    await reloadRepoOwners(db);
+    await q.run(q.k.updateTable("main.items").set({ body: `Depends on https://github.com/${TEST_OWNER}/lib/pull/7 for the renderer.` }).where("repo", "=", "app").where("number", "=", 1));
+    await q.run(q.k.updateTable("main.items").set({ body: "Depends on lib#70." }).where("repo", "=", "app").where("number", "=", 2));
+    await q.run(q.k.insertInto("main.items").values({ repo: "lib", number: 7, kind: "pr", state: "OPEN", title: "PR 7", author: "someone", head_oid: "c".repeat(40), head_ref: "b7", head_repo: `${TEST_OWNER}/lib`, base_ref: "main", created_at: START, updated_at: START }));
+    await ensureItemRow(db, { repo: "lib", number: 7 }, "pr", START);
+
+    const { relinkNamers } = await import("../src/deps/links.ts");
+    await db.write(() => relinkNamers(db, [{ repo: "lib", number: 7 }], at(1)));
+    const { loadLinks } = await import("../src/data/deps/index.ts");
+    const from = (await loadLinks(db, [key(1), key(2)])).from;
+    assert.deepEqual(from.get("app#1")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}`), ["lib#7:body"]);
+    assert.equal(from.get("app#2")?.length ?? 0, 0, "lib#70 does not name lib#7");
+  } finally {
+    await t.close();
+  }
+});

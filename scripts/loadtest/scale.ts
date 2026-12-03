@@ -6,7 +6,7 @@
 // when a fail condition holds. No model call and no GitHub request is made.
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
-//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--write-mode lock|serializable] [--pool STEPS] [--tool-host job|pool] [--park] [--db-latency-ms N]
+//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--write-mode lock|serializable] [--pool STEPS] [--tool-host job|pool] [--park] [--admission jobs|inflight] [--admission-limit N] [--db-latency-ms N]
 //                       [--tools-per-min N] [--tool-ms MIN-MAX] [--profile]
 //
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
@@ -14,6 +14,7 @@
 // --pool seeds `runner_pool_steps` (none, core, task, all or step names, src/runner/pool-steps.ts): those steps' jobs run in the worker pool.
 // --tool-host seeds `workspace_tool_host` (src/build/workspace-host.ts): `pool` serves workspace tool calls from the serve lease holders.
 // --park seeds `runner_park` on (src/runner/park.ts; needs --tool-host pool): task runs that only wait park their jobs.
+// --admission and --admission-limit seed `task_admission` and `task_admission_limit` (src/runner/admission.ts).
 // --tools-per-min: workspace tool calls (shell, read, grep, edit) each model session makes per minute of real time (default 6;
 // production's sessions made about 5); --tool-ms: how long a shell command runs in the pod, real ms (default 500-5000).
 // --profile: the runners run with --cpu-prof (profiles in <dir>/profiles, written when a runner stops: the rolling restarts and the end).
@@ -34,6 +35,7 @@ const { values: a } = parseArgs({
     tasks: { type: "string" }, repos: { type: "string" }, runners: { type: "string" }, slots: { type: "string" },
     "runner-jobs": { type: "string" }, "time-scale": { type: "string" }, "max-minutes": { type: "string" }, "no-faults": { type: "boolean", default: false },
     domains: { type: "string" }, "write-mode": { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" }, park: { type: "boolean", default: false },
+    admission: { type: "string" }, "admission-limit": { type: "string" },
     "db-latency-ms": { type: "string" }, "tools-per-min": { type: "string" }, "tool-ms": { type: "string" }, profile: { type: "boolean", default: false },
   },
 });
@@ -52,6 +54,8 @@ const cfg = {
   pool: a.pool ?? null,
   toolHost: a["tool-host"] ?? null,
   park: a.park,
+  admission: a.admission ?? null,
+  admissionLimit: a["admission-limit"] ?? null,
   /** Round-trip time added to every database request of the processes the test starts (production's p50 is 23 ms). */
   dbLatencyMs: Number(a["db-latency-ms"] ?? 23),
   toolsPerMin: Number(a["tools-per-min"] ?? 6),
@@ -60,6 +64,7 @@ const cfg = {
 if (!Number.isFinite(cfg.dbLatencyMs) || cfg.dbLatencyMs < 0) throw new Error("--db-latency-ms is a number of milliseconds, 0 or more");
 if (!(cfg.toolsPerMin >= 0) || cfg.toolMs.length !== 2 || !cfg.toolMs.every((v) => v >= 0)) throw new Error("--tools-per-min is a number, --tool-ms MIN-MAX in ms");
 if (cfg.toolHost !== null && cfg.toolHost !== "job" && cfg.toolHost !== "pool") throw new Error("--tool-host is job or pool");
+if (cfg.admission !== null && cfg.admission !== "jobs" && cfg.admission !== "inflight") throw new Error("--admission is jobs or inflight");
 if (cfg.park && cfg.toolHost !== "pool") throw new Error("--park needs --tool-host pool: jobs park only while the pool serves workspace tool calls");
 const S = cfg.scale;
 /** Real ms of a production-time duration. */
@@ -200,7 +205,7 @@ async function main(): Promise<number> {
   const { saveUserSettings } = await import("../../src/data/runners/user-settings.ts");
   const { saveRunnerMaxCalls } = await import("../../src/data/runners/helpers.ts");
   const now = () => new Date().toISOString();
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.writeMode ? [{ key: "pg_write_mode", value: cfg.writeMode }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : []), ...(cfg.park ? [{ key: "runner_park", value: "1" }] : [])], "loadtest");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.writeMode ? [{ key: "pg_write_mode", value: cfg.writeMode }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : []), ...(cfg.park ? [{ key: "runner_park", value: "1" }] : []), ...(cfg.admission ? [{ key: "task_admission", value: cfg.admission }] : []), ...(cfg.admissionLimit ? [{ key: "task_admission_limit", value: cfg.admissionLimit }] : [])], "loadtest");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "lt-k8s", label: "load test cluster", kind: "kubernetes", enabled: 1, slots: cfg.tasks + 20, key_hash: "none", created_at: now(),
     settings: JSON.stringify({ image: "loadtest/autocraft:fake", toolchainImages: { "rust-stable": "loadtest/toolchain:fake" }, workspaceSlots: cfg.tasks + 20, workspaceCpuRequest: "100m", workspaceMemoryRequest: "256Mi", cpuRequest: "100m", memoryRequest: "256Mi" }) }));
   for (const repo of repos) {
@@ -318,7 +323,7 @@ async function main(): Promise<number> {
   // ---- sampling --------------------------------------------------------------------------------------------------------------
   const { sampleLocks } = await import("../../src/db/lock-sample.ts");
   const { scaleOf } = await import("../../src/runner/scale.ts");
-  type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number; parked: number };
+  type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number; parked: number; inFlight: number };
   const samples: Sample[] = [];
   const marks = new Map<string, ReturnType<typeof scaleOf>>();
   const heldSince = new Map<number, number>();
@@ -329,14 +334,15 @@ async function main(): Promise<number> {
     const t = Date.now();
     const [lock, counts, held, mark, capacity] = await Promise.all([
       sampleLocks(db).catch(() => null),
-      raw<{ running: unknown; queued: unknown; done: unknown; slots: unknown; jobs: unknown; taskjobs: unknown; parked: unknown }>(`SELECT
+      raw<{ running: unknown; queued: unknown; done: unknown; slots: unknown; jobs: unknown; taskjobs: unknown; parked: unknown; inflight: unknown }>(`SELECT
         (SELECT count(*) FROM task_runs WHERE ended_at IS NULL) AS running,
         (SELECT count(*) FROM tasks WHERE state = 'queued') AS queued,
         (SELECT count(*) FROM tasks WHERE state IN ('done', 'cancelled')) AS done,
         (SELECT count(*) * ${cfg.slots} FROM remote_helpers WHERE readiness = 'ready' AND reported_at > ${Date.now() - 60_000}) AS slots,
         (SELECT count(*) FROM jobs WHERE state = 'running') AS jobs,
         (SELECT count(*) FROM jobs WHERE state = 'running' AND step = 'task') AS taskjobs,
-        (SELECT count(*) FROM jobs WHERE state = 'waiting') AS parked`),
+        (SELECT count(*) FROM jobs WHERE state = 'waiting') AS parked,
+        (SELECT count(*) FROM jobs WHERE step = 'task' AND (state IN ('running', 'waiting') OR (state = 'queued' AND resumes > 0))) AS inflight`),
       // A running task job whose run has no call yet or a call no Task Runner holds: it waits (a pod, a runner) holding a job. With
       // parking a call a Task Runner runs is a wait too.
       raw<{ id: unknown }>(`SELECT j.id FROM jobs j JOIN task_runs r ON r.ended_at IS NULL AND r.task_id::text = j.params::json->>'task'
@@ -353,7 +359,7 @@ async function main(): Promise<number> {
     samples.push({
       t, waiters: lock?.waiters ?? 0, oldestWaitMs: lock?.oldestWaitMs ?? null, connections: lock?.connections ?? 0,
       byApp: Object.fromEntries(Object.entries(lock?.byApp ?? {}).map(([k, v]) => [k.replace(/^autocraft-/, ""), v.n])),
-      running: Number(c.running), queued: Number(c.queued), done: Number(c.done), slots: Number(c.slots), runningJobs: Number(c.jobs), taskJobs: Number(c.taskjobs), heldWaiting: ids.size, parked: Number(c.parked),
+      running: Number(c.running), queued: Number(c.queued), done: Number(c.done), slots: Number(c.slots), runningJobs: Number(c.jobs), taskJobs: Number(c.taskjobs), heldWaiting: ids.size, parked: Number(c.parked), inFlight: Number(c.inflight),
     });
     try { workerLagMs = Math.max(workerLagMs, Number((JSON.parse(capacity[0]?.value ?? "{}") as { pool?: { lagMs?: number } }).pool?.lagMs ?? 0)); } catch { /* no reading yet */ }
     const m = scaleOf(mark[0]?.value);
@@ -511,6 +517,19 @@ async function main(): Promise<number> {
   const txWrites = markList.reduce((n, m) => n + kinds.reduce((w, k) => w + (m.times[k]?.writes ?? 0), 0), 0);
   const rssPerTask = markList.filter((m) => m.rss.jobs.length).map((m) => m.rss.jobsMb / m.rss.jobs.length);
   const runnerLagP99 = markList.flatMap((m) => (m.lag ? [m.lag.p99] : [])), runnerLagMax = markList.flatMap((m) => (m.lag ? [m.lag.max] : []));
+  // Idle-while-waiting per resource (src/sched/idle.ts): the most requests waiting at one reading, and the longest stretch of
+  // readings with any. Reported, not a check: the scheduler plan's later PRs turn it into one.
+  const { RESOURCES, idleText } = await import("../../src/sched/idle.ts");
+  const idleOf = RESOURCES.map((k) => {
+    const es = markList.flatMap((m) => (m.idle?.idle[k] ? [{ at: Date.parse(m.at), e: m.idle.idle[k]! }] : []));
+    const longest = Math.max(0, ...es.map(({ at, e }) => (e.since ? at - Date.parse(e.since) : 0)));
+    return { k, peak: Math.max(0, ...es.map(({ e }) => e.waiting)), longest, rules: [...new Set(es.flatMap(({ e }) => e.rules.map((r) => r.rule)))].slice(0, 3) };
+  });
+  const heldPeak = RESOURCES.flatMap((k) => {
+    const n = Math.max(0, ...markList.map((m) => m.idle?.held[k]?.n ?? 0));
+    return n ? [`${k} ${n}`] : [];
+  });
+  const lastIdle = markList.at(-1)?.idle;
   const toolsDone = Number((toolCalls.find((r) => r.state === "done") as { n: unknown } | undefined)?.n ?? 0);
   const toolsAll = toolCalls.reduce((t, r) => t + Number(r.n), 0);
   const base = samples.find((s) => s.t >= loadAt) ?? samples[0];
@@ -568,12 +587,13 @@ async function main(): Promise<number> {
   console.log(`  writer waits (runner process, scale marks): p50 ${fmt(pct(markWaitP50, 50))}, p99 of p99 ${fmt(pct(markWaitP99, 99))}, max ${fmt(Math.max(0, ...markWaitMax))}`);
   console.log(`  write transactions (runner process, scale marks, every kind but row and named writes): ${txWrites}; wait p50 ${fmt(pct(txOf((t) => t.waitP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.waitP99), 99))}; hold p50 ${fmt(pct(txOf((t) => t.holdP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.holdP99), 99))}; serializable tries run again ${serialRetries} (${(serialRetries / Math.max(1, (Date.now() - t0) / 60_000)).toFixed(1)} per minute), gave up ${serialFailures}, run again to take joined domains first ${rejoins} (${itemRejoins} of one item, workspace, call or job); logged by all processes: tries run again at least ${ranAgain} (${(ranAgain / Math.max(1, (Date.now() - t0) / 60_000)).toFixed(1)} per minute), give-ups ${gaveUp}`);
   console.log(`  waiters peak ${Math.max(0, ...samples.map((s) => s.waiters))}; connections peak ${peakConn} (${Object.entries(appPeak).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ${v}`).join(", ")})`);
-  console.log(`  tasks ${n(final as never)}; run ends ${n(runEnds as never)}; parked jobs peak ${Math.max(0, ...samples.map((s) => s.parked))}`);
+  console.log(`  tasks ${n(final as never)}; run ends ${n(runEnds as never)}; parked jobs peak ${Math.max(0, ...samples.map((s) => s.parked))}; task jobs in flight peak ${Math.max(0, ...samples.map((s) => s.inFlight))}, running peak ${Math.max(0, ...samples.map((s) => s.taskJobs))}; job processes peak ${Math.max(0, ...samples.map((s) => s.runningJobs))}`);
   if (runErrors.length) console.log(`  infra run ends: ${runErrors.map((r) => `${Number(r.n)}x ${r.error}`).join(" | ")}`);
   console.log(`  calls ${n(calls as never)}; harness started ${ledger.started}, answered ${ledger.answered}; failed: ${failedCalls.map((r) => `${Number(r.n)}x ${r.error || "(no error)"}`).join(" | ") || "none"}`);
   console.log(`  workspace tool calls ${n(toolCalls as never)}${toolFailed.length ? `; not done: ${toolFailed.map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}; runner event-loop delay p99 ${fmt(pct(runnerLagP99, 50))} median, ${fmt(Math.max(0, ...runnerLagP99))} worst`);
   if (ledger.toolErrorKinds.size) console.log(`  tool calls the harness saw fail: ${[...ledger.toolErrorKinds].sort((x, y) => y[1] - x[1]).map(([k, v]) => `${v}x ${k}`).join(" | ")}`);
   if (cfg.toolHost === "pool") console.log(`  workspaces taken per worker: ${hosted.join(", ") || "none"}; workers started because every worker lagged: ${lagSpawns}`);
+  console.log(`  idle while work waits (scale marks): ${idleOf.filter((x) => x.peak > 0).map((x) => `${x.k} peak ${x.peak} waiting, longest ${fmt(x.longest)}${x.rules.length ? ` (${x.rules.join("; ")})` : ""}`).join(" | ") || "none"}; held idle peak: ${heldPeak.join(", ") || "none"}${lastIdle ? `; last reading: ${idleText(lastIdle)}` : ""}`);
   console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   console.log(`  faults: ${faults.join("; ") || "none"}`);
   console.log("  tasks running over time:");

@@ -27,6 +27,7 @@ import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
 import { effect } from "./db/effects.ts";
+import { section } from "./loop-sections.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, finishSyncRun, listItems, loadItemReads, loadRepos, loadSyncPlan,
   markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
@@ -370,15 +371,19 @@ async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes
  * Writes items of any repos, kinds and detail levels in one write transaction. `inside` runs last in that transaction, also
  * when nothing needed writing, so what it records commits with the items or not at all.
  */
-async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
+function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
+  return section("mirror", () => writeNodesNow(...args));
+}
+
+async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
   const readAt = opts.readAt ?? iso(new Date());
   const live = appSlug();
   if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
   const own = await mentionNames(db, live);
   // Rows are built before the write lock. An item read twice keeps its last read (the writer also keeps one entry per item).
-  const entries: ItemEntry[] = nodes.map((w) => ({
+  const entries: ItemEntry[] = section("rows", () => nodes.map((w) => ({
     repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }),
-  }));
+  })));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
   // Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them; a PR with more than the page

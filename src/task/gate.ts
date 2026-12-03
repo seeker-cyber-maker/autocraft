@@ -2,7 +2,7 @@
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, startedByPerson } from "../item/contract.ts";
-import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type TaskKind } from "./contract.ts";
+import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type TaskKind } from "./contract.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -51,16 +51,16 @@ export type GateDeps = {
   push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string; denied?: true; workflows?: true }>;
   /**
    * The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none.
-   * `failed`: Cargo could not resolve the change's dependencies.
+   * `failed`: Cargo could not resolve the change's dependencies, or (`tooLarge`) the change is over the build task's patch limit.
    */
-  licences(input: GateInput, crates: string[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
+  licences(input: GateInput, crates: string[], db: Db): Promise<Map<string, string | null> | LicenceFailure>;
   /**
    * The licence (an SPDX expression, from its package.json) of each named npm package, a direct dependency of an importer of
    * the pnpm-lock.yaml in its directory, as the change's lockfiles install it on a fresh build pod, by name; null when it has
    * none, absent when it was skipped (an optional dependency for another platform). `failed`: the change's lockfile or
-   * package.json could not be installed.
+   * package.json could not be installed, or (`tooLarge`) the change is over the build task's patch limit.
    */
-  npmLicences(input: GateInput, packages: NpmLicenceTarget[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
+  npmLicences(input: GateInput, packages: NpmLicenceTarget[], db: Db): Promise<Map<string, string | null> | LicenceFailure>;
 };
 
 const cloneOf = async (input: GateInput): Promise<Git> => {
@@ -81,7 +81,8 @@ export const gateDeps: GateDeps = {
     const noCi = await repoHasNoCi(db, input.repo);
     // In a Node repo with no CI the build and test leaves the lint scripts to the lint step, which compares them with the base.
     const [lint, built] = await Promise.all([lintOnPod(db, input, tree), noCi ? buildTestOnPod(db, input, tree) : []]);
-    return [...lint, ...built];
+    // A change too large for a build task is one problem, not one per step that could not queue it.
+    return [...lint, ...(lint.some((p) => p.code === "too-large") ? built.filter((p) => p.code !== "too-large") : built)];
   },
   pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
@@ -96,6 +97,8 @@ const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().
 
 /** AutoCraft's own branch for a PR's conflict resolution, beside the batch branches; each new resolution of the PR replaces it. */
 export const resolutionBranch = (number: number): string => `autocraft/resolved-${number}`;
+/** AutoCraft's own branch for the CI fix of a merge train car kept with a PR; each new car fix of the PR replaces it. */
+export const carFixBranch = (number: number): string => `autocraft/car-fix-${number}`;
 
 /**
  * Where a resolution went: AutoCraft's own branch and its repository (owner/name), or why not. `denied`: GitHub refuses the push
@@ -104,13 +107,13 @@ export const resolutionBranch = (number: number): string => `autocraft/resolved-
 export type ResolutionPush = { ok: true; head: string; remote: string; branch: string } | { ok: false; detail: string; denied?: true };
 
 /**
- * The push of a conflict resolution a merge batch takes (a conflict task whose merge the PR's branch cannot take): under the
- * task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
+ * The push of a conflict resolution a merge batch takes (a conflict task whose merge the PR's branch cannot take), or of a merge
+ * train car's CI fix (`branch`: carFixBranch): under the task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
  * branch where the batch branches go (the base repository on the app identity, else the pipeline account's fork), never to the
  * PR's branch. It is a repo write for the PR's merge, which needs neither switch when a person started or approved the PR. A
  * GitHub failure that passes is infra on the github layer; a refusal that stays is `denied`.
  */
-export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<ResolutionPush> {
+export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db), branch = resolutionBranch(input.task.item.number)): Promise<ResolutionPush> {
   const { repo, number } = input.task.item;
   const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
   if ("refused" in g) return { ok: false, detail: g.refused };
@@ -118,7 +121,6 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: !!row && startedByPerson(row) }] });
   if ("refused" in rg) return { ok: false, detail: rg.refused };
   const w: Writer = { db, login: "core" };
-  const branch = resolutionBranch(number);
   const refused = (stderr: string): ResolutionPush => {
     const f = pushFailure(stderr, `GitHub refused the push of ${branch}`);
     if (f.kind === "retry" || f.kind === "superseded") throw new InfraError("github", oneLine(`the push of ${branch} failed: ${f.reason}`));
@@ -572,6 +574,9 @@ function changedLines(patch: string): ChangedLine[] {
 /** Task kinds that may change dependencies (design 3.2 step 3, open question 2); the others may change only Cargo.lock. */
 const DEPENDENCY_KINDS: readonly TaskKind[] = ["do", "implement"];
 
+/** The problem code of a licence lookup that could not run: a change over the build layer's patch limit is `too-large`, as in the lint step. */
+const failedCode = (f: LicenceFailure): GateProblemCode => f.tooLarge ? "too-large" : "dependency-licence";
+
 /**
  * Step 3: a changed dependency only for do and implement, and only with an allowed licence. A Rust dependency is an entry of a
  * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
@@ -608,7 +613,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
   const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
   if (kept.length) {
     const licences = await deps.licences(input, kept, db);
-    if (!(licences instanceof Map)) return [problem("dependencies", "dependency-licence", licences.failed)];
+    if (!(licences instanceof Map)) return [problem("dependencies", failedCode(licences), licences.failed)];
     for (const crate of kept) judge(crate, licences.get(crate) ?? null);
   }
   // A workspace package (`link:`) is the repository's own code, under its own licence.
@@ -616,7 +621,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     .map((c) => ({ dir: c.path.slice(0, -"pnpm-lock.yaml".length).replace(/\/$/, "") || ".", importer: c.importer, name: c.name, version: c.version!, optional: c.optional }));
   if (added.length) {
     const licences = await deps.npmLicences(input, added, db);
-    if (!(licences instanceof Map)) return [...out, problem("dependencies", "dependency-licence", licences.failed)];
+    if (!(licences instanceof Map)) return [...out, problem("dependencies", failedCode(licences), licences.failed)];
     for (const name of new Set(added.map((p) => p.name))) if (licences.has(name)) judge(name, licences.get(name) ?? null);
   }
   return out;

@@ -15,7 +15,7 @@ import type { User } from "../src/dash/types.ts";
 import { SAMPLE_COMPARE_PRS } from "../src/prompts/samples.ts";
 import { SAMPLE_EVAL } from "../src/eval/prompt.ts";
 const EVAL_PHOTOCRAFT = SAMPLE_EVAL.map((e) => ({ ...e, evidence: e.evidence.map((x) => ({ ...x, ref: "photocraft#1287" })) }));
-import { awaitCall, bundleOf, claimableCalls, claimCall, CLAIM_RETRY_S, enqueueCall, expireLeases, heartbeat, leaseState, parseClaim, RELEASE_SKIP_MS, releaseCall, SETUP_RETRY_MS, withdrawCall, submitCall, type Caller } from "../src/remote/calls.ts";
+import { awaitCall, bundleOf, claimableCalls, claimCall, CLAIM_RETRY_S, enqueueCall, expireLeases, heartbeat, HELPER_SESSION_TTL_MS, leaseState, parseClaim, RELEASE_SKIP_MS, releaseCall, resumeRefusal, SETUP_RETRY_MS, withdrawCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { stampAlive } from "../src/remote/liveness.ts";
 import { clearCooloff } from "../src/remote/cooloff.ts";
 import * as userSettings from "../src/dash/api/user-settings.ts";
@@ -30,7 +30,7 @@ import { checkoutForPr } from "../src/sandbox/index.ts";
 import { mapSeq } from "../src/async-seq.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
-import { dropQueueCache } from "../src/data/runners/calls-shared.ts";
+import { dropQueueCache, SESSION_FALLBACK_PREFIX } from "../src/data/runners/calls-shared.ts";
 import { markHelperIdle } from "../src/data/runners/index.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 
@@ -628,6 +628,55 @@ describe("user-local remote calls", async () => {
     await bobMax(64);
     assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, opus, "a raised limit: the review");
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+  });
+  test("a follow-up whose session the parent's helper no longer lists in its claim is withdrawn as a fallback to a fresh session; a partial list, another credential or a list read before the follow-up leaves it queued", async () => {
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    const bob = callers.bob!;
+    const second = { ...bob, tokenId: (await createToken(db, "bob", "helper 2", { kind: "runner" })).row.id };
+    const parent = await queue();
+    await db.run(db.k.updateTable("remote_calls").set({ state: "done", token_id: bob.tokenId, user_login: "bob", session_id: "s1", ended_at: Date.now() - 5 * 60_000 }).where("id", "=", parent));
+    const followUp = async () => await enqueueCall(db, {
+      promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1, parentId: parent,
+      bundle: { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: true, resume: { parentCallId: parent }, hints: {} },
+    });
+    const state = async (id: number) => (await db.get(db.k.selectFrom("remote_calls").select(["state", "error"]).where("id", "=", id)))!;
+
+    // The helper holds the session: it takes the follow-up.
+    const kept = await followUp();
+    assert.equal((await claimCall(db, bob, { ...claim(), sessions: [parent] }, canWrite)).lease?.id, kept);
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("id", "=", kept));
+
+    const lost = await followUp();
+    const out = awaitCall(db, lost);
+    await claimCall(db, bob, { ...claim(), sessions: [], root: "/Users/bob/autocraft/slot-1" }, canWrite);
+    assert.equal((await state(lost)).state, "queued", "a macOS claim lists one slot's sessions only");
+    await claimCall(db, second, { ...claim(), sessions: [] }, canWrite);
+    assert.equal((await state(lost)).state, "queued", "another credential of the login never held the session");
+    await claimCall(db, bob, { ...claim(), sessions: [] }, canWrite, Number((await db.get(db.k.selectFrom("remote_calls").select("since").where("id", "=", lost)))!.since) - 1);
+    assert.equal((await state(lost)).state, "queued", "a claim that arrived before the follow-up was queued");
+    await db.run(db.k.updateTable("remote_calls").set({ ended_at: Date.now() - 1000 }).where("id", "=", parent));
+    await claimCall(db, bob, { ...claim(), sessions: [] }, canWrite);
+    assert.equal((await state(lost)).state, "queued", "a parent that ended just before the claim may be missing from its list");
+    await db.run(db.k.updateTable("remote_calls").set({ ended_at: Date.now() - 5 * 60_000 }).where("id", "=", parent));
+
+    assert.equal((await claimCall(db, bob, { ...claim(), sessions: [] }, canWrite)).lease, null);
+    const ended = await state(lost);
+    assert.equal(ended.state, "failed");
+    assert.ok(ended.error?.startsWith(SESSION_FALLBACK_PREFIX), ended.error ?? "");
+    const o = await out;
+    assert.equal(o.state, "unclaimed", "the caller falls back to a fresh session, not a failure");
+    assert.match((o as { why: string }).why, new RegExp(`session of call ${parent}`));
+  });
+
+  test("a resume is refused before it is queued when its runner could never take it", () => {
+    const now = Date.now();
+    const parent = { id: 7, state: "done" as const, sessionId: "s1", userLogin: "bob", tokenId: 3, endedAt: now - 60_000, tokenLive: true };
+    assert.equal(resumeRefusal(parent, "Bob", now), null, "a recent session of the same login");
+    for (const [why, p] of [
+      ["another login", { ...parent, userLogin: "alice" }], ["past the runner's session keep", { ...parent, endedAt: now - HELPER_SESSION_TTL_MS }],
+      ["a removed credential", { ...parent, tokenLive: false }], ["a failed parent", { ...parent, state: "failed" as const }], ["no harness session", { ...parent, sessionId: null }],
+    ] as const) assert.notEqual(resumeRefusal(p, "bob", now), null, why);
+    assert.notEqual(resumeRefusal(undefined, "bob", now), null, "a parent that is gone");
   });
 
   test("each Task Runner of one user has room and leases up to its own Max calls at once", async () => {

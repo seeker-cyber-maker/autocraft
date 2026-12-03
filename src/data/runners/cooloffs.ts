@@ -22,7 +22,9 @@ export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 export const FAILURE_COOLOFF_MS = scaled(3600_000);
 
 export const DROP_REASON = `its leases were lost ${DROP_LIMIT} times within 2 hours (no heartbeat, or past the call's time limit)`;
-const dropReason = (ms: number) => `${DROP_REASON}; cooling off for ${Math.round(ms / 60_000)} minutes`;
+/** `gaveBack`: why the drop that started the cool-off was a give-back of a bound call (giveBackCheck), else a lost lease. */
+const dropReason = (ms: number, gaveBack?: string) =>
+  `${gaveBack ? `it gave its calls back ${DROP_LIMIT} times within 2 hours (${gaveBack})` : DROP_REASON}; cooling off for ${Math.round(ms / 60_000)} minutes`;
 export const FAILURE_REASON = `it failed ${FAILURE_LIMIT} calls in a row within 30 minutes`;
 
 /** One Task Runner credential and its user. */
@@ -30,13 +32,14 @@ export type CoolRunner = { tokenId: number; login: string };
 /** A live cool-off: until when (ISO) and why. */
 export type Cooloff = { until: string; reason: string };
 
-type Drop = CoolRunner & { callId: number };
+/** A lost lease, or with `gaveBack` (why, in words) a bound call its runner gave back. */
+export type Drop = CoolRunner & { callId: number; gaveBack?: string };
 type Held = { tokenId: number; callId: number | null; at: number; isNew: boolean; login: string };
 
 const cooloffRow = (r: CoolRunner, until: number, reason: string) => ({ token_id: r.tokenId, login: r.login, until, reason, failures: 0, failures_since: null });
 
 /**
- * Records dropped leases: one read of the recent drops of the batch's tokens, the rule applied in order over the batch in memory (a token's
+ * Records dropped leases and given-back calls (Drop): one read of the recent drops of the batch's tokens, the rule applied in order over the batch in memory (a token's
  * drops count once per DROP_DEDUPE_MS, a call the same token lost again within the window counts once, the DROP_LIMIT-th drop of a token
  * within the window starts its cool-off and forgets its drops), then the cool-offs, the delete of the cooled tokens' drops, the surviving
  * new drops and the audit rows. The result equals calling the rule once per drop, in order. Returns the tokens that started a cool-off.
@@ -59,12 +62,12 @@ export async function noteDrops(db: Db, drops: Drop[], now: number): Promise<num
     });
     return [];
   }
-  const cooled = new Map<number, CoolRunner>();
+  const cooled = new Map<number, CoolRunner & { gaveBack?: string }>();
   for (const d of drops) {
     if (held.some((h) => h.tokenId === d.tokenId && (h.at > now - DROP_DEDUPE_MS || h.callId === d.callId))) continue;
     held.push({ tokenId: d.tokenId, login: d.login, callId: d.callId, at: now, isNew: true });
     if (held.filter((h) => h.tokenId === d.tokenId).length >= DROP_LIMIT) {
-      cooled.set(d.tokenId, { tokenId: d.tokenId, login: d.login });
+      cooled.set(d.tokenId, { tokenId: d.tokenId, login: d.login, ...(d.gaveBack && { gaveBack: d.gaveBack }) });
       for (let i = held.length - 1; i >= 0; i--) if (held[i]!.tokenId === d.tokenId) held.splice(i, 1);
     }
   }
@@ -76,10 +79,10 @@ export async function noteDrops(db: Db, drops: Drop[], now: number): Promise<num
       const prior = new Map((await q.all(q.k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "drop_cooloffs", "drop_cooloff_at"]).where(kx.inList(db, "token_id", [...cooled.keys()], "bigint"))))
         .map((r) => [Number(r.token_id), r.drop_cooloff_at !== null && Number(r.drop_cooloff_at) > now - DROP_COOLOFF_RESET_MS ? Number(r.drop_cooloffs) : 0] as const));
       const lasts = new Map(list.map((r) => [r.tokenId, dropCooloffMs(prior.get(r.tokenId) ?? 0)] as const));
-      await q.run(q.k.insertInto("main.remote_runner_cooloffs").values(list.map((r) => ({ ...cooloffRow(r, now + lasts.get(r.tokenId)!, dropReason(lasts.get(r.tokenId)!)), drop_cooloffs: (prior.get(r.tokenId) ?? 0) + 1, drop_cooloff_at: now })))
+      await q.run(q.k.insertInto("main.remote_runner_cooloffs").values(list.map((r) => ({ ...cooloffRow(r, now + lasts.get(r.tokenId)!, dropReason(lasts.get(r.tokenId)!, r.gaveBack)), drop_cooloffs: (prior.get(r.tokenId) ?? 0) + 1, drop_cooloff_at: now })))
         .onConflict((oc) => oc.column("token_id").doUpdateSet(kx.excluded(["login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"]))));
       await q.run(q.k.deleteFrom("main.remote_lease_drops").where(kx.inList(db, "token_id", [...cooled.keys()], "bigint")));
-      await addAudit(db, list.map((r) => ({ login: r.login, action: "remote-cooloff", target: r.login, details: { tokenId: r.tokenId, until: now + lasts.get(r.tokenId)!, reason: dropReason(lasts.get(r.tokenId)!) } })));
+      await addAudit(db, list.map((r) => ({ login: r.login, action: "remote-cooloff", target: r.login, details: { tokenId: r.tokenId, until: now + lasts.get(r.tokenId)!, reason: dropReason(lasts.get(r.tokenId)!, r.gaveBack) } })));
     }
     if (fresh.length) await q.run(q.k.insertInto("main.remote_lease_drops").values(fresh.map((h) => ({ token_id: h.tokenId, login: h.login, call_id: h.callId, at: h.at }))));
   });

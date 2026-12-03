@@ -66,7 +66,7 @@ test("commands send their tool with their arguments", async () => {
   try {
     const file = join(mkdtempSync(join(tmpdir(), "ac-prompt-")), "review.txt");
     writeFileSync(file, "Look closer.\n⟦locked:output⟧{}⟦/locked⟧");
-    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"], ["do", "photocraft#1", "yes", "--asked", "12"], ["repos", "optional-check", "photocraft", "Lint", "off"], ["skill", "photocraft#12", "fix-up", "--parts", "1,3", "--merge", "--instructions", "merge main first"],
+    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"], ["do", "photocraft#1", "yes", "--asked", "12"], ["do", "photocraft#1", "yes", "--dry-run"], ["skill", "photocraft#12"], ["repos", "optional-check", "photocraft", "Lint", "off"], ["skill", "photocraft#12", "fix-up", "--parts", "1,3", "--merge", "--instructions", "merge main first"],
       ["workspace", "build", "7", "cargo build -p a,b", "cargo test", "--files", "shots/*.png"]]) {
       const r = await cli(url, args);
       assert.equal(r.code, 0, `${args.join(" ")}: ${r.err}`);
@@ -77,6 +77,8 @@ test("commands send their tool with their arguments", async () => {
       { name: "list_repos", arguments: {} },
       { name: "edit_prompt", arguments: { id: "review.opus", body: "Look closer.\n⟦locked:output⟧{}⟦/locked⟧", note: "stricter" } },
       { name: "command", arguments: { asked: "12", item: "photocraft#1", text: "yes" } },
+      { name: "command", arguments: { item: "photocraft#1", text: "yes", dry_run: true } },
+      { name: "run_skill", arguments: { item: "photocraft#12" } },
       { name: "set_optional_check", arguments: { repo: "photocraft", check: "Lint", optional: false } },
       { name: "run_skill", arguments: { item: "photocraft#12", skill: "fix-up", parts: [1, 3], approveMerge: true, instructions: "merge main first" } },
       // Each word after the workspace is one whole command line, commas included.
@@ -85,7 +87,7 @@ test("commands send their tool with their arguments", async () => {
     // A tool the credential lacks gets one line.
     tools = [...TOOLS];
     assert.equal((await cli(url, ["queue", "nope"])).code, 2);
-    assert.equal(calls.length, 7);
+    assert.equal(calls.length, 9);
     // A missing argument says what is missing, the usage, and the way back.
     tools = [...WORKFLOW_READ_TOOLS];
     const m = await cli(url, ["item"]);
@@ -93,6 +95,15 @@ test("commands send their tool with their arguments", async () => {
     assert.match(m.err, /needs <item>/);
     assert.match(m.err, /autocraft item <item>/);
     assert.match(m.err, /autocraft help/);
+    // A usage error names the command that lists the valid values.
+    tools = [...WORKFLOW_COMMAND_TOOLS];
+    const s = await cli(url, ["skill"]);
+    assert.equal(s.code, 2);
+    assert.match(s.err, /`autocraft skill <item>` lists the skills/);
+    const bad = await cli(url, ["skill", "photocraft#12", "deploy"]);
+    assert.equal(bad.code, 2);
+    assert.match(bad.err, /`autocraft skill <item>` lists the skills/);
+    assert.equal(calls.length, 9);
   } finally { server.close(); }
 });
 

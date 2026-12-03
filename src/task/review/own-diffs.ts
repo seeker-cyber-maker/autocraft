@@ -82,23 +82,44 @@ export async function gitPrDiff(repo: string, number: number, at: { head: string
 }
 
 /**
- * `fetch` with git in its place when GitHub does not serve the diff (`tooLarge`): a diff neither gives is a plain read failure
- * (`tooLarge` false), since no size makes a diff unreadable.
+ * `fetch` with git in its place when GitHub read the pull request at the wanted head but did not serve its diff (`at`: over its size
+ * limit or a failed compare). A diff neither gives is a plain read failure (`tooLarge` false), since no size makes a diff unreadable.
  */
 export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head) => {
   const r = await fetch(repo, number, head);
-  if (r.ok || !r.tooLarge) return r;
+  if (r.ok) return r;
   if (!r.at) return { ok: false, tooLarge: false, error: r.error };
   const g = await fromGit(repo, number, r.at);
   return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}` };
 };
 
-/** The PR's diff at `head`, GitHub's or git's (orGit), each cached by head in its own file. */
+/**
+ * The PR's diff at `head`, GitHub's or git's (orGit) when GitHub read the pull request but did not serve its diff, each cached by
+ * head in its own file.
+ */
 export async function cachedOrGit(repo: string, number: number, head: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
   const r = await cachedDiff(repo, number, head, fetch);
-  if (r.ok || !r.tooLarge) return r;
+  if (r.ok || (!r.tooLarge && !r.at)) return r;
   return await cachedDiff(repo, number, head, orGit(async () => r, fromGit), "git");
 }
 
 /** The PR's diff at `head` (the live head when none), GitHub's or git's (orGit), cached by head. */
 export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? await cachedOrGit(repo, number, head) : await orGit(ghDiff)(repo, number));
+
+/**
+ * The diff of AutoCraft's CI fix of a merge train car: `commit` against the car tip it was made on, from git (each commit fetched by
+ * its id when the cache lacks it), else GitHub's compare of the two.
+ */
+export async function carFixDiff(repo: string, tip: string, commit: string, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
+  if (!SHARED_NAME.test(repo) || !SHA.test(tip) || !SHA.test(commit)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+  let fromGit = "";
+  try {
+    const org = ownerOf(repo);
+    const missing = [];
+    for (const sha of [tip, commit]) if (!(await git.fetchCommit(org, repo, sha))) missing.push(sha.slice(0, 7));
+    if (!missing.length) return { ok: true, text: await git.diffText(tip, commit) };
+    fromGit = `commits ${missing.join(", ")} could not be fetched`;
+  } catch (e) { fromGit = errorOf(e); }
+  const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slugOf(repo)}/compare/${tip}...${commit}`]);
+  return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: false, error: `git: ${fromGit}; GitHub: ${r.err.trim().slice(0, 200)}` };
+}

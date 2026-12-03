@@ -178,14 +178,14 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
 
 /**
  * A post-merge review is due only when AutoCraft changed code after the approval (a pushing task ended with a push at or
- * after it), or the automatic merge rule merged. Not due when one was already started, or the item was never approved.
+ * after it, or a merge train car landed the PR with AutoCraft's CI fix of the car: `carFixed`), or the automatic merge rule merged. Not due when one was already started, or the item was never approved.
  */
-export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string): Promise<boolean> {
+export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean } = {}): Promise<boolean> {
   void mergedSha;
   if (!row.approved || await quiet(db, row.item)) return false;
   const tasks = await tasksOf(db, row.item);
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return false;
-  if (row.approved.login === AUTO_RULE) return true;
+  if (row.approved.login === AUTO_RULE || o.carFixed) return true;
   const since = Date.parse(row.approved.at);
   // An `update` (a merge of the default branch) and a `conflict` merge change nothing of the PR's own diff: the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence).
   return tasks.some((t) => t.pushes && t.kind !== "update" && t.kind !== "conflict" && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
