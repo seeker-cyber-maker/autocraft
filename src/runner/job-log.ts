@@ -7,6 +7,7 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import type { Db } from "../db/index.ts";
 import { addLogChunks, dropLogChunks, loadLogTail, pruneLogChunks, type LogCursor } from "../data/jobs/index.ts";
 import { scrub } from "./scrub.ts";
+import { nextTurn } from "../loop-sections.ts";
 
 export const JOB_LOG_KEEP_BYTES = 256 * 1024;
 /** Chunks are dropped once the kept text passes the cap by this much, so the DELETE runs once per this many bytes, not per copy. */
@@ -36,6 +37,9 @@ function readRange(path: string, from: number | ((size: number) => number)): { b
 }
 
 type Chunk = { job_id: number; seq: number; start: number; next_start: number; chunk: string; at: string };
+
+/** The longest a copy reads and scrubs logs before it lets the event loop turn. */
+const TURN_MS = 20;
 
 /** Log writes of this process, one after another: a copy never reads a file while an earlier copy of it is being written. */
 let queue: Promise<void> = Promise.resolve();
@@ -111,7 +115,17 @@ export class JobLogCopy {
 export function copyLogs(db: Db, copies: JobLogCopy[], final = false): Promise<void> {
   const run = queue.then(async () => {
     const nowMs = Date.now();
-    const chunks = copies.flatMap((c) => { const n = c.next(final, nowMs); return n ? [{ copy: c, n }] : []; });
+    // Reading and scrubbing the new text of every running job can take long: the event loop turns between jobs every TURN_MS.
+    const chunks: { copy: JobLogCopy; n: Chunk }[] = [];
+    let since = performance.now();
+    for (const c of copies) {
+      const n = c.next(final, nowMs);
+      if (n) chunks.push({ copy: c, n });
+      if (performance.now() - since >= TURN_MS) {
+        await nextTurn();
+        since = performance.now();
+      }
+    }
     if (!chunks.length) return;
     let stored = chunks;
     try {

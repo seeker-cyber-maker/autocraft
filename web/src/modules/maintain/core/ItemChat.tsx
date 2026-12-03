@@ -1,8 +1,9 @@
 // The item's chat with AutoCraft, built from the item's log: people's messages with the surface they used and AutoCraft's
 // confirmation under each, AutoCraft's own lines and replies, one work row per task (it opens Events on that task), GitHub
-// activity folded into one line per stretch (it opens the GitHub tab), and the open question last. Bookkeeping stays in Events.
+// activity folded into one line per stretch (it opens the GitHub tab), and the open question where it was asked, marked Open,
+// with the current plan above it. Bookkeeping stays in Events.
 // The log opens at the bottom and follows new entries while the reader is there; scrolled up, a New messages button shows.
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDownIcon, ArrowUUpLeftIcon, AtIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { ItemEntry, ItemResponse, Part } from "../../../api/v2";
@@ -14,40 +15,8 @@ import { TextButton } from "../../../ui/atoms/TextButton";
 import { Logo } from "../../../ui/atoms/Logo";
 import { cn } from "../../../ui/cn";
 import { Markdown } from "../../../ui/molecules/Markdown";
+import { chatRows, type Row } from "./chatRows";
 import { costText, viaWords, withDays } from "./logParts";
-
-type Said = Extract<ItemEntry, { kind: "said" }>;
-type TaskEntry = Extract<ItemEntry, { kind: "task" }>;
-type Row =
-  | { k: "said"; id: string; at: string; e: Said }
-  | { k: "work"; id: string; at: string; e: TaskEntry }
-  | { k: "reply"; id: string; at: string; text: string }
-  | { k: "line"; id: string; at: string; e: ItemEntry }
-  | { k: "github"; id: string; at: string; list: ItemEntry[] }
-  | { k: "sent"; id: string; at: string; s: Sent };
-
-const onGithub = (e: ItemEntry) => e.group === "github" || (e.kind === "write" && e.group !== "bookkeeping");
-
-/** The chat rows of the log: bookkeeping and questions leave it (the open question is drawn last), GitHub stretches fold. */
-export function chatRows(entries: ItemEntry[]): Row[] {
-  const out: Row[] = [];
-  for (const e of entries) {
-    // A withdraw shows on the message it took back.
-    if (e.group === "bookkeeping" || e.kind === "question" || (e.kind === "event" && e.event === "withdraw")) continue;
-    if (onGithub(e)) {
-      const last = out[out.length - 1];
-      if (last?.k === "github") last.list.push(e);
-      else out.push({ k: "github", id: e.id, at: e.at, list: [e] });
-      continue;
-    }
-    if (e.kind === "said") out.push({ k: "said", id: e.id, at: e.at, e });
-    else if (e.kind === "task") {
-      out.push({ k: "work", id: e.id, at: e.at, e });
-      if (e.task.reply) out.push({ k: "reply", id: `${e.id}-reply`, at: e.task.endedAt ?? e.at, text: e.task.reply });
-    } else out.push({ k: "line", id: e.id, at: e.at, e });
-  }
-  return out;
-}
 
 /** How long the chat is in view before the notes to the reader count as read, when none of them is on screen. */
 const NOTES_READ_AFTER_MS = 2000;
@@ -71,13 +40,15 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
   /** The reader has seen the chat: once per item, when a note to them scrolls into view or the chat has been in view a moment. */
   onNotesSeen: () => void;
 }) {
-  const rows: Row[] = [...chatRows(entries), ...sent.map((s) => ({ k: "sent" as const, id: s.id, at: s.at, s }))];
+  const rows = chatRows(entries, sent, d.question ? { id: d.question.id, askedAt: d.question.askedAt } : null);
+  const asked = rows.some((r) => r.k === "question");
   const log = useRef<HTMLOListElement>(null);
   const stuck = useRef(true);
   const olderFrom = useRef<number | null>(null);
   const [fresh, setFresh] = useState(false);
   const lastId = rows.length ? `${rows[rows.length - 1]!.id}:${sent.map((s) => s.state).join()}` : "";
-  const firstId = rows[0]?.id ?? "";
+  // The oldest loaded entry, not the first row: an unloaded open question stays the first row while older pages load.
+  const firstId = entries[0]?.id ?? "";
   const toBottom = () => { const el = log.current; if (el) el.scrollTop = el.scrollHeight; stuck.current = true; setFresh(false); };
 
   const mineLast = rows[rows.length - 1]?.k === "sent";
@@ -127,22 +98,26 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
         {hasOlder && (
           <li className="flex justify-center"><Button onClick={older} loading={loadingOlder}>{t("Show earlier messages")}</Button></li>
         )}
-        {rows.length === 0 && !d.question && <li className="text-sm text-ink/60">{t("Nothing yet.")}</li>}
-        {withDays(rows, (r) => <ChatRow key={r.id} r={r} me={me} onShow={onShow} onDismiss={onDismiss} onWithdraw={onWithdraw} />)}
-        {d.plan && <li><PlanCard plan={d.plan} /></li>}
-        {d.question && (
-          <li>
-            <section aria-label={t("AutoCraft asks")} className="rounded-xl border border-line-strong bg-raised p-3">
-              <p className="mb-1 flex items-center gap-2 text-xs font-medium text-ink/70"><Logo size={14} />{t("AutoCraft asks")}</p>
-              <p className="whitespace-pre-wrap break-words text-sm">{d.question.text}</p>
-              {d.parts.length > 0 && <Parts parts={d.parts} />}
-              <p className="mt-2 text-sm text-ink/80"><span className="font-medium">{t("A yes runs")}:</span> {d.question.yesLine}</p>
-              {d.question.options.length > 0 && (
-                <ul className="mt-2 list-disc pl-5 text-sm text-ink/70">{d.question.options.map((o) => <li key={o.label}>{o.label}</li>)}</ul>
-              )}
-            </section>
-          </li>
-        )}
+        {rows.length === 0 && <li className="text-sm text-ink/60">{t("Nothing yet.")}</li>}
+        {withDays(rows, (r) => r.k === "question" ? (
+          <Fragment key={r.id}>
+            {d.plan && <li><PlanCard plan={d.plan} /></li>}
+            {d.question && (
+              <li>
+                <section aria-label={t("AutoCraft asks")} className="rounded-xl border border-line-strong bg-raised p-3">
+                  <p className="mb-1 flex items-center gap-2 text-xs font-medium text-ink/70"><Logo size={14} />{t("AutoCraft asks")}<Badge>{t("Open")}</Badge></p>
+                  <p className="whitespace-pre-wrap break-words text-sm">{d.question.text}</p>
+                  {d.parts.length > 0 && <Parts parts={d.parts} />}
+                  <p className="mt-2 text-sm text-ink/80"><span className="font-medium">{t("A yes runs")}:</span> {d.question.yesLine}</p>
+                  {d.question.options.length > 0 && (
+                    <ul className="mt-2 list-disc pl-5 text-sm text-ink/70">{d.question.options.map((o) => <li key={o.label}>{o.label}</li>)}</ul>
+                  )}
+                </section>
+              </li>
+            )}
+          </Fragment>
+        ) : <ChatRow key={r.id} r={r} me={me} onShow={onShow} onDismiss={onDismiss} onWithdraw={onWithdraw} />)}
+        {d.plan && !asked && <li><PlanCard plan={d.plan} /></li>}
       </ol>
       {fresh && (
         <button type="button" onClick={toBottom} className="absolute bottom-3 left-1/2 z-10 inline-flex min-h-9 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3 text-sm shadow-md hover:bg-ink/[0.06] max-md:min-h-11"
@@ -236,7 +211,7 @@ function Withdraw({ id, onWithdraw, end }: { id: string; onWithdraw: () => Promi
   );
 }
 
-function ChatRow({ r, me, onShow, onDismiss, onWithdraw }: { r: Row; me: string; onShow: (v: "github" | "events", event?: string) => void; onDismiss: (id: string) => void; onWithdraw: (key: string) => Promise<string | null> }) {
+function ChatRow({ r, me, onShow, onDismiss, onWithdraw }: { r: Exclude<Row<Sent>, { k: "question" }>; me: string; onShow: (v: "github" | "events", event?: string) => void; onDismiss: (id: string) => void; onWithdraw: (key: string) => Promise<string | null> }) {
   switch (r.k) {
     case "said": {
       const mine = r.e.actor === me;

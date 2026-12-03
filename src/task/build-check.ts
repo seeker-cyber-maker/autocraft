@@ -4,10 +4,10 @@
 // In a repo with no CI (design Q5) AutoCraft's build and test is the check: the gate runs it on every push, and a PR head no
 // gated push made gets its own build task (`queueBuildCheck`, sent as a `build-check` effect), whose end the facts read.
 import type { Db } from "../db/index.ts";
-import type { CannotBlock, GateInput, GateProblem, InfraLayer } from "./contract.ts";
+import type { CannotBlock, GateInput, GateProblem, InfraLayer, LicenceFailure } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
-import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
+import { createTask, createTaskOnce, MAX_PATCH_BYTES, warmKeyOf } from "../build/tasks.ts";
 import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
@@ -112,6 +112,27 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
 }
 
 /**
+ * A change whose patch on the pod's base is over the build layer's limit (MAX_PATCH_BYTES): a problem of the work, which the
+ * session can make smaller, not AutoCraft's own fault. `detail` is written for the session.
+ */
+class ChangeTooLarge extends Error {
+  readonly detail: string;
+  constructor(detail: string) {
+    super(detail);
+    this.name = "ChangeTooLarge";
+    this.detail = detail;
+  }
+}
+
+/** A size in exact bytes, with MiB in brackets, so a change just over the limit does not read as the limit's own size. */
+const sizeOf = (bytes: number): string => `${bytes.toLocaleString("en-US")} bytes (${(bytes / (1024 * 1024)).toFixed(1)} MiB)`;
+
+function tooLargeDetail(input: GateInput, bytes: number): string {
+  const merge = input.parents?.[0] ? " (for a merge, the pull request's own change against its default-branch parent counts too)" : "";
+  return `The change is ${sizeOf(bytes)} as one patch on ${podBaseOf(input).slice(0, 8)}${merge}, and a build task takes at most ${sizeOf(MAX_PATCH_BYTES)}, so AutoCraft could not lint, build or check it. Make the change smaller: leave out generated, vendored or build-output files and large data files.`;
+}
+
+/**
  * A gate build task of input `t` (createTaskOnce): the job's own ended task only when this execution of its run had not asked
  * before it ended and no one but the stage it runs in read it, so a resumed run reads the result it waited for, while a run that
  * read a result and asks again for the same input (a flaky failure, a later gate pass) gets a new task, also after a restart.
@@ -128,11 +149,14 @@ export async function gateTaskOnce(db: Db, t: NewTask, passed: (id: number) => P
  * restart waits for the task it queued before rather than queueing behind the whole build queue again. So is the job's own task
  * that ended before this execution first asked and that it has not read: the task a resumed run parked or was stopped on. A full
  * build queue is the lint layer's failure, which passes.
+ * A patch over the build layer's limit throws ChangeTooLarge before any task is queued: the callers turn it into a problem of the change.
  */
 async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string, passed: (id: number) => Promise<boolean>, o: { base?: boolean } = {}): Promise<number> {
   const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
   // `base`: the pod's base as it is, without the change (what the change is compared with).
   const patch = o.base ? "" : await patchOf(tree, input);
+  const bytes = Buffer.byteLength(patch);
+  if (bytes > MAX_PATCH_BYTES) throw new ChangeTooLarge(tooLargeDetail(input, bytes));
   try {
     return await gateTaskOnce(db, {
       step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
@@ -145,6 +169,18 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
 }
 
 type BuildPlan = NonNullable<ReturnType<typeof lintPlan>>;
+
+/** A too-large change (ChangeTooLarge) as the lint step's problem; any other error is thrown again. */
+const tooLargeProblem = (e: unknown): GateProblem[] => {
+  if (e instanceof ChangeTooLarge) return [{ step: "lint", code: "too-large", detail: e.detail }];
+  throw e;
+};
+
+/** A too-large change (ChangeTooLarge) as a licence lookup's `failed`, marked `tooLarge`; any other error is thrown again. */
+const tooLargeFailed = (e: unknown): LicenceFailure => {
+  if (e instanceof ChangeTooLarge) return { failed: e.detail, tooLarge: true };
+  throw e;
+};
 
 /** An artifact's JSON object, or null when it is missing or not one: a licence task that finished is reused only when its list reads. */
 function parsed(text: string | null): object | null {
@@ -291,9 +327,13 @@ export async function buildTestLog(db: Db, id: number, maxBytes: number): Promis
 /**
  * The gate's build and test in a repo with no CI: the change on its base, built and tested on a fresh build pod. A build or test
  * step that fails is a problem that goes back to the session with its log tail; a task that could not run is its layer's failure.
- * A changed tree without the build AutoCraft runs has nothing to build.
+ * A changed tree without the build AutoCraft runs has nothing to build. A change too large for a build task is a `too-large` problem.
  */
 export async function buildTestOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
+  return await buildTest(db, input, tree).catch(tooLargeProblem);
+}
+
+async function buildTest(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
   const tc = await repoToolchain(db, input.repo);
   if (!(await hasKnownBuild(tree, input.commit, tc.toolchain))) return [];
   // A Node repo's lint scripts are the lint step's (nodeLintOnPod), which compares them with the base.
@@ -328,9 +368,14 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
  * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
- * is the lint layer's failure. A Node repo runs its check and lint scripts instead (nodeLintOnPod).
+ * is the lint layer's failure. A Node repo runs its check and lint scripts instead (nodeLintOnPod). A change too large for a build
+ * task is a `too-large` problem.
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
+  return await lint(db, input, tree).catch(tooLargeProblem);
+}
+
+async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
   const tc = await repoToolchain(db, input.repo);
   if (isNodeToolchain(tc.toolchain)) return await nodeLintOnPod(db, input, tree, tc);
   const own = input.diff.map((f) => f.patch).join("");
@@ -356,7 +401,7 @@ export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Pro
 /**
  * Step 4 in a Node repo: the `check` and `lint` scripts of the default branch's package.json (NODE_LINT_SCRIPTS, those it
  * defines), each run to its end after the fetch and the offline install (nodeLintPlan), on the changed tree and, in a second
- * task queued with it, on the pod's base. Red main means no new failures: a script that fails on the changed tree is a
+ * task queued right after it, on the pod's base. Red main means no new failures: a script that fails on the changed tree is a
  * `lint-script` problem when it passes on the base (or the base could not run it), and when it fails on the base too only for
  * the error lines the base does not have (tsc's `file(line,col): error`, ESLint's `file:line`), counted per file and message
  * so moved lines are not new. A refused fetch is judged by judgeSourceRefusal. A repo with neither script has no lint step;
@@ -370,7 +415,9 @@ async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: Too
     const r = await lintRun(db, id, scripts);
     return r.kind === "ran" && [...r.scripts.values()].every((x) => x.code === 0);
   };
-  const [changed, base] = await Promise.all([queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed), queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed, { base: true })]);
+  // The changed tree first: a change too large for a build task (ChangeTooLarge) leaves no base task behind.
+  const changed = await queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed);
+  const base = await queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed, { base: true });
   await awaitBuildTask(db, changed);
   const now = await lintRun(db, changed, scripts);
   const failing = now.kind === "ran" ? [...now.scripts].filter(([, r]) => r.code !== 0) : [];
@@ -462,9 +509,14 @@ type Package = { name?: unknown; license?: unknown };
 /**
  * Step 3's licence lookup: `cargo metadata` on the change, on a fresh build pod, and each named crate's licence (an SPDX
  * expression) as Cargo resolves it; null for a crate it gives none. Of several versions of one crate the first one not on the
- * allowed list counts (`allowed`). `failed` when Cargo could not resolve the dependencies: a problem of the change.
+ * allowed list counts (`allowed`). `failed` when Cargo could not resolve the dependencies or the change is too large for a build
+ * task: a problem of the change.
  */
-export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
+  return await licences(db, input, crates, tree, allowed).catch(tooLargeFailed);
+}
+
+async function licences(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
   const plan = [{ name: "metadata", cmd: ["sh", "-c", METADATA_SCRIPT], network: "fetch" as const, timeoutSec: 900, artifacts: [METADATA_ARTIFACT, METADATA_ERR_ARTIFACT] }];
   const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)), async (id) => parsed(await artifactText(db, id, METADATA_ARTIFACT)) !== null);
   await awaitBuildTask(db, id);
@@ -496,9 +548,14 @@ export async function licencesOnPod(db: Db, input: GateInput, crates: string[], 
  * from pnpm's metadata cache, else skipped with a note in the step's output and left out of the map. Of one name in several
  * importers the first licence not on the allowed list counts (`allowed`). A fetch that failed for the registry or the network
  * is the network layer's failure; a fetch the source check refused is judged by judgeSourceRefusal; `failed` when the
- * lockfile could not be installed or a package is not in node_modules after the install: a problem of the change.
+ * lockfile could not be installed, a package is not in node_modules after the install or the change is too large for a build
+ * task: a problem of the change.
  */
-export async function npmLicencesOnPod(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+export async function npmLicencesOnPod(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
+  return await npmLicences(db, input, packages, tree, allowed).catch(tooLargeFailed);
+}
+
+async function npmLicences(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
   const tc = await repoToolchain(db, input.repo);
   if (!isNodeToolchain(tc.toolchain)) return { failed: `the change adds npm packages, but ${input.repo} builds in ${tc.toolchain}, so their licences could not be read` };
   const id = await queue(db, input, LICENCES_STEP, nodeLicencePlan(packages), tree, tc.toolchain, async (id) => {

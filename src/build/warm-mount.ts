@@ -42,6 +42,10 @@ export type WarmUse = {
   target: "tmpfs" | "pvc"; node: string; key: string; commit: string; bytes: number;
   /** The version must have been built from the checkout's Cargo.lock (warm-copy checks it again). */
   sameLock: boolean;
+  /** Only the version's CARGO_HOME is copied (decideCargoWarm): the target starts cold. */
+  cargoOnly?: boolean;
+  /** With `cargoOnly`: the version was built with the pod's toolchain, so a matching Cargo.lock needs no fetch after the copy. */
+  sameToolchain?: boolean;
 };
 
 export type WarmInputs = {
@@ -86,6 +90,22 @@ export function decideWarm(i: WarmInputs): { use: WarmUse; why: null } | { use: 
     return cold(`${at} was built from ${s.cargoLock ? "another Cargo.lock" : "an unrecorded Cargo.lock"}${i.cargoLock ? "" : " (the checkout has none)"}`);
   }
   return { use: { target: i.target, node: i.node, key: i.key, commit: s.commit, bytes: s.bytes, sameLock: i.target === "pvc" }, why: null };
+}
+
+/**
+ * Whether a pod copies only the CARGO_HOME of the node's version before a dependency fetch, or why not. The crates a version
+ * downloaded do not depend on its toolchain, CI env or Cargo.lock, so the version only has to be there: the fetch then adds what
+ * the checkout's Cargo.lock needs beyond it. warm-copy still verifies the version's signature, manifest and CARGO_HOME path.
+ */
+export function decideCargoWarm(i: Pick<WarmInputs, "target" | "key" | "node" | "status" | "checkout">): { use: WarmUse; why: null } | { use: null; why: string } {
+  const cold = (why: string) => ({ use: null, why });
+  if (i.target === "none") return cold("the repository has no warm target");
+  if (!i.checkout) return cold("the repository has no CI checkout path");
+  if (!i.node || !NODE_RE.test(i.node)) return cold("the task's node is not known");
+  if (!KEY_RE.test(i.key)) return cold(`${i.key} is not a warm key`);
+  const s = i.status;
+  if (!s) return cold(`node ${i.node} holds no version of ${i.key}`);
+  return { use: { target: i.target, node: i.node, key: i.key, commit: s.commit, bytes: s.bytes, sameLock: false, cargoOnly: true }, why: null };
 }
 
 const gb = (b: number) => (b / 1e9).toFixed(1);

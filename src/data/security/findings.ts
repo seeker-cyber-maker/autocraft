@@ -197,6 +197,8 @@ export async function advanceFindings(db: Db, moves: FindingMove[]): Promise<Set
     shapes.set(shape, [...(shapes.get(shape) ?? []), m]);
   }
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    moved.clear();
     for (const group of shapes.values()) {
       const first = group[0]!;
       const keys = Object.keys(first.set ?? {}).filter((k) => k !== "bumpFixAttempts" && k !== "restoreFixAttempts").sort();
@@ -239,6 +241,8 @@ export async function moveFindings(db: Db, moves: { repo: string; number: number
   const q = queryDb(db);
   const at = nowIso();
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    out.clear();
     for (const action of ["dismiss", "backlog", "reopen"] as const) {
       const rows = moves.filter((m) => m.action === action);
       if (rows.length === 0) continue;
@@ -261,6 +265,8 @@ export async function markDuplicates(db: Db, rows: { repo: string; number: numbe
   const at = nowIso();
   const out: FindingKey[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    out.length = 0;
     for (const chunk of kx.chunks(rows)) {
       const v = kx.valuesTable(db, chunk.map((r) => ({ repo: r.repo, number: r.number, of: r.duplicateOf })), { repo: "text", number: "bigint", of: "bigint" }, "v");
       const hit = await q.all((q.k as any).updateTable("security_findings").from(v)
@@ -280,6 +286,8 @@ export async function setNotes(db: Db, rows: { repo: string; number: number; not
   const at = nowIso();
   let changed = 0;
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    changed = 0;
     for (const chunk of kx.chunks(rows)) {
       const v = kx.valuesTable(db, chunk, { repo: "text", number: "bigint", note: "text" }, "v");
       changed += (await q.run((q.k as any).updateTable("security_findings").from(v)

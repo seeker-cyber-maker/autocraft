@@ -2,6 +2,7 @@
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically } from "../../db/rows.ts";
 import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ref, type Eb } from "../../db/kx.ts";
 import { approvedLaneJob, openRunCall, resumingJobs } from "../jobs/fragments.ts";
 import { loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
@@ -319,11 +320,14 @@ export async function jobsWithLeasedCalls(db: Db, ids: number[]): Promise<Set<nu
 /** Wakes the parked jobs that wait for calls `ids` (ended, given back or requeued); inside the transaction that moved them. */
 export const wakeCallJobs = (db: Db, ids: readonly number[]): Promise<number> => wakeJobs(db, ids.map((id) => wakeKey.call(id)));
 
-/** Stamps `seen_at` on the calls a process awaits (a parked job's: the time its next check is due). */
+/**
+ * Stamps `seen_at` on the calls a process awaits (a parked job's: the time its next check is due). A stamp that changes
+ * nothing else takes only its row locks: run SERIALIZABLE, it failed on a lease or end of one of its calls committed meanwhile.
+ */
 export async function markCallersSeen(db: Db, ids: number[], now: number): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);
-  await q.run(q.k.updateTable("main.remote_calls").set({ seen_at: now }).where(inList(db, "id", ids, "bigint")));
+  await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ seen_at: now }).where(inList(db, "id", ids, "bigint"))));
 }
 
 /** Clears `reply` on the done calls of the jobs; with `keepOpenRuns` (as withdrawJobCalls) not an unread reply an open task run waits on. */

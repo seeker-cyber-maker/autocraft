@@ -1,4 +1,4 @@
-// Leader election on Postgres (src/db/leader.ts): a leader rides out a dropped lease connection, a frozen leader is
+// Leader election on Postgres (src/db/leader.ts): a leader rides out a dropped lease connection and a stalled event loop, a frozen leader is
 // replaced once its lease expires and its writes are fenced, also those that take no writer lock, and a transaction left
 // idle by a client that stopped talking no longer holds the writer lock. Runs only against a server (AUTOCRAFT_TEST_PG_URL; scripts/pg-test.sh).
 import { test } from "node:test";
@@ -11,7 +11,8 @@ import type { Db } from "./helpers/raw-db.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
 
 const FAST = { retryMs: 100, checkMs: 100, leaseMs: 2_000, lossMs: 1_500, beatMs: 200, log: () => {} };
-const SETTINGS = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch BIGINT NOT NULL, expires_ms BIGINT NOT NULL)";
+// With the write gate (src/db/write-mode.ts), as an app database has: a takeover holds it, so serializable fenced writes wait.
+const SETTINGS = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch BIGINT NOT NULL, expires_ms BIGINT NOT NULL); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const timeout = (ms: number) => new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms`)), ms));
 const leaseBackend = async (admin: Db): Promise<number | undefined> =>
@@ -34,6 +35,30 @@ test("a leader whose lease connection drops renews on a new one and keeps leadin
     await a.release();
   } finally {
     setFence(null);
+    await t.close();
+  }
+});
+
+/** Holds this thread's event loop for `ms`, as a long synchronous piece of work does. */
+const block = (ms: number) => { const end = Date.now() + ms; while (Date.now() < end) { /* busy */ } };
+
+test("a leader whose event loop stalls past the loss time keeps its lease; one stalled past the stall limit gives it up", { skip: needsPg }, async () => {
+  const t = await testDatabase(SETTINGS);
+  try {
+    const db = await t.open();
+    const a = (await elect(db, "runner", { ...FAST, url: t.target, holder: "a", replicas: 2, stallMs: 6_000, killOnStall: false }))!;
+    await sleep(300);
+    block(3 * FAST.lossMs);
+    await sleep(500);
+    assert.ok(!a.lost.aborted, `renewed meanwhile: a standby could not have led (${String((a.lost.reason as Error | undefined)?.message)})`);
+    const lease = await db.prepare("SELECT holder, epoch FROM leader_leases WHERE role = 'runner'").get() as { holder: string; epoch: number };
+    assert.equal(lease.holder, "a");
+    assert.equal(Number(lease.epoch), a.epoch);
+    block(7_000);
+    await sleep(300);
+    assert.ok(a.lost.aborted, "a leader hung past the stall limit makes way");
+    await a.release();
+  } finally {
     await t.close();
   }
 });
@@ -138,10 +163,11 @@ test("a write transaction left idle no longer holds the writer lock once the ser
     const [a, b] = [await t.open({ idleInTransactionMs: 300 }), await t.open()];
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
+    // Global: under the writer lock exclusive in either write mode.
     const stuck = a.write(async () => {
       await a.prepare("INSERT INTO settings (key, value) VALUES ('a', '1')").run();
       await held;
-    }).catch((e: unknown) => e);
+    }, { global: true }).catch((e: unknown) => e);
     await sleep(100);
     const t0 = Date.now();
     await b.write(() => b.prepare("INSERT INTO settings (key, value) VALUES ('b', '1')").run(), { lockTimeoutMs: 5_000 });

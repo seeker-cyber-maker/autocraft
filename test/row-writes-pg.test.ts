@@ -12,14 +12,14 @@ import { needsPg, testDatabase } from "./test-db.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Holds the writer lock on `db` until `release` is called (or `ms` passed). */
+/** Holds the writer lock on `db` until `release` is called (or `ms` passed); a global write holds it in either write mode. */
 function holdWriter(db: Db, ms = 60_000): { release: () => void; done: Promise<unknown> } {
   let release!: () => void;
   const held = new Promise<void>((r) => { release = r; setTimeout(r, ms).unref(); });
   const done = db.write(async () => {
     await db.prepare("INSERT INTO settings (key, value) VALUES ('holder', '1') ON CONFLICT (key) DO NOTHING").run();
     await held;
-  });
+  }, { global: true });
   return { release, done };
 }
 

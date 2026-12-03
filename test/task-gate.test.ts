@@ -12,9 +12,9 @@ import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { createTask } from "../src/build/tasks.ts";
+import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, errorLines, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
+import { awaitBuildTask, errorLines, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
 import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
@@ -263,6 +263,25 @@ test("a merge's lint task checks out the default-branch parent and gets the chan
   };
   assert.deepEqual(await sent({ ...input(taskOf("ci-fix"), [rs]), parents: [MAIN] }), { head: MAIN, patch: `diff --git a/src/lib.rs b/src/lib.rs\n# ${MAIN}..${PUSHED}\n` });
   assert.deepEqual(await sent(input(taskOf("fix"), [rs])), { head: BASE, patch: `diff --git a/src/lib.rs b/src/lib.rs\n# ${BASE}..${PUSHED}\n` });
+});
+
+test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 10_000 }, async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+  await reloadRepoOwners(db);
+  const big = `diff --git a/src/lib.rs b/src/lib.rs\n${"+x\n".repeat(MAX_PATCH_BYTES / 2)}`;
+  const tree: TreeReader = {
+    git: async (args) => ({ code: 0, stdout: args[0] === "ls-remote" ? `${"d".repeat(40)}\tHEAD\n` : args[0] === "diff" ? big : "" }),
+    file: async () => ({ ok: false }),
+  };
+  const rs = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
+  const i = input(taskOf("implement", null, MIRA), [rs]);
+  const lint = await lintOnPod(db, i, tree);
+  assert.deepEqual(lint.map((p) => [p.step, p.code]), [["lint", "too-large"]]);
+  const licences = await licencesOnPod(db, i, ["serde"], tree, () => true);
+  assert.ok(!(licences instanceof Map) && licences.failed.length > 0 && licences.tooLarge === true, JSON.stringify(licences));
+  const queued = (await (db as unknown as RawDb).prepare("SELECT count(*) AS n FROM build_tasks").get() as { n: number }).n;
+  assert.equal(queued, 0);
 });
 
 test("the gate's wait for its build task ends when any write ends the task, with no timer", { timeout: 10_000 }, async () => {

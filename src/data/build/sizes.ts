@@ -199,6 +199,8 @@ export async function setSizes(db: Db, rows: SizePatch[], by: string): Promise<M
   const mem = last((r) => (r.memory ? r : undefined)), tgt = last((r) => (r.warmTarget !== undefined ? r : undefined));
   const reset = last((r) => (r.reset ? r : undefined)).map((r) => r.repo), clear = last((r) => (r.clear ? r : undefined)).map((r) => r.repo);
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    changed.clear();
     const at = new Date().toISOString();
     const audit: { login: string; action: string; target: string; details?: unknown }[] = [];
     for (const part of kx.batches(mem)) {
@@ -306,6 +308,8 @@ export async function queueWarmTasks(db: Db, rows: WarmQueueRow[]): Promise<Map<
   if (!uniq.length) return out;
   const q = queryDb(db);
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    out.clear();
     const tasks: NewTask[] = uniq.map((r) => ({
       jobId: r.jobId, step: WARM_STEP, repo: r.repo, headSha: r.head, baseSha: r.head, requires: { os: "linux", toolchains: [...WARM_TOOLCHAINS] }, priority: WARM_PRIORITY,
       plan: r.plan, warm: { key: warmKeyOfRepo(r.repo), role: "build" }, warmImage: r.image, warmVersion: r.version, warmRev: r.rev,

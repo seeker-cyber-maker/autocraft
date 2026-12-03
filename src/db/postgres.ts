@@ -12,9 +12,12 @@ import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, 
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
 import { CHANNEL, listensViaParent, parentListener } from "./ipc-listener.ts";
-import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
+import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSessionLockSql, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
 import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
+import { noteSerialFailure, noteSerialRetry } from "./lock-stats.ts";
+import { defaultWriteMode, gateSql, parseWriteMode, SERIAL_TRIES, serialBackoffMs, SerializationGaveUp, WRITE_GATE, WRITE_MODE_SETTING, type WriteMode } from "./write-mode.ts";
 import { COLUMNS } from "./types.ts";
+import { rootSection } from "../loop-sections.ts";
 
 /**
  * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
@@ -396,6 +399,14 @@ function dropWhenLost(client: Pg.PoolClient): void {
   };
 }
 
+/** The text the client answers itself with the client (clientOf): Kysely keeps the pool client of its connection private. */
+const CLIENT_OF = "/* client */";
+function answerClientOf(client: Pg.PoolClient): void {
+  const query = client.query.bind(client) as (...a: unknown[]) => unknown;
+  (client as { query: unknown }).query = (...a: unknown[]): unknown =>
+    a[0] === CLIENT_OF ? Promise.resolve({ command: "SELECT", rowCount: 1, rows: [{ client }] }) : query(...a);
+}
+
 /** Counts every round trip on `client` in the current meter, and emits a query event for it while someone observes. */
 function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
   const query = client.query.bind(client) as (...a: unknown[]) => unknown;
@@ -442,6 +453,34 @@ function schemaCompiler(k: typeof K, mainSchema: string | undefined): K.QueryCom
   return new Compiler();
 }
 
+/** How many answer limits (answerMs) a request waits for a free pool connection before it fails; 0 (no limit) without a statement timeout. */
+const POOL_WAIT_ANSWERS = 6;
+
+/** What pg-pool calls a connection that did not open in time; isConnectionLost and lostAfterWaiting know it. */
+const CONNECT_TIMEOUT_TEXT = "Connection terminated due to connection timeout";
+
+/**
+ * The pool's client class: a connection that has not opened within `ms` fails, as it did under the pool's own
+ * connectionTimeoutMillis, which would also bound the wait for a free connection. pg's own timer fails it as "timeout
+ * expired", given the pool's text here. `pg.Client` itself when `ms` is 0.
+ */
+function boundedClient(pg: typeof Pg.default, ms: number): typeof Pg.Client {
+  if (ms <= 0) return pg.Client;
+  return class BoundedClient extends pg.Client {
+    constructor(config?: string | Pg.ClientConfig) {
+      super({ ...(typeof config === "string" ? { connectionString: config } : config), connectionTimeoutMillis: ms });
+    }
+
+    override connect(): Promise<Pg.Client>;
+    override connect(callback: ((err: Error) => void) | ((err: null, c: Pg.Client) => void)): void;
+    override connect(callback?: ((err: Error) => void) | ((err: null, c: Pg.Client) => void)): Promise<Pg.Client> | void {
+      if (!callback) return new Promise((resolve, reject) => this.connect((e: Error | null) => (e ? reject(e) : resolve(this))));
+      const done = callback as (err: Error | null, c?: Pg.Client) => void;
+      super.connect((e: Error | null) => done(e?.message === "timeout expired" ? new Error(CONNECT_TIMEOUT_TEXT, { cause: e }) : e, this));
+    }
+  };
+}
+
 /** An engine on the Postgres database at `url`. `k` and `pg` are the modules src/db/open.ts loaded. */
 export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, opts: PgOptions, ctx: EngineContext): Engine {
   const lockTimeout = (tx: Tx | undefined) => Math.max(1, Math.floor(tx?.lockTimeoutMs ?? opts.busyTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS));
@@ -450,8 +489,12 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const pool = new pg.Pool({
     connectionString: pgConnectionString(opts.scope ? scopedUrl(url, opts.scope) : url),
     max: POOL_MAX[opts.role],
-    // Bounds both opening a connection and waiting for a free one: the holders' statements end within the statement timeout.
-    connectionTimeoutMillis: answerMs,
+    // A large limit on the wait for a free connection, several times the answer limit: a waiter behind several holders waits
+    // for all of them, so a limit of one answer per waiter fails a queue of short holders. It stays a backstop for a holder
+    // that does not end (a transaction held across a network call, a load that waits for the connection its caller holds).
+    // Opening a connection keeps its own, shorter limit (boundedClient).
+    connectionTimeoutMillis: answerMs * POOL_WAIT_ANSWERS,
+    Client: boundedClient(pg, answerMs),
     keepAlive: true,
     keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS,
     allowExitOnIdle: true,
@@ -468,66 +511,123 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     answerWithin(client, answerMs);
     observeClient(client, ctx);
     dropWhenLost(client);
-    // Outermost, so the meter and observers see a batch's own results.
+    // Outside the others, so the meter and observers see a batch's own results.
     batchResults(client);
+    answerClientOf(client);
     // The pool listens only while a connection is idle. One the server ends while it is checked out (an idle transaction
     // past its limit, a terminated backend) must not crash the process: its next statement fails, and the pool drops it.
     client.on("error", () => {});
   });
   const raw = (text: string, values?: unknown[]) => k.CompiledQuery.raw(text, values);
+  /** The pool client of each connection (CLIENT_OF), so a connection can be ended from this side (endConnection). */
+  const clients = new WeakMap<K.DatabaseConnection, Pg.PoolClient>();
+  /** Connections ended by endConnection: the server ended their transaction with the session, so no ROLLBACK follows. */
+  const ended = new WeakSet<K.DatabaseConnection>();
+  /**
+   * Ends `conn`'s session from the client side, with no answer to wait for: the server releases its locks, session locks
+   * included, and the pool drops the client at its release (an ending client is never handed out again).
+   */
+  const endConnection = (conn: K.DatabaseConnection): void => {
+    ended.add(conn);
+    void clients.get(conn)?.end().catch(() => undefined);
+  };
   const sessionSettings = { ...SERVER_KEEPALIVE, ...NO_JIT, idle_in_transaction_session_timeout: opts.idleInTransactionMs ?? DEFAULT_IDLE_IN_TRANSACTION_MS };
   /**
    * The driver awaits this once per new pool client before the client's first statement (pg's own `connect` event cannot
    * wait), so every statement runs with the session settings in effect.
    */
   const prepareConnection = async (conn: K.DatabaseConnection): Promise<void> => {
+    const client = ((await conn.executeQuery(raw(CLIENT_OF))).rows[0] as { client?: Pg.PoolClient } | undefined)?.client;
+    if (client) clients.set(conn, client);
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // Locks are taken in one order: domains, writer, named, fence, streams. A write takes the writer lock exclusive unless it
-  // names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in
-  // a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
+  // Locks are taken in one order: domains, gate, writer, named, fence, streams. A write takes the writer lock exclusive unless
+  // it names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only
+  // in a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
   // classes are all enabled (`tx.shared`) takes it shared: first its domains' locks, in their one order (src/db/domains.ts),
   // so its wait for a domain holds no writer lock and keeps no exclusive writer waiting, nor the shared requests queued
-  // behind one; then the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock waits for a
-  // domain lock (a nested write under other domains throws or runs again under the writer lock exclusive), so no cycle forms;
-  // every writer takes stream locks after the writer lock (Db.lockStreams). It is all one round trip, whose statements the
-  // server runs in this order. A fenced process (src/db/fence.ts) checks its epoch under its fence lock.
-  const beginWrite = (tx: Tx | undefined) => {
+  // behind one; then the gate, the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock
+  // waits for a domain lock (a nested write under other domains throws or runs again under the writer lock exclusive), so no
+  // cycle forms; every writer takes stream locks after the writer lock (Db.lockStreams). A serializable write
+  // (`tx.serializable`, src/db/write-mode.ts) takes the gate ROW EXCLUSIVE and no writer or domain lock, then the fence and
+  // its stream locks (the domains it takes first are session locks before its BEGIN, sessionFirst); a declared write in that
+  // mode whose classes are all enabled (`tx.noWriter`) takes its domains' locks, then the gate ROW EXCLUSIVE, and no writer
+  // lock. A write under the writer lock takes the gate SHARE (shared) or EXCLUSIVE (exclusive) before it. It is
+  // all one round trip, whose statements the server runs in this order. A fenced process (src/db/fence.ts) checks its epoch
+  // under its fence lock.
+  const beginWrite = (tx: Tx | undefined, gate: boolean) => {
     const fence = fenceSql();
+    const head = (level: string): string => `BEGIN ISOLATION LEVEL ${level}; SET LOCAL lock_timeout = ${lockTimeout(tx)}`;
+    const sql = (ls: ReturnType<typeof domainLocks>) => domainLockSql(ls).map((l) => `; ${l}`).join("");
+    const streamsOf = (locks: ReturnType<typeof domainLocks>) => sql(locks.filter((l) => l.cls === "stream"));
+    const gated = (mode: Parameters<typeof gateSql>[0]): string => (gate ? `; ${gateSql(mode)}` : "");
+    if (tx?.serializable) return `${head("SERIALIZABLE")}${gated("ROW EXCLUSIVE")}${fence}${tx.locks ? streamsOf(domainLocks(tx.locks)) : ""}`;
     if (tx?.shared && tx.locks) {
       const locks = domainLocks(tx.locks);
-      const sql = (ls: typeof locks) => domainLockSql(ls).map((l) => `; ${l}`).join("");
-      const domains = sql(locks.filter((l) => l.cls !== "stream")), streams = sql(locks.filter((l) => l.cls === "stream"));
-      return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${domains}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${streams}`;
+      const domains = sql(locks.filter((l) => l.cls !== "stream"));
+      if (tx.noWriter) return `${head("READ COMMITTED")}${domains}${gated("ROW EXCLUSIVE")}${fence}${streamsOf(locks)}`;
+      return `${head("READ COMMITTED")}${domains}${gated("SHARE")}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${streamsOf(locks)}`;
     }
-    const writer = `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`;
+    const writer = [...(gate ? [gateSql("EXCLUSIVE")] : []), `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`];
     const locks = [
-      ...(!tx?.lock && !tx?.rows ? [writer] : tx?.rows || fence ? [ROWS_GATE] : []),
+      ...(!tx?.lock && !tx?.rows ? writer : tx?.rows || fence ? [ROWS_GATE] : []),
       ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : []),
     ];
-    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${locks.map((l) => `; ${l}`).join("")}${fence}`;
+    return `${head("READ COMMITTED")}${locks.map((l) => `; ${l}`).join("")}${fence}`;
   };
   /**
-   * The domain classes `writer_lock_domains` enables, as this process last read it: read again on the transaction's own
-   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read counts
-   * as none enabled (the writer lock exclusive) and is tried again at the next declared write.
+   * The settings that shape a write's BEGIN, as this process last read them: the domain classes `writer_lock_domains`
+   * enables and the mode `pg_write_mode` picks, with whether the database has the write gate (a database made from a
+   * schema of its own, as some tests make, has none: its writes take no gate). Read again on the transaction's own
+   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read keeps what
+   * was read before, or counts as no class enabled and the default mode, with the gate taken, and is tried again at the
+   * next write. A database with no settings table (a test's own schema) stores no setting: only the gate is looked up.
    */
-  let domainSetting: { at: number; generation: number; classes: ReadonlySet<DomainClass> } | undefined;
-  const enabledClasses = async (conn: K.DatabaseConnection): Promise<ReadonlySet<DomainClass>> => {
+  type WriteSettings = { classes: ReadonlySet<DomainClass>; mode: WriteMode; gate: boolean };
+  let writeSetting: (WriteSettings & { at: number; generation: number }) | undefined;
+  const writeSettings = async (read: (q: K.CompiledQuery) => Promise<K.QueryResult<unknown>>): Promise<WriteSettings> => {
     const now = performance.now();
     const generation = domainSettingGeneration();
-    if (domainSetting && domainSetting.generation === generation && now - domainSetting.at < DOMAINS_TTL_MS) return domainSetting.classes;
+    if (writeSetting && writeSetting.generation === generation && now - writeSetting.at < DOMAINS_TTL_MS) return writeSetting;
+    const gateSelect = `SELECT '' AS key, to_regclass(${quoteLiteral(WRITE_GATE)})::text AS value`;
     try {
-      const r = await conn.executeQuery<{ value: string | null }>(raw(`SELECT value FROM settings WHERE key = ${quoteLiteral(DOMAINS_SETTING)}`));
-      domainSetting = { at: now, generation, classes: parseDomainClasses(r.rows[0]?.value) };
-      return domainSetting.classes;
+      let r: K.QueryResult<unknown>;
+      try {
+        r = await read(raw(`SELECT key, value FROM settings WHERE key IN (${quoteLiteral(DOMAINS_SETTING)}, ${quoteLiteral(WRITE_MODE_SETTING)}) UNION ALL ${gateSelect}`));
+      } catch (e) {
+        if ((e as { code?: unknown } | null)?.code !== "42P01") throw e;
+        r = await read(raw(gateSelect));
+      }
+      const value = (key: string) => (r.rows as { key: string; value: string | null }[]).find((x) => x.key === key)?.value;
+      const mode = value(WRITE_MODE_SETTING);
+      writeSetting = { at: now, generation, classes: parseDomainClasses(value(DOMAINS_SETTING)), mode: mode == null ? defaultWriteMode() : parseWriteMode(mode), gate: !!value("") };
+      return writeSetting;
     } catch {
-      return new Set();
+      return writeSetting ?? { classes: new Set(), mode: defaultWriteMode(), gate: true };
     }
+  };
+  /**
+   * Sets how a write transaction `tx` begins from the settings (serializable, or under the writer lock shared or exclusive)
+   * and returns whether it takes the gate.
+   */
+  const shapeWrite = async (tx: Tx, read: (q: K.CompiledQuery) => Promise<K.QueryResult<unknown>>): Promise<boolean> => {
+    if (tx.rows || tx.lock) return false;
+    const s = await writeSettings(read);
+    const serializable = s.mode === "serializable" && !tx.global;
+    const enabled = !!tx.locks?.length && tx.locks.every((k) => s.classes.has(classOf(k) as DomainClass));
+    // Serializable mode: a declared write whose classes the setting all enables runs under its domains' locks alone; any
+    // other SERIALIZABLE, taking first the domains of enabled classes it declares or joins (sessionFirst).
+    tx.noWriter = serializable && enabled;
+    tx.serializable = serializable && !tx.noWriter;
+    if (tx.serializable) tx.lockedClasses = s.classes;
+    tx.shared = tx.noWriter || (!serializable && !tx.global && enabled);
+    return s.gate;
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
   const inTransaction = new WeakSet<K.DatabaseConnection>();
+  /** Each connection's executeQuery before lockWrites wrapped it. */
+  const rawRuns = new WeakMap<K.DatabaseConnection, K.DatabaseConnection["executeQuery"]>();
   /**
    * Failures of a broken connection after which the work may run again on a fresh one (retryLost): nothing it did can have
    * committed. Set where the failure happens, which alone knows: opening a connection, a transaction's BEGIN, and outside a
@@ -546,6 +646,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
    */
   const lockWrites = (conn: K.DatabaseConnection): void => {
     const run = conn.executeQuery.bind(conn);
+    rawRuns.set(conn, run);
     conn.executeQuery = async <R>(q: K.CompiledQuery): Promise<K.QueryResult<R>> => {
       const inTx = inTransaction.has(conn);
       const tx = ctx.tx();
@@ -563,20 +664,80 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
           throw safeIf(e, !inTx && !TX_CONTROL.test(q.sql) && (readsOnly(q.sql) || neverSent(e)));
         }
       }
-      let committing = false;
-      try {
-        await run(raw(beginWrite(undefined)));
-        const r = await run<R>(q);
-        committing = true;
-        await run(raw("COMMIT"));
-        return r;
-      } catch (e) {
-        markBroken(e);
-        await run(raw("ROLLBACK")).catch(() => undefined);
-        // The server rolls back the open transaction of a connection that broke; only a COMMIT that went out may have committed.
-        throw safeIf(e, !committing || neverSent(e));
+      // A serializable statement that fails on a conflict committed nothing: it runs again, as a write transaction would.
+      const lone: Tx = { mode: "write", state: "opening" };
+      const gate = await shapeWrite(lone, run);
+      for (let attempt = 1; ; attempt++) {
+        let committing = false;
+        try {
+          await run(raw(beginWrite(lone, gate)));
+          const r = await run<R>(q);
+          committing = true;
+          await run(raw("COMMIT"));
+          return r;
+        } catch (e) {
+          markBroken(e);
+          await run(raw("ROLLBACK")).catch(() => undefined);
+          if (lone.serializable && isConflict(e) && !fromBrokenConnection(e)) {
+            if (attempt >= SERIAL_TRIES) {
+              noteSerialFailure();
+              throw new SerializationGaveUp(attempt, e, callSite(siteError()));
+            }
+            noteSerialRetry(callSite(siteError()));
+            await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
+            continue;
+          }
+          // The server rolls back the open transaction of a connection that broke; only a COMMIT that went out may have committed.
+          throw safeIf(e, !committing || neverSent(e));
+        }
       }
     };
+  };
+
+  const UNLOCK = "SELECT pg_advisory_unlock_all()";
+  /** Transactions whose session locks (Tx.sessionLocks) are not released yet. */
+  const holding = new WeakSet<Tx>();
+  /**
+   * A serializable write's domains to take first (src/db/write-mode.ts, joins): those of enabled classes it declares, joined
+   * on an earlier try or its site joined before. Marks them held on `tx`, and returns the text that takes them as session
+   * locks in their one order, each in the implicit transaction the COMMIT ends, so the write's snapshot comes after the wait.
+   */
+  const sessionFirst = (tx: Tx | undefined): string => {
+    if (!tx?.serializable) return "";
+    const first = domainLocks([...(tx.locks ?? []), ...(tx.preLocks?.() ?? [])]).filter((l) => l.cls !== "stream" && tx.lockedClasses?.has(l.cls));
+    if (!first.length) return "";
+    tx.sessionLocks = first.map((l) => l.key);
+    holding.add(tx);
+    return `SELECT set_config('lock_timeout', '${lockTimeout(tx)}', true); ${domainSessionLockSql(first).join("; ")}; COMMIT; `;
+  };
+  /**
+   * Releases a connection's session locks; a pooled connection holds none but a transaction's (Tx.sessionLocks). Past the
+   * transaction's own guard (lockWrites), which refuses statements after a batch's COMMIT. A connection whose release
+   * fails may still hold them (an aborted transaction refuses the release as it would any statement), so it is ended
+   * (endConnection). The release's own failure is not thrown: the caller keeps the error that ended the transaction.
+   */
+  const releaseSession = async (conn: K.DatabaseConnection): Promise<void> => {
+    const run = rawRuns.get(conn) ?? conn.executeQuery.bind(conn);
+    try {
+      await run(raw(UNLOCK));
+    } catch (e) {
+      markBroken(e);
+      endConnection(conn);
+    }
+  };
+  /** Releases the session locks a transaction took before its BEGIN, if it still holds them. */
+  const unlockSession = async (conn: K.DatabaseConnection, tx: Tx | undefined): Promise<void> => {
+    if (tx && holding.delete(tx)) await releaseSession(conn);
+  };
+  /** COMMIT or ROLLBACK with the release of the session locks in one round trip; after a failed end, the release alone. */
+  const endUnlocking = async (conn: K.DatabaseConnection, tx: Tx, end: "COMMIT" | "ROLLBACK"): Promise<void> => {
+    try {
+      await conn.executeQuery(raw(`${end}; ${UNLOCK}`));
+      holding.delete(tx);
+    } catch (e) {
+      await unlockSession(conn, tx);
+      throw e;
+    }
   };
 
   class Driver extends k.PostgresDriver {
@@ -590,18 +751,15 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       }
     }
 
-    // One round trip opens the transaction: BEGIN, its settings and, for a write, the writer lock. A write runs READ
-    // COMMITTED under the one writer lock, so writes see each other's commits in order as on SQLite; a read is one
-    // REPEATABLE READ snapshot that refuses writes.
+    // One round trip opens the transaction: BEGIN, its settings and, for a write, its locks. A write runs READ COMMITTED
+    // under the one writer lock, so writes see each other's commits in order as on SQLite, or SERIALIZABLE
+    // (src/db/write-mode.ts); a read is one REPEATABLE READ snapshot that refuses writes.
     override async beginTransaction(conn: K.DatabaseConnection, settings: K.TransactionSettings): Promise<void> {
       const tx = ctx.tx();
       if (tx) tx.conn = conn;
-      if (tx?.mode === "write" && tx.locks?.length && settings.accessMode !== "read only") {
-        const enabled = await enabledClasses(conn);
-        tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
-      }
+      const gate = tx?.mode === "write" && settings.accessMode !== "read only" ? await shapeWrite(tx, (q) => conn.executeQuery(q)) : false;
       inTransaction.add(conn);
-      const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : beginWrite(tx);
+      const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : sessionFirst(tx) + beginWrite(tx, gate);
       try {
         const sent = performance.now();
         await conn.executeQuery(raw(text));
@@ -609,19 +767,33 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       } catch (e) {
         // Kysely rolls back only a transaction that began; a failed lock wait leaves this one open on the connection.
         await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]).catch(() => undefined);
+        await unlockSession(conn, tx);
         inTransaction.delete(conn);
         // The transaction's callback has not run.
         throw safeIf(e, true);
       }
     }
 
-    // A batch with `commit` sent the COMMIT already (Tx.committed); a rollback after it has nothing left to undo.
+    // A batch with `commit` sent the COMMIT already (Tx.committed); a rollback after it has nothing left to undo. Session
+    // locks taken before BEGIN go with the COMMIT or ROLLBACK, in its round trip.
     override async commitTransaction(conn: K.DatabaseConnection): Promise<void> {
-      try { if (!ctx.tx()?.committed) await super.commitTransaction(conn); } finally { inTransaction.delete(conn); }
+      const tx = ctx.tx();
+      try {
+        if (tx?.committed) await unlockSession(conn, tx);
+        else if (tx && holding.has(tx)) await endUnlocking(conn, tx, "COMMIT");
+        else await super.commitTransaction(conn);
+      } finally { inTransaction.delete(conn); }
     }
 
     override async rollbackTransaction(conn: K.DatabaseConnection): Promise<void> {
-      try { if (!ctx.tx()?.committed) await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]); } finally { inTransaction.delete(conn); }
+      const tx = ctx.tx();
+      try {
+        // A failed COMMIT whose release ended the connection: a ROLLBACK there would only fail, in place of the COMMIT's error.
+        if (ended.has(conn)) return;
+        if (tx?.committed) await unlockSession(conn, tx);
+        else if (tx && holding.has(tx)) await endUnlocking(conn, tx, "ROLLBACK");
+        else await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]);
+      } finally { inTransaction.delete(conn); }
     }
   }
 
@@ -713,21 +885,23 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       };
       if (tx.state === "open") {
         if (!tx.conn) throw new Error("db: transaction has no connection");
-        const all = await send(tx.conn, o.commit ? [...body, "COMMIT"] : body);
+        // Session locks taken before BEGIN go with the COMMIT, in its round trip: no statement may follow it (lockWrites).
+        const unlock = o.commit && holding.has(tx);
+        const all = await send(tx.conn, o.commit ? [...body, "COMMIT", ...(unlock ? [UNLOCK] : [])] : body);
         if (o.commit) tx.committed = true;
+        if (unlock) holding.delete(tx);
         return all.slice(0, statements.length).map(batchResult);
       }
       return await on(undefined, async (conn) => {
-        if (tx.locks?.length) {
-          const enabled = await enabledClasses(conn);
-          tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
-        }
+        const gate = await shapeWrite(tx, (q) => conn.executeQuery(q));
         tx.conn = conn;
         inTransaction.add(conn);
         try {
-          const all = await send(conn, [beginWrite(tx), BATCH_CLOCK, ...body, BATCH_CLOCK, "COMMIT"]);
+          const first = sessionFirst(tx);
+          const all = await send(conn, [first + beginWrite(tx, gate), BATCH_CLOCK, ...body, BATCH_CLOCK, "COMMIT", ...(first ? [UNLOCK] : [])]);
+          holding.delete(tx);
           // BEGIN's text holds several statements: the batch's own results are counted from the end.
-          const end = all.length - 2, start = end - statements.length;
+          const end = all.length - (first ? 3 : 2), start = end - statements.length;
           const ms = (r: Pg.QueryResult | undefined): number => Number((r?.rows[0] as { ms?: unknown } | undefined)?.ms ?? 0);
           tx.lockWaitMs = ms(all[start - 1]);
           tx.holdMs = Math.max(0, ms(all[end]) - tx.lockWaitMs);
@@ -735,6 +909,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
           return all.slice(start, end).map(batchResult);
         } catch (e) {
           await conn.executeQuery(raw("ROLLBACK")).catch(() => undefined);
+          await unlockSession(conn, tx);
           throw safeIf(e, neverSent(e));
         } finally {
           inTransaction.delete(conn);
@@ -852,11 +1027,11 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
     if (waits) c?.ref?.();
     else c?.unref?.();
   };
-  const dispatch = (channel: string, payload: string | null): void => {
+  const dispatch = (channel: string, payload: string | null): void => rootSection(`listen ${channel}`, () => {
     for (const fn of fns.get(channel) ?? []) {
       try { fn(payload); } catch (e) { console.warn(`db: listener of ${channel} failed: ${(e as Error).message}`); }
     }
-  };
+  });
   const lost = (c: Pg.Client, why: string): void => {
     if (client !== c) return;
     client = null;

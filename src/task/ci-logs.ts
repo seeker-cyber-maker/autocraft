@@ -2,6 +2,7 @@
 // or, while the run goes on, two per failed check of it (its job's log and step list). The text is the PR's own CI output,
 // so it is untrusted data wherever it goes next (a prompt frames it as such).
 import type { Gh } from "../github/gh.ts";
+import { optionalMatcher } from "../core/optional-checks.ts";
 import { slugOf } from "../owners.ts";
 
 /** One failed step of a failed check: the tail of its log. The log is untrusted text from the PR's CI run. */
@@ -58,7 +59,8 @@ type Run = { name: string; conclusion: string; runId: number | null; checkId: nu
  */
 export function failedRuns(reply: CheckRuns, optional: string[] = [], every = false): { runs: Run[]; gates: "passed" | "running" | "none" } {
   const all = reply.check_runs ?? [];
-  const failed = all.filter((c) => c.status === "completed" && FAILED.has(c.conclusion ?? "") && !optional.includes(c.name ?? "?"))
+  const isOptional = optionalMatcher(optional);
+  const failed = all.filter((c) => c.status === "completed" && FAILED.has(c.conclusion ?? "") && !isOptional(c.name ?? "?"))
     .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: runIdOf(c), checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null, output: c.output ?? null }));
   if (every) return { runs: failed, gates: "none" };
   const gate = failed.filter((c) => GATE.test(c.name));

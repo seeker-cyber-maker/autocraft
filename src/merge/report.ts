@@ -164,7 +164,7 @@ export function mergeReport(repo: string, data: MergeReportData, o: { since: str
   const days: ReportRow[] = [];
   for (let d = ms(dayOf(since)); d <= until; d += DAY_MS) days.push(row(dayOf(d), Math.max(d, since), Math.min(d + DAY_MS, until + 1)));
   const windowEjections = data.ejections.filter((e) => inWindow(ms(e.at)));
-  const culprits = (["trace", "model", "split"] as const).map((source): CulpritAccuracy => {
+  const culprits = (["trace", "triage", "model", "split"] as const).map((source): CulpritAccuracy => {
     const of = windowEjections.filter((e) => e.source === source);
     const held = of.filter((e) => e.outcome === "held").length, wrong = of.filter((e) => e.outcome === "wrong").length;
     return { source, ejected: of.length, held, wrong, accuracy: ratio(held, held + wrong) };

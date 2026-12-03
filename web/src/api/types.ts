@@ -252,9 +252,9 @@ export interface TrackedRepo {
   labels: RepoLabels | null;
   /** Fix red main: reruns flaky failed jobs on a red default branch, pushes a fix PR and opens an issue for an infrastructure failure, whether or not automatic work is on; null for repos that are not tracked. */
   mainFixing: RepoApproval | null;
-  /** Checks whose failure does not stop a merge or turn main red; set by operators. Empty for repos that are not tracked. */
+  /** Checks whose failure does not stop a merge or turn main red: exact names, or prefixes ending in `*`; set by operators. Empty for repos that are not tracked. */
   optionalChecks: string[];
-  /** Check names seen on the repo's recent PRs and default-branch heads. */
+  /** Check names seen on the repo's recent PRs and default-branch heads, with each workflow's `<workflow> / *` prefix. */
   seenChecks: string[];
   /** The repo's switch for automatic work (RepoSwitch). False for repos that are not tracked. */
   on: boolean;

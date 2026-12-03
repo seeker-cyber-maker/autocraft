@@ -7,10 +7,10 @@ import { queryDb } from "../../src/db/query-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { TEST_PG_URL, testDatabase, type TestDatabase } from "../test-db.ts";
 import { enqueueCalls, setCallLevels, withdrawCalls, withdrawGoneCalls, withdrawItemCalls } from "../../src/data/runners/calls-queue.ts";
-import { loadCallPolls, loadCalls, loadLeaseTurnover, loadRemoteQueueStates } from "../../src/data/runners/calls-read.ts";
+import { loadCallPolls, loadCalls, loadLeaseTurnover, loadRemoteQueueStates, loadSessionParents } from "../../src/data/runners/calls-read.ts";
 import { expireLeases, loadLeaseState } from "../../src/data/runners/calls-expiry.ts";
 import { discardGoneLease, failLease, releaseLease, submitLease } from "../../src/data/runners/calls-submit.ts";
-import { ITEM_WITHDRAWN_PREFIX } from "../../src/data/runners/calls-shared.ts";
+import { ITEM_WITHDRAWN_PREFIX, STATUS_FRESH_MS } from "../../src/data/runners/calls-shared.ts";
 import { applyLocal } from "../../src/data/mirror/local.ts";
 import { heartbeatLease, loadLiveLease } from "../../src/data/runners/cross.ts";
 import { loadClaimFacts, loadLeaseSource } from "../../src/data/runners/calls-claim.ts";
@@ -180,6 +180,36 @@ for (const dialect of dialects) {
       assert.equal((await loadCalls(db, [late!])).get(late!)!.state, "queued", "refused for its item, not taken");
       // A call that was queued on an item before it merged, with no close seen since, goes at the maintenance sweep.
       assert.deepEqual(await withdrawGoneCalls(db, NOW), [late]);
+    } finally { await t.close(); }
+  });
+
+  test(`a queued follow-up's session runner counts as live while it reports its status between calls, not once its status is stale; a resume reads whether its parent's credential lives (${dialect})`, async () => {
+    const { t, db } = await fresh(dialect);
+    try {
+      const [a, b] = await runners(db, 2);
+      const q = queryDb(db);
+      const [parent, other] = await enqueueCalls(db, [call(1), call(2)], NOW);
+      await q.run(q.k.updateTable("main.remote_calls").set({ state: "done", token_id: a!.tokenId, user_login: a!.login, session_id: "s1", ended_at: NOW - 60_000 }).where("id", "=", parent!));
+      await q.run(q.k.updateTable("main.remote_calls").set({ state: "done", token_id: b!.tokenId, user_login: b!.login, session_id: "s2", ended_at: NOW - 60_000 }).where("id", "=", other!));
+      const [followUp] = await enqueueCalls(db, [call(1, { parentId: parent! })], NOW);
+      const live = async () => (await loadCallPolls(db, [followUp!], NOW)).get(followUp!)!.parentLive;
+      assert.equal(await live(), false, "no lease and no status");
+      const status = async (at: number, readiness = "ready") => await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: a!.tokenId, login: a!.login, readiness, harness: "claude", models: "{}", reserve: "{}", reported_at: at })
+        .onConflict((oc) => oc.column("token_id").doUpdateSet({ reported_at: at, readiness })));
+      await status(NOW - 30_000);
+      assert.equal(await live(), true, "connected between calls, holding no lease");
+      for (const readiness of ["paused", "quota-held", "cooled-off", "failing"]) {
+        await status(NOW - 30_000, readiness);
+        assert.equal(await live(), false, `reporting, but ${readiness}: it does not claim`);
+      }
+      await status(NOW - STATUS_FRESH_MS - 1000);
+      assert.equal(await live(), false, "its status went stale");
+
+      await q.run(q.k.updateTable("main.mcp_tokens").set({ expires_at: "2020-01-01T00:00:00Z" }).where("id", "=", b!.tokenId));
+      const parents = await loadSessionParents(db, [parent!, other!], NOW);
+      assert.equal(parents.get(parent!)!.tokenLive, true);
+      assert.equal(parents.get(other!)!.tokenLive, false, "an expired credential");
+      assert.equal(parents.get(parent!)!.sessionId, "s1");
     } finally { await t.close(); }
   });
 }

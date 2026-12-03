@@ -74,9 +74,17 @@ export interface WriteOptions {
    * otherwise it takes the writer lock exclusive. It is run again, up to 3 more times, after a deadlock or serialization
    * failure, so `fn` must be safe to run again (effects outside it, as everywhere). Code that reaches state outside the
    * domains calls Db.requireWriter. A nested write with `locks` must name domains of the open transaction (or join one
-   * under the writer lock exclusive); a nested write without them joins. SQLite ignores it.
+   * under the writer lock exclusive); a nested write without them joins. In `pg_write_mode` serializable it runs READ
+   * COMMITTED under its domains' locks alone while every class named is enabled, else SERIALIZABLE; a serializable
+   * transaction it joins takes its domains (src/db/write-mode.ts). SQLite ignores it.
    */
   locks?: readonly string[];
+  /**
+   * With `locks`, inside an open write transaction: the domains bind only a serializable transaction, which takes them as
+   * it joins; any other joins as a write without `locks` does. For writes whose rows change by compare-and-set either way,
+   * so the open transaction's own lock decides what they wait for. Outermost it changes nothing.
+   */
+  joinAny?: boolean;
   /**
    * Postgres: the transaction takes no writer lock, only its row locks (and a fenced process's fence check), so it waits
    * only for transactions that hold the same rows. For writes whose correctness needs no other row: a single-row
@@ -92,6 +100,14 @@ export interface WriteOptions {
    * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it.
    */
   lone?: boolean;
+  /**
+   * Postgres: a truly global write, which no other write may run beside (the leader takeover): READ COMMITTED under the
+   * writer lock exclusive in either `pg_write_mode` (src/db/write-mode.ts), with the gate taken EXCLUSIVE, so it waits for
+   * every serializable and lock-mode write under way and they wait for it. Row writes and named-lock writes still run
+   * beside it, as beside any exclusive write. Inside an open transaction it joins only one under the writer lock
+   * exclusive. SQLite ignores it.
+   */
+  global?: boolean;
 }
 
 /** One event for `db.observe`. */
@@ -213,7 +229,8 @@ export interface Db {
   meter<T>(fn: () => Promise<T>): Promise<{ value: T; stats: DbStats }>;
   /**
    * Inside a write transaction (a joined nested write included): queues `fn` to run once that transaction has committed,
-   * in the order queued, before `db.write` returns; a rollback drops the queue. Anywhere else it runs `fn` at once,
+   * in the order queued, before `db.write` returns; a rollback drops the queue, also that of a serializable try that runs
+   * again (src/db/write-mode.ts), whose next try queues its own. Anywhere else it runs `fn` at once,
    * synchronously. An error from `fn`, thrown or rejected, is logged and never reaches the caller.
    */
   afterCommit(fn: () => void | Promise<void>): void;

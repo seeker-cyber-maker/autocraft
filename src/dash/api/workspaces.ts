@@ -51,6 +51,7 @@ const warmText = (w: { warm: string | null }): string | null => {
   const warm = warmOf(w);
   if (!warm) return null;
   if (warm.note) return warm.note;
+  if (warm.use?.cargoOnly) return `started cold: ${warm.why ?? "the target has no warm version"}; CARGO_HOME from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}`;
   if (warm.use) return `copied ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}`;
   return warm.why ? `started cold: ${warm.why}` : null;
 };

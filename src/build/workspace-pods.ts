@@ -115,14 +115,16 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
     resources: helper.resources, securityContext: SECURITY,
     volumeMounts: [{ name: "work", mountPath: "/work" }],
   }] : [];
-  const copy = ci?.copy ? [{
+  // A copy of CARGO_HOME only does not check the toolchain, so it needs no toolchain-id.
+  const cargoOnly = ci?.copy?.cargoOnly === true;
+  const copy = ci?.copy ? [...(cargoOnly ? [] : [{
     name: TOOLCHAIN_ID_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
     ...toolchainIdParts([{ name: "tmp", mountPath: "/tmp" }]),
     resources: helper.resources, securityContext: SECURITY,
-  }, {
+  }]), {
     name: WARM_COPY_CONTAINER, image: c.appImage, imagePullPolicy: "IfNotPresent",
     ...warmCopyParts(ci.copy, {
-      checkout: ci.checkout, image: c.toolchainImage, envHash: workspaceEnvHash(ci.prepared), targetVolume: target!, tmpVolume: "tmp",
+      checkout: ci.checkout, image: c.toolchainImage, envHash: workspaceEnvHash(ci.prepared), targetVolume: target!, tmpVolume: "tmp", cargoOnly,
       env: { ...(ci.prepared.cargoLock ? { AUTOCRAFT_WARM_CARGO_LOCK: ci.prepared.cargoLock } : {}), AUTOCRAFT_WARM_MTIMES: "later" },
     }),
     resources: {

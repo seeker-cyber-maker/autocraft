@@ -1,6 +1,6 @@
 // Git side of an integration batch, in the same locked-down bare cache repository as the fix-up step: merges
 // are computed in memory with `git merge-tree`, so no working tree exists and no hook, filter or repo code runs.
-import { Git } from "../github/git.ts";
+import { failReason, Git } from "../github/git.ts";
 
 export class BatchGit extends Git {
   /** Fetches the default branch and returns its head commit. */
@@ -14,7 +14,7 @@ export class BatchGit extends Git {
   async mergeTree(a: string, b: string): Promise<string | null> {
     const r = await this.git(["merge-tree", "--write-tree", "--no-messages", a, b]);
     if (r.code === 1) return null;
-    if (r.code !== 0) throw new Error(`git merge-tree failed: ${r.stderr.trim().split("\n").pop() ?? r.code}`);
+    if (r.code !== 0) throw new Error(`git merge-tree failed: ${failReason(r)}`);
     return r.stdout.split("\n")[0]!.trim();
   }
 

@@ -14,6 +14,7 @@ import { connectDb as openDb } from "../src/db/open.ts";
 import { rewriteScriptForPostgres } from "../src/db/params.ts";
 import { sampleLocks } from "../src/db/lock-sample.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
+import { defaultWriteMode } from "../src/db/write-mode.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { needsPg, TEST_PG_URL, testDatabase } from "./test-db.ts";
 import type { Generated } from "kysely";
@@ -21,7 +22,11 @@ import type { Generated } from "kysely";
 /** The test table, for Kysely. */
 type T = { t: { id: Generated<number>; v: string | null } };
 
-const SCHEMA = "CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT, b BYTEA)";
+// With the settings and the write gate (src/db/write-mode.ts), as an app database has, so a serializable write waits for a
+// global one: a write reads whether the gate is there along with the settings.
+const SCHEMA = "CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT, b BYTEA); CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
+/** Serializable writes (AUTOCRAFT_PG_WRITE_MODE=serializable) take no writer lock, so its waiters show in lock mode only. */
+const LOCK_ONLY = defaultWriteMode() === "serializable" && "about the writer lock, which serializable writes do not take";
 const count = async (db: Db): Promise<number> => ((await db.prepare("SELECT count(*) AS c FROM t").get()) as { c: number }).c;
 
 test("a read is one snapshot that refuses writes", { skip: needsPg }, async () => {
@@ -48,6 +53,7 @@ test("writes take the one writer lock: a second writer waits for the commit, and
     const [a, b] = [await t.open(), await t.open()];
     let waiter: Promise<number> | undefined;
     let failure: unknown;
+    // Global: under the writer lock exclusive in either write mode, so b's writes wait for it in both.
     await a.write(async () => {
       await a.prepare("INSERT INTO t (v) VALUES ('a')").run();
       failure = await b.write(async () => undefined, { lockTimeoutMs: 100 }).catch((e: unknown) => e);
@@ -55,7 +61,7 @@ test("writes take the one writer lock: a second writer waits for the commit, and
       waiter = b.write(() => count(b));
       await new Promise((r) => setTimeout(r, 200));
       assert.equal(await count(b), 0, "readers are not blocked and do not see the open write");
-    });
+    }, { global: true });
     assert.ok(isLockTimeout(failure), String(failure));
     assert.equal(await waiter, 1);
     // The handle that timed out still works: its transaction was rolled back, not left open on a pooled connection.
@@ -77,7 +83,7 @@ test("a write under a named lock, and a lone write of a rowWrites handle, run wh
       await b.prepare("UPDATE t SET v = 'lone' WHERE v = 'first'").run();
       await b.write(() => b.prepare("INSERT INTO t (v) VALUES ('named')").run(), { lock: "k" });
       writer = await b.write(async () => undefined).catch((e: unknown) => e);
-    });
+    }, { global: true });
     assert.ok(isLockTimeout(writer), `a write under the writer lock still waits for it: ${String(writer)}`);
     assert.equal(await count(a), 3);
     // Writes under the same name run one at a time.
@@ -275,6 +281,24 @@ test("a statement whose answer is lost fails after the statement timeout and its
   }
 });
 
+test("writes queued on a job's one connection all commit, however long the queue waits in all", { skip: needsPg, timeout: 30_000 }, async () => {
+  const t = await testDatabase(SCHEMA);
+  // Each write holds the connection for under the statement timeout; the last waits for the four before it, over twice as long.
+  const db = await connectDb(t.target, { role: "job", migrate: false, statementTimeoutMs: 1_000 });
+  try {
+    const writes = Array.from({ length: 5 }, (_, i) => db.write(async () => {
+      await db.prepare("SELECT pg_sleep(0.6)").get();
+      await db.prepare("INSERT INTO t (v) VALUES (?)").run(`w${i}`);
+    }));
+    const failed = (await Promise.allSettled(writes)).filter((r) => r.status === "rejected").map((r) => String((r as PromiseRejectedResult).reason));
+    assert.deepEqual(failed, [], "no write gives up waiting for the connection");
+    assert.equal(await count(db), writes.length);
+  } finally {
+    await db.close();
+    await t.close();
+  }
+});
+
 test("a process whose identity cache listens for settings changes still ends when its work is done", { skip: needsPg, timeout: 30_000 }, async () => {
   const t = await testDatabase("", "postgres", { empty: true });
   try {
@@ -382,7 +406,7 @@ console.log("listening");
   }
 });
 
-test("the lock sample shows a write waiting for the writer lock and the holder's role, and the waiter's time is counted", { skip: needsPg }, async () => {
+test("the lock sample shows a write waiting for the writer lock and the holder's role, and the waiter's time is counted", { skip: needsPg || LOCK_ONLY }, async () => {
   const t = await testDatabase(SCHEMA);
   const holder = await connectDb(t.target, { role: "runner", migrate: false });
   try {

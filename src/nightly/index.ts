@@ -361,7 +361,7 @@ async function queueRun(db: Db, repo: string, deps: NightlyDeps, s: NightlySumma
   const at = new Date(nowMs).toISOString();
   const skipped = (check: NightlyCheck, summary: string) => ({ checkId: check.id, taskId: null, state: "skipped" as ResultState, summary, finishedAt: at });
   try {
-    await db.write(async () => {
+    const counts = await db.write(async () => {
       const runId = await inference.startRun(db, { repo, sha, at });
       const rows: Parameters<typeof inference.addResults>[1] = [];
       let queued = 0, skippedN = 0;
@@ -374,9 +374,10 @@ async function queueRun(db: Db, repo: string, deps: NightlyDeps, s: NightlySumma
         queued++;
       }
       await inference.addResults(db, rows);
-      s.queued += queued;
-      s.skipped += skippedN;
+      return { queued, skippedN };
     });
+    s.queued += counts.queued;
+    s.skipped += counts.skippedN;
   } catch (e) {
     // A full build queue refuses a task: the run row and its tasks roll back together and the next run tries again.
     if (!(e instanceof BuildError) || e.status !== 429) throw e;

@@ -27,7 +27,7 @@ test("job room per user: calls one user or nobody takes leave the others' room, 
     const id = (await createToken(db, login, "helper", { kind: "runner" })).row.id;
     // Two slots: one for calls, the other the fast lane, which is no room.
     await storeStatus(db, id, login, parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
-    await markHelperIdle(db, { tokenId: id, login, role }, { now: Date.now(), tiers: ["top"], repos: null });
+    await markHelperIdle(db, { tokenId: id, login, role }, { now: Date.now(), tiers: ["top"] });
     await setUserRepos(db, login, repos);
   };
   await runner("olga", "operator", ["deckcraft", "photocraft"]);

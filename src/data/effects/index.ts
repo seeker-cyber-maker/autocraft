@@ -26,6 +26,9 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
   const ids: number[] = [];
   const newest = new Map<string, { repo: string; number: number; kind: string; id: number }>();
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    ids.length = 0;
+    newest.clear();
     for (const part of kx.batches(effects)) {
       const rows = await q.all(q.k.insertInto("main.effects").values(part.map((e) => ({
         repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: e.as,

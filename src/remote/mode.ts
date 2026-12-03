@@ -126,5 +126,13 @@ export async function setAcceptedModels(db: Db, raw: unknown, by: string, minEff
 /** The family of `families` that a model alias or id belongs to (claude-opus-4-5 and opus are both opus), or null. */
 export function familyOf(model: string, families: readonly string[]): string | null {
   const m = model.toLowerCase();
-  return families.find((f) => new RegExp(`(^|[^a-z0-9])${f.replace(/[.-]/g, "\\$&")}([^a-z0-9]|$)`).test(m)) ?? null;
+  return families.find((f) => familyPattern(f).test(m)) ?? null;
+}
+
+/** The runner's routing asks this for every task and Task Runner on each pass: each family's pattern is compiled once. */
+const familyPatterns = new Map<string, RegExp>();
+function familyPattern(f: string): RegExp {
+  let re = familyPatterns.get(f);
+  if (!re) familyPatterns.set(f, re = new RegExp(`(^|[^a-z0-9])${f.replace(/[.-]/g, "\\$&")}([^a-z0-9]|$)`));
+  return re;
 }

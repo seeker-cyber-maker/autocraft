@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { onSettingsWrite } from "../../db/handle.ts";
 import { parseDomainClasses } from "../../db/domains.ts";
+import { parseWriteMode, type WriteMode } from "../../db/write-mode.ts";
 import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -90,11 +91,37 @@ export const SETTINGS = {
   workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
   /**
+   * How Postgres write transactions keep apart (src/db/write-mode.ts): `lock`, the writer lock, or `serializable`,
+   * SERIALIZABLE transactions run again on a conflict. Each process reads it at a write's BEGIN, at most DOMAINS_TTL_MS old.
+   */
+  pgWriteMode: reg<WriteMode>("pg_write_mode", "text", "lock", { live: true, owner: "control", shown: false }, parseWriteMode),
+  /**
    * Whether a task run that only waits (a model call no Task Runner took yet, a workspace pod starting) parks its job: the job
    * gives up its process as `waiting` and an event or the runner tick wakes it (src/runner/park.ts). Read when a job starts;
    * "1" parks, anything else keeps every wait in the job's process. `autocraft-server runner unpark` wakes the parked jobs.
    */
   runnerPark: reg("runner_park", "bool", false, { live: true, owner: "jobs", shown: false }, (r) => r === "1"),
+  /**
+   * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
+   * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
+   * processes, with no room check. Read at every start pass.
+   */
+  taskAdmission: reg<"jobs" | "inflight">("task_admission", "text", "jobs", { live: true, owner: "jobs", shown: false }, (r) => (r === "inflight" ? "inflight" : "jobs")),
+  /** With task_admission `inflight`: the most task runs in flight at once (running, parked, or woken to resume). */
+  taskAdmissionLimit: reg("task_admission_limit", "int", 300, { live: true, owner: "jobs", shown: false }, (r) => intIn(r, 1, 100_000, 300)),
+  /**
+   * Whether an item session's workspace parks while its task run waits on something that does not use it: a gate build task on a
+   * build pod, or a model call no Task Runner has taken (src/build/workspace-launch.ts waitParks). "1" parks; anything else keeps
+   * the pod until its idle time. Read at every launcher pass.
+   */
+  workspaceWaitPark: reg("workspace_wait_park", "bool", false, { live: true, owner: "build", shown: false }, (r) => r === "1"),
+  /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
+  workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
+  /**
+   * With workspace_wait_park: when such a wait parks. `pool`: only while the workspace pool has requests waiting; `pool-or-long`:
+   * also when the wait is known to be long (a gate build task still queued).
+   */
+  workspaceWaitParkWhen: reg<"pool" | "pool-or-long">("workspace_wait_park_when", "text", "pool-or-long", { live: true, owner: "build", shown: false }, (r) => (r === "pool" ? "pool" : "pool-or-long")),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */

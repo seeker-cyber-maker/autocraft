@@ -16,6 +16,7 @@ import { openBurst, recordCarLanded, releaseEjection } from "../src/data/merge/t
 import { writeItemNode } from "../src/mirror.ts";
 import { claimCliJob, claimJob, enqueueJobs, loadJobs, type NewJob } from "../src/data/jobs/index.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
+import { defaultWriteMode } from "../src/db/write-mode.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
 import { reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { reviewFacts, ownEdges, workspaceSlotFree } from "../src/item/facts.ts";
@@ -34,6 +35,7 @@ import type { Effect } from "../src/effects/contract.ts";
 import { rowViolations } from "./sim/property.ts";
 import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
+import { queryDb } from "../src/db/query-db.ts";
 import { savePick } from "../src/data/runners/picks.ts";
 import { submitLease } from "../src/data/runners/calls-submit.ts";
 import { withdrawCalls, withdrawItemCalls, withdrawWorkCalls } from "../src/data/runners/calls-queue.ts";
@@ -43,6 +45,12 @@ import type { LiveLease } from "../src/data/runners/types.ts";
 import { seedCall, seedRunners } from "./data/runners-helpers.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * Serializable writes (AUTOCRAFT_PG_WRITE_MODE=serializable, src/db/write-mode.ts) take no writer or domain lock: the
+ * assertions on those locks and on the waits they cause run in lock mode only; the outcomes are checked in both modes.
+ */
+const SERIALIZABLE = defaultWriteMode() === "serializable";
+const LOCK_ONLY = SERIALIZABLE && "about the writer and domain locks, which serializable writes do not take";
 /** Stores the setting and drops this process's cached reading of it, which would otherwise last up to DOMAINS_TTL_MS. */
 async function setDomains(db: Db, v: string | null): Promise<void> {
   await (v === null
@@ -73,7 +81,7 @@ async function writerModes(db: Db): Promise<string[]> {
 const SCHEMA = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE t (v TEXT); CREATE TABLE r (id INTEGER PRIMARY KEY, v INTEGER)";
 const A = "item:org/app#1", B = "item:org/app#2";
 
-test("writer_lock_domains unset keeps every write under the writer lock exclusive; `item` lets other items' writes run at once and `none` takes it back", { skip: needsPg }, async () => {
+test("writer_lock_domains unset keeps every write under the writer lock exclusive; `item` lets other items' writes run at once and `none` takes it back", { skip: needsPg || LOCK_ONLY }, async () => {
   const t = await testDatabase(SCHEMA);
   try {
     const [a, b] = [await t.open(), await t.open()];
@@ -128,6 +136,8 @@ test("a declared write runs again after a deadlock; a nested write under other d
     let both!: () => void;
     const met = new Promise<void>((r) => { both = r; });
     const tries = { a: 0, b: 0 };
+    // One of the two runs again, once, READ COMMITTED under its domain in both modes.
+    const ranAgain = (n: number) => assert.ok(n === 3 && takeWriteLockTimes().domainRetries === 1, `one of the two ran again, once (${n} tries)`);
     const crosswise = (db: Db, name: "a" | "b", first: number, second: number, locks: string[]) => db.write(async () => {
       tries[name]++;
       await db.prepare("UPDATE r SET v = v + 1 WHERE id = ?").run(first);
@@ -138,9 +148,8 @@ test("a declared write runs again after a deadlock; a nested write under other d
       await db.prepare("UPDATE r SET v = v + 1 WHERE id = ?").run(second);
     }, { locks });
     await Promise.all([crosswise(a, "a", 1, 2, [A]), crosswise(b, "b", 2, 1, [B])]);
-    assert.equal(tries.a + tries.b, 3, "one of the two ran again, once");
+    ranAgain(tries.a + tries.b);
     assert.deepEqual((await a.prepare("SELECT v FROM r ORDER BY id").all()).map((r) => Number(r.v)), [2, 2], "both committed once");
-    assert.equal(takeWriteLockTimes().domainRetries, 1);
 
     // The same, with the deadlock caught where it happens: the aborted transaction still runs again.
     arrived = 0;
@@ -157,9 +166,8 @@ test("a declared write runs again after a deadlock; a nested write under other d
       await db.prepare("INSERT INTO t (v) VALUES ('after')").run().catch(() => undefined);
     }, { locks });
     await Promise.all([caught(a, "a", 1, 2, [A]), caught(b, "b", 2, 1, [B])]);
-    assert.equal(tries2.a + tries2.b, 3);
+    ranAgain(tries2.a + tries2.b);
     assert.deepEqual((await a.prepare("SELECT v FROM r ORDER BY id").all()).map((r) => Number(r.v)), [4, 4], "both committed once, the caught deadlock's run again");
-    assert.equal(takeWriteLockTimes().domainRetries, 1);
 
     await assert.rejects(a.write(() => a.write(async () => undefined, { locks: [B] }), { locks: [A] }), /inside a transaction under the domains/);
     await a.write(async () => {
@@ -167,14 +175,15 @@ test("a declared write runs again after a deadlock; a nested write under other d
       await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('undeclared')").run());
     }, { locks: [A] });
 
+    // In serializable mode the second run is a serializable write, which holds no writer lock.
     const modes: string[][] = [];
     await a.write(async () => {
-      modes.push(await writerModes(b));
+      if (!SERIALIZABLE) modes.push(await writerModes(b));
       await a.prepare("INSERT INTO t (v) VALUES ('restarted')").run();
       // Caught on the way, it still restarts the transaction.
       try { a.requireWriter("a test's shared state"); } catch { /* caught */ }
     }, { locks: [A] });
-    assert.deepEqual(modes, [["ShareLock"], ["ExclusiveLock"]], "the second run holds the writer lock exclusive");
+    if (!SERIALIZABLE) assert.deepEqual(modes, [["ShareLock"], ["ExclusiveLock"]], "the second run holds the writer lock exclusive");
     assert.equal(Number((await a.prepare("SELECT count(*) AS n FROM t WHERE v = 'restarted'").get())!.n), 1, "the first run rolled back");
     assert.equal(takeWriteLockTimes().domainRestarts, 1);
   } finally {
@@ -182,9 +191,129 @@ test("a declared write runs again after a deadlock; a nested write under other d
   }
 });
 
+test("a serializable write that joins a declared write runs again with its domain taken first, so it reads that write's commit; its site's later writes take a site-wide domain up front, never one item's", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const [a, b] = [await t.open(), await t.open()];
+    await setDomains(a, "item,jobs");
+    await a.prepare("INSERT INTO r (id, v) VALUES (1, 0)").run();
+    let release!: () => void;
+    let begun!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const began = new Promise<void>((r) => (begun = r));
+    // The declared write adds 10 under the item's domain and holds it.
+    const declared = a.write(async () => {
+      await a.prepare("UPDATE r SET v = v + 10 WHERE id = 1").run();
+      begun();
+      await held;
+    }, { locks: [A] });
+    await began;
+    let tries = 0;
+    // Reads v, then joins a write under `key` that records what it read in another table: nothing it writes conflicts with
+    // the declared write, so only the domain taken before its snapshot makes it read the commit.
+    const copy = (key: string) => b.write(async () => {
+      tries++;
+      const v = Number((await b.prepare("SELECT v FROM r WHERE id = 1").get())!.v);
+      release();
+      await b.write(() => b.prepare("INSERT INTO t (v) VALUES (?)").run(String(v)), { locks: [key] });
+    });
+    const run = async (key: string): Promise<number> => {
+      tries = 0;
+      await copy(key);
+      return tries;
+    };
+    await Promise.all([declared, copy(A)]);
+    assert.equal(tries, 2, "it ran again once");
+    assert.equal(await run(A), 2, "one item's domain is not taken up front by the site's next write");
+    assert.equal(await run(JOBS_DOMAIN), 2);
+    assert.equal(await run(JOBS_DOMAIN), 1, "the site's next write took the job queue's domain up front");
+    assert.deepEqual((await a.prepare("SELECT v FROM t ORDER BY v").all()).map((r) => r.v), ["10", "10", "10", "10"], "each read the declared write's commit");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a serializable write runs again once per join it did not take first: a declared one of a class left out, and one joining two keys of one lock", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const a = await t.open();
+    await a.prepare("INSERT INTO r (id, v) VALUES (1, 0)").run();
+    let tries = 0;
+    const once = async (write: () => Promise<unknown>): Promise<number> => {
+      tries = 0;
+      await write();
+      return tries;
+    };
+    const step = async () => {
+      if (++tries > 4) throw new Error("the write keeps running again");
+      await a.prepare("UPDATE r SET v = v + 1 WHERE id = 1").run();
+    };
+    // `item` is not enabled, so the declared write runs SERIALIZABLE and takes the job queue's domain first once it joined it.
+    await setDomains(a, "jobs");
+    assert.equal(await once(() => a.write(async () => {
+      await step();
+      await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('jobs')").run(), { locks: [JOBS_DOMAIN] });
+    }, { locks: [A] })), 2);
+    // Two item keys whose hashes collide take one lock: holding it covers a join of either.
+    const [c1, c2] = ["item:org/app#21748", "item:org/app#312006"];
+    assert.equal(domainLocks([c1, c2]).length, 1, "the keys share a lock");
+    await setDomains(a, "item");
+    assert.equal(await once(() => a.write(async () => {
+      await step();
+      await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('c1')").run(), { locks: [c1] });
+      await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('c2')").run(), { locks: [c2] });
+    })), 2);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a serializable write that took a domain first and committed by a batch releases it: a declared write of that domain runs next", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const [a, b] = [await t.open(), await t.open()];
+    await setDomains(a, "item");
+    const qa = queryDb(a);
+    let tries = 0;
+    // Joins a batch under the item's domain, which commits the transaction: the second try holds the domain from before BEGIN.
+    await a.write(async () => {
+      tries++;
+      await a.prepare("UPDATE r SET v = 1 WHERE id = 0").run();
+      await qa.batch([(qa.k as any).insertInto("r").values({ id: tries, v: 1 })], { locks: [A], commit: true });
+    });
+    assert.equal(tries, 2, "it ran again with the domain taken first");
+    await b.write(() => b.prepare("INSERT INTO r (id, v) VALUES (50, 1)").run(), { locks: [A], lockTimeoutMs: 1_000 });
+  } finally {
+    await t.close();
+  }
+});
+
+test("a declared write that reaches state outside its domains runs again holding them: a declared write of the same domain waits for it", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const [a, b] = [await t.open(), await t.open()];
+    await setDomains(a, "workspace");
+    let tries = 0;
+    let other = "";
+    await a.write(async () => {
+      tries++;
+      if (tries === 1) a.requireWriter("a test's shared state");
+      try {
+        await b.write(() => b.prepare("INSERT INTO r (id, v) VALUES (7, 7)").run(), { locks: [WORKSPACE_SLOTS], lockTimeoutMs: 300 });
+        other = "ran beside it";
+      } catch (e) {
+        other = isLockTimeout(e) ? "waited" : String(e);
+      }
+    }, { locks: [WORKSPACE_SLOTS] });
+    assert.deepEqual([tries, other], [2, "waited"]);
+  } finally {
+    await t.close();
+  }
+});
+
 // ---- random histories on the item core ----------------------------------------------------------------------------------
 
-test("a declared write waiting for its domain holds no writer lock: an exclusive writer and another domain's write run meanwhile", { skip: needsPg }, async () => {
+test("a declared write waiting for its domain holds no writer lock: an exclusive writer and another domain's write run meanwhile", { skip: needsPg || LOCK_ONLY }, async () => {
   const t = await testDatabase(SCHEMA);
   try {
     const [a, b, c] = [await t.open(), await t.open(), await t.open()];
@@ -403,7 +532,7 @@ async function randomHistory(t: Awaited<ReturnType<typeof testDatabase>>, o: His
     assert.deepEqual(errors, [], `round ${round}: moves failed`);
     assert.deepEqual(await violations(check), [], `round ${round}: invariants`);
   }
-  assert.ok(peakShared >= 2, `transactions of different items ran at once (at most ${peakShared} held the writer lock shared together)`);
+  if (!SERIALIZABLE) assert.ok(peakShared >= 2, `transactions of different items ran at once (at most ${peakShared} held the writer lock shared together)`);
 
   // Two task steps claim the same queued task at once: one run, the item working.
   const item = key(ITEMS + 1);
@@ -418,6 +547,7 @@ async function randomHistory(t: Awaited<ReturnType<typeof testDatabase>>, o: His
   assert.deepEqual(await violations(check), []);
 
   const times = takeWriteLockTimes();
+  if (SERIALIZABLE) return;
   assert.ok((times.shared?.writes ?? 0) > 0, "declared writes held the writer lock shared");
   assert.ok((times.domainRestarts ?? 0) > 0, "writes that reached breaker trips ran again under the writer lock");
 }
@@ -449,7 +579,10 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     const [j1, j2] = [two.queued.get(0)!, two.queued.get(1)!];
     const first = held(a, () => claim(a, j1, "review", REPO));
     await sleep(100);
-    assert.deepEqual(await Promise.all([first, claim(b, j2, "review", REPO)]), [true, false], "one of two clashing claims wins");
+    const won = await Promise.all([first, claim(b, j2, "review", REPO)]);
+    // Under the domain the held claim wins; serializable, the first to commit does.
+    if (SERIALIZABLE) assert.equal(won.filter(Boolean).length, 1, "one of two clashing claims wins");
+    else assert.deepEqual(won, [true, false], "the held claim wins");
     assert.equal(await running([j1, j2]), 1);
 
     // A command-line run of a step and the runner's claim of a queued job of the same step and repo.
@@ -457,7 +590,7 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     const cli = held(a, () => claimCliJob(a, { step: "sync", params: { repo: REPO }, repo: REPO, logDir: "/tmp" }));
     await sleep(100);
     const [cliJob, claimed] = await Promise.all([cli, claim(b, j3!, "sync", REPO)]);
-    assert.equal(claimed, false, "the claim sees the command-line run");
+    if (!SERIALIZABLE) assert.equal(claimed, false, "the claim sees the command-line run");
     assert.equal(await running([cliJob.id, j3!]), 1);
 
     // The same job queued from two connections at once: one copy.
@@ -480,7 +613,7 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     const gate2 = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
     item = a.write(async () => { await a.prepare("SELECT 1").get(); await gate2; }, { locks: [itemDomain(key(1))] });
     await sleep(100);
-    await assert.rejects(quick(), isLockTimeout, "jobs not enabled: the job queue's write waits for the item's");
+    if (!SERIALIZABLE) await assert.rejects(quick(), isLockTimeout, "jobs not enabled: the job queue's write waits for the item's");
     release();
     await item;
   } finally {
@@ -531,7 +664,7 @@ test("calls domains: concurrent picks of one login never pass its most picks; a 
     h = holdBare(check);
     await sleep(100);
     const waiting = savePick(workers[1]!, { callId: ids[1]!, login: "mira", cap: null, max: MAX, now: CALL_NOW });
-    assert.equal(await within(waiting, 500), "waiting", "a pick waits for an undeclared write");
+    if (!SERIALIZABLE) assert.equal(await within(waiting, 500), "waiting", "a pick waits for an undeclared write");
     h.release();
     await h.done;
     assert.equal(await waiting, "picked");
@@ -586,6 +719,11 @@ function holdOpenWrite(db: Db, locks: string[], fn: () => Promise<unknown> = asy
 const settlesWithin = async (p: Promise<unknown>, ms: number): Promise<boolean> =>
   await Promise.race([p.then(() => true, () => true), sleep(ms).then(() => false)]);
 
+/** Asserts that `p` still waits after `ms`, in lock mode: a serializable write waits for no writer or domain lock. */
+const waits = async (p: Promise<unknown>, ms: number, message: string): Promise<void> => {
+  if (!SERIALIZABLE) assert.equal(await settlesWithin(p, ms), false, message);
+};
+
 test("merge domain: one repo's car openings and landings run one at a time (distinct branches, one landing); other repos and other items run alongside", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
   const holds: { release: () => void }[] = [];
@@ -600,7 +738,7 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
     const second = openBurst(b, [carOf(TRAIN_A, [2])], TRAIN_AT, "r2");
     const other = openBurst(b, [carOf(TRAIN_B, [3])], TRAIN_AT, "r3");
     assert.ok(await settlesWithin(other, 2_000), "another repo's opening runs while the repo's is open");
-    assert.equal(await settlesWithin(second, 200), false, "the same repo's opening waits");
+    await waits(second, 200, "the same repo's opening waits");
     first.release();
     await Promise.all([first.done, second]);
     const branches = (await a.prepare("SELECT branch FROM merge_batches WHERE repo = ?").all(TRAIN_A) as { branch: string }[]).map((r) => r.branch);
@@ -613,10 +751,11 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
     const land1 = holdOpen(a, locks, () => recordCarLanded(a, landing));
     await sleep(100);
     const land2 = recordCarLanded(b, landing);
-    assert.equal(await settlesWithin(land2, 200), false, "the second landing waits for the first");
+    await waits(land2, 200, "the second landing waits for the first");
     land1.release();
     await land1.done;
-    assert.equal((await land2).was, "merged", "the second landing found the car landed");
+    const landed = await land2;
+    if (!SERIALIZABLE) assert.equal(landed.was, "merged", "the second landing found the car landed");
     const merges = Number((await a.prepare("SELECT count(*) AS n FROM merges WHERE repo = ? AND number = 1").get(TRAIN_A))!.n);
     assert.equal(merges, 1, "one merges row for the one landing");
 
@@ -631,7 +770,7 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
     const member = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 6 })]);
     await sleep(100);
     const land3 = recordCarLanded(b, { ...landing, car: car3!.id, members: [{ number: 6, head: "h6", path: "rule" }] });
-    assert.equal(await settlesWithin(land3, 200), false, "a member's item write holds the landing");
+    await waits(land3, 200, "a member's item write holds the landing");
     member.release();
     await Promise.all([member.done, land3]);
   } finally {
@@ -655,11 +794,13 @@ test("merge domain: an item step that releases an ejection runs again under the 
       modes.push(await writerModes(c));
       await releaseEjection(b, "mira", { ...item, head: "h1" }, 7, "a test");
     }, { locks: [itemDomain(item)] });
-    assert.equal(await settlesWithin(step, 300), false, "under the writer lock exclusive it waits for the open train write");
+    await waits(step, 300, "under the writer lock exclusive it waits for the open train write");
     pass.release();
     await Promise.all([pass.done, step]);
-    assert.deepEqual(modes, [["ShareLock", "ShareLock"], ["ExclusiveLock"]], "first beside the train write, then alone");
-    assert.equal(takeWriteLockTimes().domainRestarts, 1);
+    if (!SERIALIZABLE) {
+      assert.deepEqual(modes, [["ShareLock", "ShareLock"], ["ExclusiveLock"]], "first beside the train write, then alone");
+      assert.equal(takeWriteLockTimes().domainRestarts, 1);
+    }
     assert.equal(Number((await a.prepare("SELECT count(*) AS n FROM audit WHERE action = 'batch-again'").get())!.n), 1, "one release recorded");
   } finally {
     pass?.release();
@@ -688,7 +829,7 @@ test("item domain: a sync write of an item runs beside another item's held write
     await sleep(100);
     assert.ok(await settlesWithin(writeItemNode(b, "app", issueNode("app", 2, "two")), 5_000), "another item's sync write does not wait");
     const own = writeItemNode(b, "app", issueNode("app", 1, "one"));
-    assert.equal(await settlesWithin(own, 300), false, "the item's own sync write waits for its held write");
+    await waits(own, 300, "the item's own sync write waits for its held write");
     held.release();
     await Promise.all([held.done, own]);
     const titles = (await a.prepare("SELECT number, title FROM items WHERE repo = 'app' ORDER BY number").all() as { number: number; title: string }[]).map((r) => `${r.number}:${r.title}`);
@@ -709,7 +850,7 @@ test("item domain: a sync write that binds a new author id runs again under the 
     holds.push(held);
     await sleep(100);
     const write = writeItemNode(b, "app", { ...issueNode("app", 3, "three"), author: { login: "newcomer", __typename: "User", databaseId: 42 } });
-    assert.equal(await settlesWithin(write, 300), false, "the binding waits for the held write");
+    await waits(write, 300, "the binding waits for the held write");
     held.release();
     await Promise.all([held.done, write]);
     const bound = await a.prepare("SELECT id FROM author_ids WHERE login = 'newcomer'").get() as { id: number } | undefined;
@@ -748,7 +889,7 @@ test("claims of many items over the workspace slots take only the free slots, be
     const slots = holdBare(check, [WORKSPACE_SLOTS]);
     await sleep(50);
     const waiting = claimTask(workers[0]!, late, "mira", at);
-    assert.equal(await settlesWithin(waiting, 300), false, "a claim waits for the workspace slots");
+    await waits(waiting, 300, "a claim waits for the workspace slots");
     slots.release();
     await slots.done;
     assert.equal(await waiting, null, "no slot is free for it");
@@ -779,8 +920,8 @@ test("20 writers on one GitHub pace key book exactly its budget; another key's w
     const at = new Date().toISOString();
     const pace = { identity: "app", owner: "org", bulk: false };
     const write = (db: Db, p = pace) => beginWrite(db, { at, login: "autocraft", action: "comment", target: `${p.owner}/app#1`, details: { identity: p.identity }, pace: p });
-    // The minute's budget is 60: 52 writes leave room for 8.
-    for (let i = 0; i < 52; i++) assert.ok("id" in await write(check));
+    // The minute's budget is 80: 72 writes leave room for 8.
+    for (let i = 0; i < 72; i++) assert.ok("id" in await write(check));
     const results = await Promise.all(Array.from({ length: 20 }, (_, i) => write(workers[i % workers.length]!)));
     assert.equal(results.filter((r) => "id" in r).length, 8, "the writers booked the room left and no more");
     assert.ok(results.filter((r) => "wait" in r).every((r) => "wait" in r && r.wait > 0));
@@ -791,10 +932,57 @@ test("20 writers on one GitHub pace key book exactly its budget; another key's w
     const other = { identity: "app", owner: "other", bulk: false };
     assert.equal(await settlesWithin(write(workers[0]!, other), 2000), true, "another key's write runs beside it");
     const same = write(workers[1]!);
-    assert.equal(await settlesWithin(same, 300), false, "the same key's write waits");
+    await waits(same, 300, "the same key's write waits");
     held.release();
     await held.done;
     assert.ok("wait" in await same, "the full key refuses it");
+  } finally {
+    await t.close();
+  }
+});
+
+// `pg_write_mode` serializable (src/db/write-mode.ts): read-then-write increments of one row from 4 connections conflict,
+// run again and all land, each queued effect running once; a global write waits for a serializable write under way, and a
+// serializable write that waited for a global one reads what it committed (the write gate).
+test("serializable writes of one row run again on a conflict and all land, with each afterCommit effect once; the write gate keeps global writes apart", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase(`${SCHEMA}; CREATE TABLE write_gate (id INTEGER PRIMARY KEY)`);
+  try {
+    const dbs: Db[] = [];
+    for (let i = 0; i < 4; i++) dbs.push(await t.open());
+    const [a, b] = dbs as [Db, Db];
+    await a.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', 'serializable')").run();
+    await a.prepare("INSERT INTO r (id, v) VALUES (1, 0)").run();
+    forgetDomainSetting();
+    takeWriteLockTimes();
+    let effects = 0;
+    const bump = (db: Db) => db.write(async () => {
+      const { v } = await db.prepare("SELECT v FROM r WHERE id = 1").get() as { v: number };
+      await sleep(5);
+      await db.prepare("UPDATE r SET v = ? WHERE id = 1").run(v + 1);
+      db.afterCommit(() => { effects++; });
+    });
+    await Promise.all(dbs.map(async (db) => { for (let i = 0; i < 5; i++) await bump(db); }));
+    assert.equal((await a.prepare("SELECT v FROM r WHERE id = 1").get() as { v: number }).v, 20, "every increment landed once");
+    assert.equal(effects, 20, "each write's effect ran once, after its commit");
+    assert.ok((takeWriteLockTimes().serialRetries ?? 0) > 0, "the clashing writes ran again");
+
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+    const open = a.write(async () => { await a.prepare("SELECT v FROM r WHERE id = 1").get(); await held; });
+    await sleep(100);
+    await assert.rejects(b.write(() => b.prepare("UPDATE r SET v = 0 WHERE id = 2").run(), { global: true, lockTimeoutMs: 300 }), isLockTimeout, "a global write waits for a serializable one");
+    release();
+    await open;
+
+    let go!: () => void;
+    const hold = new Promise<void>((r) => { go = r; setTimeout(r, 30_000).unref(); });
+    const global = a.write(async () => { await a.prepare("UPDATE r SET v = 100 WHERE id = 1").run(); await hold; }, { global: true });
+    await sleep(100);
+    const read = b.write(async () => (await b.prepare("SELECT v FROM r WHERE id = 1").get() as { v: number }).v);
+    await sleep(100);
+    go();
+    await global;
+    assert.equal(await read, 100, "the serializable write waited for the global one and read its commit");
   } finally {
     await t.close();
   }

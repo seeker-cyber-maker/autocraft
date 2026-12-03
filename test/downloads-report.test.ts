@@ -159,6 +159,33 @@ test("container image pulls count as Linux Flatpak downloads of the newest relea
   }
 });
 
+test("an image whose registry read failed for longer than STALE_MS starts a new baseline while the repo stays read", async () => {
+  const { db, poll, set } = await setup();
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
+  const images = (ghcr: number, hub: number | null): RepoReleases["images"] =>
+    [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/storytold/photocraft", pulls: hub }];
+  set({ stars: 1, releases: [r1], images: images(3000, 200) });
+  await poll(T0);
+  // Docker Hub fails for 8 hours, read every 2 hours, so the repo itself is never stale.
+  let t = T0;
+  for (let i = 1; i <= 4; i++) {
+    t = T0 + i * 2 * H;
+    set({ stars: 1, releases: [r1], images: images(3000 + i, null) });
+    await poll(t);
+  }
+  t += 2 * H;
+  set({ stars: 1, releases: [r1], images: images(3010, 9000) });
+  await poll(t);
+  const recovered = await dl(db, "1h", t);
+  assert.ok(recovered.totals.downloads > 0, "the image read throughout still records its increase");
+  assert.ok(recovered.totals.downloads < 9000 - 200, "the outage's pulls do not land in one hour");
+  t += 2 * H;
+  set({ stars: 1, releases: [r1], images: images(3010, 9005) });
+  await poll(t);
+  const next = (await dl(db, "1h", t)).totals.downloads;
+  assert.ok(next > 0 && next < 9000 - 200, "the next read records the small rise from the new baseline");
+});
+
 test("image pulls are read from the GHCR package page and the Docker Hub API, and a failed read is null", async () => {
   const page = '<span class="d-block color-fg-muted text-small tmp-mb-1">Total downloads</span>\n            <h3 title="3010">3.01K</h3>';
   const get = (async (url: string) => url.startsWith("https://github.com/") ? new Response(page) : new Response("{}", { status: 404 })) as typeof fetch;

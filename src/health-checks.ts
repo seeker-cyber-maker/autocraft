@@ -18,6 +18,7 @@ import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
 import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
+import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
@@ -124,6 +125,21 @@ async function scaleCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
       text: `The database is close to its connection limit: ${connectionsText(s)}` });
   }
   return out.length ? out : [ok("scale", "/pipeline", { text: scaleText(m) })];
+}
+
+/**
+ * Free capacity idle while work waits for it (src/sched/idle.ts, read with the scale mark): warns when a resource has had a free
+ * unit and a request that waited over a minute on it alone at every reading for IDLE_WARN_MS; the text names the resources, how
+ * many wait and the rules that kept them from the free units. No reading or a stale one: ok without text.
+ */
+async function idleCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const m = scaleOf(f.scale);
+  if (!m?.idle || nowMs - Date.parse(m.at) > THRESHOLDS.runnerStaleMs) return [ok("scale-idle", "/pipeline")];
+  const warn = idleWarnings(m.idle, nowMs);
+  if (!warn.length) return [ok("scale-idle", "/pipeline", { text: idleText(m.idle) })];
+  const since = warn[0]!.entry.since!;
+  return [{ id: "scale-idle", state: "warn", since, count: warn.reduce((n, w) => n + w.entry.waiting, 0), to: "/pipeline", brief: "Free capacity sits idle while work waits for it",
+    text: `Free capacity has sat idle while work waited for it for ${minutes(nowMs - Date.parse(since))}: ${warn.map((w) => entryText(w.resource, w.entry)).join("; ")}` }];
 }
 
 /**
@@ -631,7 +647,7 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

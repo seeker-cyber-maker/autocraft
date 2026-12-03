@@ -1,7 +1,6 @@
 // Takers in the user-local model queue: whether some Task Runner may take calls on a repo now, and what happens when none
 // can. A taker is a fresh, ready Task Runner (helpers.ts) that is not cooled off (cooloff.ts) of a user who may take the
-// call (runnerTakes: role rules, write permission by the room's rule roomCanWrite, My repos narrowed by the runner's own
-// list), busy or not. A Manual only user's runner (manual-only.ts) is no taker for automatic work, which it never claims: only
+// call (runnerTakes: role rules, write permission by the room's rule roomCanWrite, My repos), busy or not. A Manual only user's runner (manual-only.ts) is no taker for automatic work, which it never claims: only
 // for the calls it claims (work its user started or approved, calls bound to its user, follow-ups and picks). For work
 // its user started or approved (started.ts) a runner is a taker whatever its My repos, tasks and items, ready or not, while it
 // holds the work (it reported lately, or its usage limit or cool-off has a known end). takerTest is the one taker rule: pools and the runner's job starts skip work without a taker, the
@@ -24,7 +23,7 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import { scaled } from "./time-scale.ts";
 import type { Db } from "../db/index.ts";
 import { loadSweepState, loadTakerSignature, loadUserSettings, pickerLoginsOf, saveTakerSweep, takeableBound, withdrawGoneCalls } from "../data/runners/index.ts";
-import { canWriteOf, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
+import { canWriteOf, freeSlotsOf, isActive, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
 import { itemFilterOf } from "./task-items.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { slotsOf } from "./interactive-slots.ts";
@@ -74,6 +73,27 @@ export function takerTestIn(v: RemoteView): (c: TakerCall) => boolean {
   return (c) => c.forLogin
     ? runners.some((r) => bound(r, c.forLogin!.toLowerCase(), c))
     : runners.some((r) => !(c.someTask && r.skip.size >= TASK_CHOICES.length) && !(c.filtered && !r.items) && autoTakes(r, c, canWrite)) || owner.waitersFor(c).size > 0;
+}
+
+/**
+ * The taker rule over the runners that could claim now: active (isActive), with a free slot (freeSlotsOf) and offering the call's
+ * tier. A bound call needs one of its user's; another call a runner whose user takes it as automatic work or as their started
+ * work. For the idle-while-waiting check (src/sched/idle.ts): a call this passes over waits for a runner, not for a rule.
+ */
+export function freeTakerTestIn(v: RemoteView): (c: TakerCall) => boolean {
+  const free = takersIn(v).filter((r) => isActive(r.row, v.now) && freeSlotsOf(r.row) > 0);
+  const canWrite = canWriteOf(v.snapshot), owner = startedOf(v);
+  const offers = (r: Runner, c: TakerCall): boolean => c.tier === undefined || r.tiers.has(c.tier);
+  return (c) => {
+    const mine = free.filter((r) => offers(r, c));
+    if (c.forLogin) {
+      const login = c.forLogin.toLowerCase();
+      return mine.some((r) => r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
+    }
+    if (mine.some((r) => autoTakes(r, c, canWrite))) return true;
+    const owners = owner.ownersFor(c);
+    return mine.some((r) => owners.has(r.login.toLowerCase()) && owner.canTake(r.login, c));
+  };
 }
 
 /** Whether a runner takes `c` as automatic work: runnerTakes, and its user is not on Manual only. */

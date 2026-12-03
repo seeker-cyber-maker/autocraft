@@ -46,6 +46,8 @@ export function currentFence(): Fence | null {
  * The statements a write transaction runs after its other locks (empty when the process has no fence): the fence lock
  * shared, then the epoch check, which as a statement of its own reads the lease as committed once the lock is held. The
  * role and epoch are checked values, so they go in as literals; nothing has parameters, and it runs in the BEGIN round trip.
+ * A serializable write reads the lease in its snapshot, which it takes after the write gate (src/db/write-mode.ts); the
+ * takeover holds the gate exclusive, so that snapshot holds the epoch it committed.
  */
 export function fenceSql(): string {
   const f = currentFence();

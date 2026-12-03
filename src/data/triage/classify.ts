@@ -287,6 +287,8 @@ export async function markHaikuAlone(db: Db, run: string, since: string, hashes:
   });
   const updated: RefKey[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    updated.length = 0;
     for (const part of kx.batches(rows)) {
       const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", hash: "text" }, "v");
       const hit = await q.all(k.updateTable("main.classifications").from(v).set((eb: kx.AnyEb) => ({ input_hash: eb.ref("v.hash") }))
