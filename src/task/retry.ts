@@ -1,10 +1,10 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
-// fourth is wait infra; a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
+// fourth is wait infra (a call given back by its bound Task Runner retries at once and counts as neither); a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
 // failures start try 2 at once in a fresh session; two at one head ask failed-twice. A diff that could not be read backs off
 // on the infra series and its third failure at one head asks cannot. A session stopped at its progress limits
 // goes on once per task from its workspace; the task's next stop is a work failure. T1.7.
 import type { Tries } from "../item/contract.ts";
-import { DIFF_UNREAD_MAX, INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
+import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
 
 /**
  * The rule for a run that ended without a usable outcome: `end` is the run's end (outcome `failed`, infra, or a progress
@@ -20,6 +20,9 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
     if (n >= DIFF_UNREAD_MAX) return { type: "cannot", block: { rule: "diff-unread", detail: unreadText(end.head, end.error) } };
     return { type: "backoff", until: new Date(Date.parse(now) + INFRA_BACKOFF_MS[n - 1]!).toISOString(), infraFailures: tries.infra };
   }
+  // A call its bound Task Runner gave back (the runner went offline, asleep or not ready) says nothing about the task or a layer:
+  // it is bound again at once to a runner that can take it, without a backoff and without counting toward wait infra.
+  if (end.end === "infra" && end.layer === "runner" && end.error.startsWith(GIVEN_BACK)) return { type: "backoff", until: now, infraFailures: tries.infra };
   if (end.end === "infra") {
     const n = tries.infra + 1;
     if (n >= INFRA_FAILURES_MAX) return { type: "infra", layer: end.layer, infraFailures: n };

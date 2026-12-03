@@ -19,6 +19,7 @@ import { diffIndex, splitDiff } from "./diff.ts";
 import { data, reviewBlock } from "./prompts.ts";
 import { reviewPlan, type ReviewPlan } from "./plan.ts";
 import { INPUT_DIR, PR_DIFF_PATH } from "../workspace.ts";
+import { scaled } from "../../remote/time-scale.ts";
 
 export const VARIANT_MODELS = ["opus", "sonnet", "haiku"] as const;
 export type VariantModel = (typeof VARIANT_MODELS)[number];
@@ -373,6 +374,19 @@ export function totalsOf(calls: readonly PassCall[]): ReviewPasses["totals"] {
 
 const failed = (why: string): FailedEnd => ({ end: "outcome", outcome: "failed", why });
 
+/**
+ * The time bound of parallel passes: they end within PASSES_WAIT_MS of their start, and once more than half have ended the
+ * rest get at most PASS_STRAGGLER_MS more. A pass still running then is cut: its call is withdrawn (PassContext.withdraw) and
+ * waited for up to PASS_SETTLE_MS, so none runs on in the workspace beside the integrator. The bound stays well under a turn's
+ * session cap. A try a restart cut off starts the bound again for the passes it takes back.
+ */
+export const PASSES_WAIT_MS = scaled(25 * 60_000), PASS_STRAGGLER_MS = scaled(8 * 60_000), PASS_SETTLE_MS = scaled(60_000);
+export type PassBounds = { waitMs: number; stragglerMs: number; settleMs: number };
+const PASS_BOUNDS: PassBounds = { waitMs: PASSES_WAIT_MS, stragglerMs: PASS_STRAGGLER_MS, settleMs: PASS_SETTLE_MS };
+const minutes = (ms: number): string => `${Math.max(1, Math.round(ms / 60_000))} min`;
+/** The most characters of the reasons a review that no pass reported in fails with. */
+const NO_PASS_WHY_MAX = 1500;
+
 /** The candidates the integrator gets beyond LISTED_MAX for each area past the first, up to LISTED_SPLIT_MAX. */
 export const LISTED_AREA_MORE = 15, LISTED_SPLIT_MAX = 90;
 /**
@@ -383,9 +397,16 @@ export const INTEGRATOR_TURNS_PER = 2;
 export const integratorTurns = (candidates: number): number => TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * candidates;
 const listedMax = (plan: ReviewPlan | undefined): number => Math.min(LISTED_SPLIT_MAX, LISTED_MAX + LISTED_AREA_MORE * Math.max(0, (plan?.areas.length ?? 1) - 1));
 
-function candidatesSection(listed: readonly Merged[], cut: number, passes: number, ownPass: boolean, areas: readonly ReviewPlan["areas"][number][]): string {
+/** The passes the time bound cut, for the integrator: their lenses, with their areas in a split change. Empty when none was cut. */
+function lateNote(late: readonly PassCall[], ownPass: boolean): string {
+  if (!late.length) return "";
+  const named = [...new Set(late.map((c) => `${c.lens ?? "all lenses"}${c.area !== undefined ? ` (area ${c.area})` : ""}`))].join(", ");
+  return ` ${late.length} of the passes did not finish within the passes' time limit and were stopped, so these lenses gave no candidates: ${data(named)}.${ownPass ? " Cover them in your own review." : ""}`;
+}
+
+function candidatesSection(listed: readonly Merged[], cut: number, passes: number, ownPass: boolean, areas: readonly ReviewPlan["areas"][number][], late: readonly PassCall[] = []): string {
   const own = ownPass ? "Also review the change yourself." : "Do not review beyond the candidates.";
-  const split = areas.length > 1 ? ` The change was split into ${areas.length} areas, each reviewed by its own passes: ${data(areas.map((a, k) => `${k + 1}. ${a.name} (${a.lines} lines)`).join("; "))}.` : "";
+  const split = (areas.length > 1 ? ` The change was split into ${areas.length} areas, each reviewed by its own passes: ${data(areas.map((a, k) => `${k + 1}. ${a.name} (${a.lines} lines)`).join("; "))}.` : "") + lateNote(late, ownPass);
   if (!listed.length) return `## Candidate findings\n\nThe ${passes} specialist passes reported no candidates.${split} ${own}`;
   return [
     `## Candidate findings\n\nCheck each of these ${listed.length} candidates from ${passes} specialist passes ("passes": how many reported it)${cut ? `; ${cut} more were left out past the limit` : ""}.${split} ${own}`,
@@ -438,7 +459,7 @@ const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as Sav
  * report, or as the run's record (`c.saved`) has them. Null for another scope or the baseline; an end for a value that names no
  * variant or asks for tools not built.
  */
-export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Promise<PassPlan | null> {
+export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bounds: PassBounds = PASS_BOUNDS): Promise<PassPlan | null> {
   if (c.task.scope !== "full") return null;
   const saved = savedReview(c.saved);
   let run: RunSpec;
@@ -466,13 +487,15 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   if (run.files.length) await c.place(run.files);
   const specs = run.passes;
   const sibling = { sibling: conf.parallel === true };
+  const callOf = (spec: PassSpec): PassCall => ({
+    step: "specialist", ...(spec.lens && { lens: spec.focus ? `${spec.lens}/${spec.focus.name}` : spec.lens }), ...(spec.area && { area: spec.area.n }),
+    model: spec.model, effort: conf.effort, ms: 0, cost: null,
+  });
+  const keyOf = (n: number): string => `pass ${n}`;
   const pass = async (spec: PassSpec, n: number): Promise<PassDone & { failure?: InfraError }> => {
-    const keyed = { ...sibling, key: `pass ${n}` };
+    const keyed = { ...sibling, key: keyOf(n) };
     const as: TurnAs = { promptId: "task.review.find", model: spec.model, effort: conf.effort };
-    const call: PassCall = {
-      step: "specialist", ...(spec.lens && { lens: spec.focus ? `${spec.lens}/${spec.focus.name}` : spec.lens }), ...(spec.area && { area: spec.area.n }),
-      model: as.model, effort: conf.effort, ms: 0, cost: null,
-    };
+    const call = callOf(spec);
     const started = Date.now();
     let r: Awaited<ReturnType<PassContext["turn"]>>;
     try {
@@ -502,30 +525,80 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     }
     return { call };
   };
+  // Passes the time bound cut: what they finish later is not kept.
+  const cut = new Set<number>();
   // A finished pass is kept at once, so a restart takes back only the passes still running.
   const kept = async (n: number): Promise<PassDone & { failure?: InfraError }> => {
     const d: PassDone & { failure?: InfraError } = state.done[n] ?? await pass(specs[n]!, n);
-    if (!d.failure && !state.done[n]) {
+    if (!d.failure && !state.done[n] && !cut.has(n)) {
       state.done[n] = d;
       await c.save(state);
     }
     return d;
   };
   if (!state.merged) {
-    const done: Awaited<ReturnType<typeof kept>>[] = [];
+    const done: (PassDone & { failure?: InfraError; late?: true })[] = [];
     if (conf.parallel) {
-      // Every pass settles before the review goes on or fails, so none runs on in the workspace beside a retry or the integrator.
-      const settled = await Promise.allSettled(specs.map((_, n) => kept(n)));
-      const thrown = settled.find((x): x is PromiseRejectedResult => x.status === "rejected");
-      if (thrown) throw thrown.reason;
-      done.push(...settled.map((x) => (x as PromiseFulfilledResult<Awaited<ReturnType<typeof kept>>>).value));
+      // The passes run against the time bound (PASSES_WAIT_MS, PASS_STRAGGLER_MS); one still running then is cut, named by what
+      // it was waiting on, and its call withdrawn, so a stuck pass cannot hold the review until its lease runs out.
+      type Ended = { n: number; d: PassDone & { failure?: InfraError } } | { n: number; e: unknown };
+      // Passes taken back from a try a restart cut off end at once without running: only those that end in this run count toward
+      // the more-than-half rule, so a pass that runs again keeps its whole bound.
+      const takenBack = new Set(specs.map((_, n) => n).filter((n) => state.done[n]));
+      const runs = specs.map((_, n): Promise<Ended> => kept(n).then((d) => ({ n, d }), (e: unknown) => ({ n, e })));
+      const ended = new Map<number, Ended>();
+      const started = Date.now();
+      let deadline = started + bounds.waitMs, timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        while (ended.size < runs.length) {
+          const left = deadline - Date.now();
+          if (left <= 0) break;
+          const r = await Promise.race([...runs.filter((_, n) => !ended.has(n)), new Promise<null>((res) => { timer = setTimeout(() => res(null), left); timer.unref?.(); })]);
+          clearTimeout(timer);
+          if (r === null) break;
+          ended.set(r.n, r);
+          if ([...ended.keys()].filter((n) => !takenBack.has(n)).length * 2 > runs.length) deadline = Math.min(deadline, Date.now() + bounds.stragglerMs);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      const late = specs.map((_, n) => n).filter((n) => !ended.has(n));
+      const why = new Map<number, string>();
+      if (late.length) {
+        for (const n of late) cut.add(n);
+        // What each was waiting on is read before its call is withdrawn.
+        for (const n of late) why.set(n, (await c.stalled(keyOf(n)).catch(() => null)) ?? "it had not queued its call");
+        const waited = minutes(Date.now() - started);
+        await c.withdraw(late.map(keyOf), `withdrawn: the review's specialist passes ran past their time limit (${waited}); the review goes on without this pass`);
+        // Every pass settles before the review goes on or fails, so none runs on in the workspace beside a retry or the
+        // integrator; a withdrawn turn ends at its call's next poll, so this wait is short.
+        let settleTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([Promise.all(late.map((n) => runs[n]!)), new Promise<void>((res) => { settleTimer = setTimeout(res, bounds.settleMs); settleTimer.unref?.(); })]);
+        clearTimeout(settleTimer);
+        for (const n of late) why.set(n, `did not finish within ${waited}: ${why.get(n)!}`.slice(0, 300));
+      }
+      const thrown = [...ended.values()].find((x): x is Extract<Ended, { e: unknown }> => "e" in x);
+      if (thrown) throw thrown.e;
+      for (const n of specs.keys()) {
+        const r = ended.get(n);
+        done.push(r && "d" in r ? r.d : { call: { ...callOf(specs[n]!), ms: Date.now() - started, error: why.get(n)!, late: true }, late: true });
+      }
     } else for (const n of specs.keys()) done.push(await kept(n));
     // A pass that returned no report (its call failed, it was stopped, or it gave none) failed: the review goes on with the others
-    // unless most failed, and the files of an area none of whose passes reported stay uncovered.
-    const unreported = done.filter((d) => !d.got);
-    if (unreported.length * 2 > done.length) {
+    // unless most of the passes that ended failed, and the files of an area none of whose passes reported stay uncovered. A pass
+    // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass.
+    if (done.length && !done.some((d) => d.got)) {
+      const reasons = done.map((d, n) => `pass ${n + 1}${d.call.lens ? ` (${d.call.lens}${d.call.area !== undefined ? `, area ${d.call.area}` : ""})` : ""}: ${d.call.stopped ? `stopped (${d.call.stopped})` : d.call.error ?? "no report"}`);
+      const lateOnes = done.filter((d) => d.late).length;
+      // A pass that ended on its own keeps its failure layer (the infrastructure wait reads it); a cut pass has none.
+      const layer = done.find((d) => d.failure)?.failure?.layer ?? "call";
+      throw new InfraError(layer, `none of the ${done.length} specialist passes returned a report${lateOnes ? ` (${lateOnes} cut at the time limit)` : ""}: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
+    }
+    const finished = done.filter((d) => !d.late);
+    const unreported = finished.filter((d) => !d.got);
+    if (unreported.length * 2 > finished.length) {
       const first = unreported[0]!.call;
-      throw unreported.find((d) => d.failure)?.failure ?? new InfraError("call", `${unreported.length} of ${done.length} specialist passes returned no report: ${first.stopped ? `stopped (${first.stopped})` : first.error ?? "no report"}`);
+      throw unreported.find((d) => d.failure)?.failure ?? new InfraError("call", `${unreported.length} of ${finished.length} specialist passes returned no report: ${first.stopped ? `stopped (${first.stopped})` : first.error ?? "no report"}`);
     }
     const merged = mergeCandidates(done.flatMap((d) => (d.got ? [d.got] : [])));
     state.merged = {
@@ -541,7 +614,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     : [{ files: input.diff !== null ? diffIndex(input.diff).map((e) => e.path) : [] }];
   const cover: AreaCover[] = areas.map((a) => ({ files: a.files, unread: unread.filter((u) => u.area === a.n).map((u) => u.files) }));
   const ownPass = conf.integrator.ownPass;
-  const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length, ownPass, run.plan?.areas ?? []) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
+  const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length - calls.filter((x) => x.late).length, ownPass, run.plan?.areas ?? [], calls.filter((x) => x.late)) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
   const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
   let verdicts = { rejected: 0, unsure: 0 };
   let unjudged: Merged[] = [];

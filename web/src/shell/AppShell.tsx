@@ -46,12 +46,12 @@ const RUNNER: Page = { to: "/runner", label: tk("Runner"), icon: CpuIcon, also: 
 const REFERENCE: Page[] = [
   { to: "/prompts", label: tk("Prompts") },
   { to: "/envs", label: tk("Environments"), also: ["/workspaces"] },
-  { to: "/repos", label: tk("Repos") },
   { to: "/downloads", label: tk("Downloads") },
   { to: "/audit", label: tk("Audit log") },
 ];
 const ADMIN: Page[] = [
   { to: "/admin/users", label: tk("Users and access"), also: ["/contributors"] },
+  { to: "/repos", label: tk("Repos") },
   { to: "/admin/health", label: tk("Health") },
   { to: "/admin/settings", label: tk("Instance settings"), also: ["/pipeline"] },
   { to: "/admin/inference", label: tk("Inference") },
@@ -81,7 +81,7 @@ function useRail(user: User, routes: RouteDef[]) {
     main: [...MAIN, ...(staff ? [RUNNER] : [])].filter(opens),
     groups: [
       { id: "reference", label: tk("Reference"), icon: BookOpenIcon, pages: REFERENCE.filter(opens) },
-      { id: "admin", label: tk("Admin"), icon: GearSixIcon, pages: user.role === "operator" ? ADMIN.filter(opens) : [] },
+      { id: "admin", label: tk("Admin"), icon: GearSixIcon, pages: ADMIN.filter(opens) },
     ].filter((g) => g.pages.length),
     help: opens(HELP) ? HELP : null,
   };

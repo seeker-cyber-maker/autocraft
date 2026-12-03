@@ -350,7 +350,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
  * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
  */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
+/**
+ * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
+ * `repin`); a yes tries the merge, and so the repin, again.
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
@@ -448,9 +452,17 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * base (`needs-resolution`), as next() reads it (design 3.6). `retryAt`: the landing is tried again then, whatever else happens.
  * `main`: a refusal for CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `conflict`: the head,
  * or its conflict resolution `commit` (`Landing.resolution`; null for none), does not merge onto `conflict.main`, so the core makes
- * a resolution onto it. `batch`: the car whose landing was refused.
+ * a resolution onto it. `batch`: the car whose landing was refused. `carFix`: car `batch` failed with no culprit in its log
+ * (`needs-car-fix`), and the core starts its triage on the car's `tip`, whose clear fix is kept for the head onto `base`. `repin`: the
+ * merge train's repin of the PR's pins failed again (src/merge/train/repin.ts): only a person can say how to go on (CannotRule
+ * repin-failed).
  */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number };
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; carFix?: CarFixAsk; repin?: true };
+/**
+ * A merge train car's ask for its triage (MergeEvent `needs-car-fix`): the car, its tip, the commit a fix is kept onto, the car's PRs
+ * (absent on older asks), and what failed.
+ */
+export type CarFixAsk = { car: number; tip: string; base: string; prs?: number[]; failing: FailingTest[] };
 /**
  * A conflict resolution the train judged: its commit (null: the head as it was, or no resolution) and the commit it does not merge
  * onto (a car's base: the default branch head or the tip of the car below).
@@ -476,7 +488,7 @@ export type Carry = {
   off?: string;
 };
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
-export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "parts" | "requests" | "updateFirst" | "droppedWork">;
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "weightGiven" | "parts" | "requests" | "updateFirst" | "droppedWork">;
 /**
  * The PR a carrying PR carries, and its author, whom AutoCraft addresses on the carrying PR in place of itself (facts.ts prAuthor);
  * null when GitHub named none, so AutoCraft addresses no author there.
@@ -507,6 +519,11 @@ export type ItemRow = {
    * command without a weight replaces it with WEIGHT_DEFAULT; a weight a person gave clears the flag and is never replaced.
    */
   weightAuto?: boolean;
+  /**
+   * A person's `weight` command set the weight, so the automatic rule keeps it even when it equals WEIGHT_DEFAULT. False while
+   * the weight is a default, the automatic one or the person default a command without a weight left.
+   */
+  weightGiven?: boolean;
   parts: Part[];
   /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
   authorAsk: AuthorAsk | null;
@@ -573,10 +590,14 @@ export type Tries = {
   /** `update`: the default-branch heads (as the mirror read them) of the updates next() started at the head after such an end (TaskTrigger.notOurs). */
   updatedFor?: (string | null)[];
 };
-/** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
-export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
+/**
+ * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, or `ci-fix:car` for a merge train car's CI fix
+ * (TaskTrigger.carFix), which never counts toward the PR's own ci-fix tries.
+ */
+export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car";
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
-export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number }): TriesKey | null {
+export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown } }): TriesKey | null {
+  if (task.kind === "ci-fix" && task.trigger?.carFix) return "ci-fix:car";
   if (task.kind !== "do") return task.kind;
   const id = task.id ?? task.taskId;
   return id === undefined ? null : `do:${id}`;
@@ -773,7 +794,7 @@ export type MergeFacts = {
    * PR's checks changing clears it (reduce.ts), and so does the branch's next head or state, which its `main-ci` event re-checks. A
    * refused landing of a car (`batch`) counts only while the PR is in that car.
    */
-  refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number } | null;
+  refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
   /** From the access tables: the person the merge runs as still has write access; true when it runs as the app. */
   approverCanWrite: boolean;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */
@@ -785,6 +806,11 @@ export type MergeFacts = {
    * `wrong`), or once a CI fix of it ended and the default branch moved past the car's base: the PR goes into a car again.
    */
   ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[] } | null;
+  /**
+   * The car the PR is in asked for its triage on this PR at its head (MergeRefused `carFix`): its log traced the failure to no PR.
+   * Null once a ci-fix of that car was started (it runs, or ended), or the PR left the car.
+   */
+  carFix?: CarFixAsk | null;
   /** From the repo's settings: its merge queue runs dry (merge_dry_run), so a queued merge holds on it. Absent: false. */
   dryRun?: boolean;
   /**

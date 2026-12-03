@@ -1,9 +1,11 @@
 // The agent's side of the core v2 request path (design 7.3): `command` sends the same request() as GitHub, Discord and the
 // dashboard, and `get_item` and `my_items` return the same view() as data. Used only while core_v2 is on; imports nothing from
 // src/workflow.
-import { request, type RequestOptions } from "../../commands/request.ts";
-import type { Request, RequestResult } from "../../commands/contract.ts";
-import { skillCommands, type SkillArgs } from "../../commands/skill.ts";
+import { previewRequest, request, type RequestOptions } from "../../commands/request.ts";
+import type { Command, Request, RequestResult } from "../../commands/contract.ts";
+import { entryOfCommand, skillCommands, skillsFor, stepsText, type SkillArgs } from "../../commands/skill.ts";
+import { loadFacts } from "../../item/facts.ts";
+import { commandText, commandsText } from "../../item/line.ts";
 import { openQuestionsFor, itemsOfLogin, unreadNotes } from "../../data/item/index.ts";
 import { view, views } from "../../item/view.ts";
 import { itemId, type ItemKey, type View } from "../../item/contract.ts";
@@ -56,8 +58,12 @@ export async function myItemsV2(db: Db, user: User): Promise<{ header: string; d
   return { header: `${n} item${n === 1 ? "" : "s"} waiting for your user's answer; ${data.mine.length} of their ${mine.length} open items.${noted}`, data };
 }
 
-/** `command`: the same request() as every other surface, on one item or on a list as the dashboard's selected rows. `question`: the id get_item gave with the recommendation your user read. */
-export async function sendCommandV2(db: Db, user: User, o: { items: ItemKey[]; text: string; question?: number }): Promise<string> {
+/**
+ * `command`: the same request() as every other surface, on one item or on a list as the dashboard's selected rows. `question`: the id
+ * get_item gave with the recommendation your user read. `dryRun`: the same checks and reading, and what would run, with nothing
+ * sent. `ro`: tests replace the store.
+ */
+export async function sendCommandV2(db: Db, user: User, o: { items: ItemKey[]; text: string; question?: number; dryRun?: boolean }, ro: RequestOptions = {}): Promise<string> {
   const req: Request = {
     actor: { login: user.login, githubId: null },
     on: o.items.length === 1 ? o.items[0]! : null,
@@ -66,15 +72,15 @@ export async function sendCommandV2(db: Db, user: User, o: { items: ItemKey[]; t
     via: "agent",
     ...(o.question !== undefined ? { questionId: o.question } : {}),
   };
-  return await agentRequest(db, user, req);
+  return o.dryRun ? await agentPreview(db, user, req, ro) : await agentRequest(db, user, req, ro);
 }
 
 /**
  * run_skill: one registry entry with its arguments, applied as the command tool applies text, with no reading, on each of the
  * items: one request per repo, as an item's own repo completes a short reference in the arguments. `ok: false`: the skill or its
- * arguments are not valid, and nothing was sent.
+ * arguments are not valid, and nothing was sent. `dryRun`: what it would run, with nothing sent.
  */
-export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skill: string } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string } | { ok: false; line: string }> {
+export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skill: string; dryRun?: boolean } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string } | { ok: false; line: string }> {
   const byRepo = new Map<string, ItemKey[]>();
   for (const i of o.items) byRepo.set(i.repo, [...(byRepo.get(i.repo) ?? []), i]);
   const reqs: Request[] = [];
@@ -83,13 +89,14 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
     if (!got.ok) return got;
     reqs.push({ actor: { login: user.login, githubId: null }, on: items.length === 1 ? items[0]! : null, items: items.length > 1 ? items : [], text: got.text, commands: got.commands, via: "agent" });
   }
-  if (reqs.length === 1) return { ok: true, text: await agentRequest(db, user, reqs[0]!, ro) };
+  const send = o.dryRun ? agentPreview : agentRequest;
+  if (reqs.length === 1) return { ok: true, text: await send(db, user, reqs[0]!, ro) };
   // A repo whose request fails gets its own line and the next repo still runs: the repos before it have applied already.
   const lines: string[] = [];
   for (const req of reqs) {
     const repo = (req.on ?? req.items[0]!).repo;
     try {
-      lines.push(await agentRequest(db, user, req, ro));
+      lines.push(await send(db, user, req, ro));
     } catch (e) {
       console.error(`mcp run_skill on ${repo}: ${(e as Error).stack ?? e}`);
       lines.push(t("{repo}: a server error stopped this request (it is logged); some of its items may have run already, so check them with get_item before sending it again.", { repo }));
@@ -98,10 +105,70 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
   return { ok: true, text: lines.join("\n") };
 }
 
+/** The options of an agent's request: its user's write check, and a `do` no runner can take soon is refused at once. */
+const agentOptions = (user: User, ro: RequestOptions): RequestOptions => ({ ...ro, canWrite: (repo) => user.canWrite(repo), refuseWithoutRunner: true });
+
 /** `ro`: tests replace the store. */
 async function agentRequest(db: Db, user: User, req: Request, ro: RequestOptions = {}): Promise<string> {
   // A tool call has no channel for a later answer: the agent waits for the reading. Its sender waits for the outcome.
-  const result: RequestResult = await request(db, req, { ...ro, canWrite: (repo) => user.canWrite(repo), refuseWithoutRunner: true });
+  const result: RequestResult = await request(db, req, agentOptions(user, ro));
   if (result.kind !== "applied") return result.line;
   return result.items.map((r) => (r.ok && r.view.line && !r.line.includes(r.view.line) ? `${r.line}\n${r.view.line}` : r.line)).join("\n");
+}
+
+/** Whether the commands approve the merge, so the work comes back only at a blocker. */
+const approvesMerge = (commands: Command[]): boolean =>
+  commands.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge === true));
+
+/**
+ * A dry run as text: that nothing was sent, the commands in order with who read them and each one's tasks, then each item's
+ * line as a real send gives it (no view line: nothing changed). An unclear reading gives the reply a real send gives.
+ */
+async function agentPreview(db: Db, user: User, req: Request, ro: RequestOptions = {}): Promise<string> {
+  const p = await previewRequest(db, req, agentOptions(user, ro));
+  const head = t("Dry run: nothing was sent.");
+  if (p.kind === "refused") return `${head} ${t("A real send is refused: {line}", { line: p.line })}`;
+  if (p.kind === "noted") return `${head}\n${p.line}`;
+  const modelRead = (by: string | undefined): string =>
+    by === "jev" || by === "haiku" ? ` ${t("A model read your words; a real send reads them again and may read them differently.")}` : "";
+  if (p.kind === "ambiguous") return `${head}${modelRead(p.reading.read?.reader)}\n${t("A real send runs nothing and replies: {line}", { line: p.line })}`;
+  const { commands, reader } = p.reading;
+  const merging = approvesMerge(commands);
+  const runs = p.items.some((x) => x.ok);
+  const lines = [
+    `${head}${modelRead(reader)}`,
+    runs
+      ? t("A real send runs, in this order: {commands} (read by: {reader}).", { commands: commandsText(commands), reader })
+      : t("A real send is refused, so nothing runs. It reads as, in this order: {commands} (read by: {reader}).", { commands: commandsText(commands), reader }),
+    ...commands.map((c, i) => {
+      const e = entryOfCommand(c);
+      return `${i + 1}. ${commandText(c)}: ${e ? stepsText(e, merging) : t("runs the open question's recommendation, as get_item shows it")}`;
+    }),
+    ...(merging ? [t("The merge is approved: the work comes back only at a blocker.")] : []),
+    ...p.items.map((x) => `${refOf(x.item)}: ${x.ok ? x.line : t("refused: {line}", { line: x.line })}`),
+  ];
+  return lines.join("\n");
+}
+
+/**
+ * run_skill with no skill: the skills that fit the item as it is now, with their arguments and an example each. Null when
+ * AutoCraft has no row for the item.
+ */
+export async function skillsV2(db: Db, item: ItemKey, now = new Date().toISOString()): Promise<string | null> {
+  const [f, v] = await Promise.all([loadFacts(db, item, now), view(db, item)]);
+  if (!f) return null;
+  const ref = refOf(item);
+  const fits = skillsFor(f);
+  const asked = f.question?.state === "open"
+    ? [t("{ref} waits for an answer: a skill sent now answers its open question, unless it only sets the weight, holds or backlogs the item, takes it over, updates it or asks about it. get_item shows the recommendation.", { ref })]
+    : [];
+  return [
+    `${ref}: ${v?.line ?? f.row.state}`,
+    ...asked,
+    t("Skills that fit {ref} now ({n}): send run_skill with the item, the skill and its arguments (on the command line: autocraft skill <item> <skill> [--instructions T] [--parts 1,3] [--merge]). Add dry_run (--dry-run) to see what one would run without sending it.", { ref, n: fits.length }),
+    ...fits.map((x) => {
+      const example = JSON.stringify({ skill: x.entry.name, ...x.example });
+      return `- ${x.entry.name}: ${t(x.entry.summary)} ${x.args.length ? t("Arguments: {args}.", { args: x.args.join(", ") }) : t("No arguments.")} ${t("Example: {example}", { example })}`;
+    }),
+  ].join("\n");
 }

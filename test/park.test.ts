@@ -16,10 +16,11 @@ process.env.AUTOCRAFT_REMOTE_TIME_SCALE = "0.01";
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./park-steps.ts", import.meta.url));
 const { insertRun, insertTask, loadRun, loadTask, moveTask } = await import("../src/data/task/index.ts");
 const { saveSettings, readSettingsSnapshot } = await import("../src/data/control/settings.ts");
-const { adoptCall, expireLeases, CALLER_GONE_MS } = await import("../src/data/runners/index.ts");
+const { adoptCall, expireLeases, loadQueue, CALLER_GONE_MS } = await import("../src/data/runners/index.ts");
 const { allocation } = await import("../src/agents/call.ts");
 const { awaitCall, claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
+const { CALLER_STALE_MS } = await import("../src/remote/room.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { cancelJob } = await import("../src/runner/lifecycle.ts");
 const { taskStep } = await import("../src/runner/core-steps.ts");
@@ -61,7 +62,7 @@ async function setup(park: boolean) {
   const calls = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "consumed_at", "seen_at"]).orderBy("id"));
   const job = async () => (await db.get(db.k.selectFrom("jobs").select(["state", "wake_key", "wake_at", "waits", "resumes", "pid"]).where("id", "=", jobId)))!;
   const lease = async () => (await claimCall(db, bob, { requestId: `c-${Math.random()}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease!;
-  return { t, db, task, run, jobId, calls, job, lease };
+  return { t, db, task, run, jobId, calls, job, lease, bob };
 }
 
 /** The job's first run, as its process runs it: parkable only when runner_park is on (exec.ts). */
@@ -116,6 +117,24 @@ test("a task run waiting for a Task Runner parks its job; it sleeps through the 
   assert.equal(after.length, 1, "no second call");
   assert.notEqual(after[0]!.consumed_at, null, "the reply was read");
   assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "outcome");
+  await s.t.close();
+});
+
+test("a claim that reads the queue after a park sees the park's seen_at stamp, not a cached one from before it", async () => {
+  const s = await setup(true);
+  const thrown = await firstRun(s).then(() => null, (e: unknown) => e);
+  assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
+  // A queue read (the dashboard's, the runner's) caches the call with its caller's stamp from before the park.
+  const cachedAt = Date.now();
+  const [before] = (await loadQueue(s.db, cachedAt)).calls;
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  const [call] = await s.calls();
+  assert.ok(Number(call!.seen_at) > before!.seenAt, "the park stamped the call");
+  // A claim later than the caller-stale window after the old stamp, while the park's stamp still holds the call.
+  const at = cachedAt + 1_500;
+  assert.ok(before!.seenAt < at - CALLER_STALE_MS && Number(call!.seen_at) >= at - CALLER_STALE_MS, "only the cached stamp is stale then");
+  const claim = await claimCall(s.db, s.bob, { requestId: "c-cached", protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true, at);
+  assert.equal(claim.lease?.id, call!.id, "the parked job's call is leased");
   await s.t.close();
 });
 

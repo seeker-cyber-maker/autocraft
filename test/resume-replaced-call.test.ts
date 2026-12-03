@@ -1,6 +1,6 @@
 // A resumed job whose input changed (its item list grew) asks a new call: the earlier run's call over a subset of its items is withdrawn
 // instead of staying queued for an adoption that never comes, while an unchanged call is adopted and one over other items too is left
-// to end with the job. A queued job does not keep its earlier run's queued calls. Each run is a fresh process: its own copy of the module.
+// to end with the job. A queued job keeps its earlier run's queued calls for its next run to adopt; once the job ends they go. Each run is a fresh process: its own copy of the module.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -42,6 +42,9 @@ test("a resumed run withdraws the earlier call it replaces, adopts the unchanged
   // Another restart; the job waits in the queue, and its calls' caller is gone.
   await db.run(db.k.updateTable("jobs").set({ state: "queued", resumes: 2, started_at: null }).where("id", "=", jobId));
   await expireLeases(db, { now: t1 + CALLER_GONE_MS + 1000 });
-  assert.equal((await row(next)).state, "failed", "a queued job does not keep its queued call alive");
+  assert.equal((await row(next)).state, "queued", "a queued job keeps its queued call for its next run");
+  await db.run(db.k.updateTable("jobs").set({ state: "failed", error: "stopped", ended_at: iso(t1) }).where("id", "=", jobId));
+  await expireLeases(db, { now: t1 + CALLER_GONE_MS + 1000 });
+  assert.equal((await row(next)).state, "failed", "a call whose job ended is withdrawn");
   await db.close();
 });

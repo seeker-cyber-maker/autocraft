@@ -1,14 +1,15 @@
 // The `scale` mark: what limits how many writes and task runs the instance can carry, stored by the runner every
 // SCALE_EVERY_MS and read by the `scale` health check, `pipeline status` and the MCP stats tool. One small JSON value that
 // replaces the last: the writer lock from the server's side (src/db/lock-sample.ts), the runner process's own write-lock
-// times (src/db/lock-stats.ts), the connections per role, the task runs and jobs, the job processes' memory and the runner's
-// event-loop delay.
+// times (src/db/lock-stats.ts), the connections per role, the task runs and jobs, the job processes' memory, the runner's
+// event-loop delay, and the resources idle while work waits for them (src/sched/idle.ts, read beside it by the runner).
 import { readFile } from "node:fs/promises";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { Db } from "../db/index.ts";
 import { loadScaleCounts } from "../data/jobs/index.ts";
 import { sampleLocks, type LockSample } from "../db/lock-sample.ts";
 import { takeWriteLockTimes, type LockTimes, type LockWindow } from "../db/lock-stats.ts";
+import type { IdleReading } from "../sched/idle.ts";
 
 /** The lane_state mark (kind `mark`) the runner stores the reading in. */
 export const SCALE_MARK = "scale";
@@ -33,10 +34,20 @@ export type ScaleMark = {
   queuedTasks: number;
   runningJobs: number;
   parkedJobs?: number;
+  /** Task jobs in flight (running, parked, or queued to resume) and running (src/runner/admission.ts; absent in older marks). */
+  tasksInFlight?: number;
+  tasksActive?: number;
+  /**
+   * Task admission as the runner applies it: the setting task_admission, its in-flight limit (null under `jobs`), and the job
+   * processes below which task jobs start (absent in older marks).
+   */
+  admission?: { mode: "jobs" | "inflight"; limit: number | null; activeCap: number; /** Runs in flight whose call waited too long to count toward the limit, at the last start pass. */ stalled?: number };
   /** Resident memory in MB of the runner and of each of its jobs it could read (/proc, Linux only): a pooled job's share of its worker's. */
   rss: { runnerMb: number; jobsMb: number; jobs: { id: number; mb: number }[] };
   /** The runner process's event-loop delay since the reading before, in ms (absent in older marks). */
   lag?: { p99: number; max: number };
+  /** Idle-while-waiting and held-but-idle per resource (src/sched/idle.ts); absent in older marks and when it could not be read. */
+  idle?: IdleReading;
 };
 
 let loopDelay: ReturnType<typeof monitorEventLoopDelay> | null = null;
@@ -73,7 +84,7 @@ async function jobMemory(jobs: ReadonlyMap<number, number | undefined>): Promise
  * One reading. `jobs`: the runner's job processes by job id; `highSince`: the reading before's waitersHighSince. A failed
  * server sample leaves `lock` null and says why; the counts are read apart from it.
  */
-export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undefined>, highSince: string | null, nowMs = Date.now()): Promise<ScaleMark> {
+export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undefined>, highSince: string | null, nowMs = Date.now(), admission?: ScaleMark["admission"]): Promise<ScaleMark> {
   const at = new Date(nowMs).toISOString();
   const [lock, counts, perJob] = await Promise.all([
     sampleLocks(db).then((s) => ({ s, error: undefined }), (e: unknown) => ({ s: null, error: (e as Error)?.message ?? String(e) })),
@@ -88,6 +99,7 @@ export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undef
     waitersHighSince: high ? highSince ?? at : null,
     times: takeWriteLockTimes(),
     ...counts,
+    ...(admission && { admission }),
     rss: { runnerMb: Math.round(process.memoryUsage().rss / 2 ** 20), jobsMb: read.reduce((s, j) => s + j.mb, 0), jobs: read },
     ...(lag && { lag }),
   };
@@ -130,6 +142,10 @@ export function scaleText(m: ScaleMark): string {
   parts.push(`${t.role} since ${t.since.slice(11, 19)}: ${timesText("writer", t.writer)}${t.shared ? `; ${timesText("shared", t.shared)}` : ""}${t.serializable ? `; ${timesText("serializable", t.serializable)}` : ""}${t.named ? `; ${timesText("named", t.named)}` : ""}${t.rows ? `; ${timesText("rows", t.rows)}` : ""}${domains}${serial}`);
   if (s) parts.push(connectionsText(s));
   parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running${m.parkedJobs ? `, ${m.parkedJobs} parked` : ""}`);
+  const a = m.admission;
+  if (a && m.tasksInFlight !== undefined) {
+    parts.push(`task admission ${a.mode}: ${m.tasksInFlight} in flight${a.limit !== null ? ` (limit ${a.limit}${a.stalled ? `; ${a.stalled} waited too long for a Task Runner to count` : ""})` : ""}, ${m.tasksActive ?? 0} running; task jobs start below ${a.activeCap} job processes`);
+  }
   const top = m.rss.jobs[0];
   parts.push(`job memory ${mb(m.rss.jobsMb)} over ${m.rss.jobs.length} jobs${top ? `, largest ${mb(top.mb)} (job ${top.id})` : ""}; runner ${mb(m.rss.runnerMb)}${m.lag ? `, event-loop delay p99 ${ms(m.lag.p99)} (max ${ms(m.lag.max)})` : ""}`);
   return parts.join("; ");

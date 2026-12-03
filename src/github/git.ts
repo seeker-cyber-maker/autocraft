@@ -2,15 +2,24 @@
 // checkout is untrusted: a bare repository only (no working tree, so no
 // filters, textconv drivers or hooks run), reached over HTTPS with the gh
 // credential helper, with every command given the same locked-down config.
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { envVar } from "../env.ts";
 import { APP_CREDENTIAL_ARGS } from "./install-token.ts";
 import { clearLeftoverLock, FETCH_LOCK, fetchedSince, noteFetched, sweepInterruptedFetch, withFileLock } from "./fetch-lock.ts";
 
-export { exec, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
-import type { Exec, ExecResult } from "./exec.ts";
+export { exec, failReason, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
+import { failReason, type Exec, type ExecResult } from "./exec.ts";
+
+/** Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. */
+function warmClone(dir: string): boolean {
+  try {
+    return readdirSync(join(dir, "objects", "pack")).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
+  } catch {
+    return false;
+  }
+}
 
 /** Largest file read whole into memory for a conflict. */
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -46,6 +55,13 @@ export const GIT_ENV = { GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0", GIT
 /** GIT_DIR for the bare repository `dir`: the repository is given, not discovered. */
 export const gitDirEnv = (dir: string): { GIT_DIR: string } => ({ GIT_DIR: resolve(dir) });
 
+/**
+ * How long a network git command (fetch, push, ls-remote) may run. Fetches into a shared clone on a network volume can take
+ * minutes under load while still progressing; ending them at the default limit lost whole sessions' work at their last step.
+ */
+export const NETWORK_GIT_TIMEOUT_MS = 30 * 60_000;
+const NETWORK = new Set(["fetch", "push", "ls-remote"]);
+
 export class Git {
   readonly dir: string;
   private run: Exec;
@@ -60,9 +76,10 @@ export class Git {
    */
   async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> } } = {}): Promise<ExecResult> {
     const app = opts.app;
+    const timeoutMs = NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined;
     const go = () => app
-      ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true })
-      : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env } });
+      ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
+      : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
     const run = () => this.lockRetried(go);
     return args[0] === "fetch" ? this.fetchOnce(args, run) : run();
   }
@@ -82,13 +99,16 @@ export class Git {
   }
 
   /**
-   * A fetch under the clone's fetch lock (fetch-lock.ts), so fetches into one clone run one at a time, each negotiating from
-   * what the one before it brought. Once the lock is held, a fetch that is no longer needed is skipped: the same fetch
-   * started after this one was asked for, or the commit it names is already here. What an interrupted fetch left is
-   * cleared first.
+   * A fetch that names a commit the clone already has is skipped. Into a warm clone (one that holds a pack) fetches run at
+   * once, side by side: each brings only the little it lacks, and git takes them in parallel. Into a cold clone a fetch runs
+   * under the clone's fetch lock (fetch-lock.ts), so the first one downloads the history and the others negotiate from it;
+   * once the lock is held, a fetch that is no longer needed is skipped (the same fetch started after this one was asked
+   * for, or the commit is here now), and what an interrupted fetch left is cleared first.
    */
   private async fetchOnce(args: string[], go: () => Promise<ExecResult>): Promise<ExecResult> {
     const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
+    if (await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
+    if (warmClone(this.dir)) return await go();
     return withFileLock(join(this.dir, FETCH_LOCK), async () => {
       if (fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
       sweepInterruptedFetch(this.dir);
@@ -113,7 +133,7 @@ export class Git {
   /** Like git(), failing on a non-zero exit. */
   async must(args: string[], opts: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
     const r = await this.git(args, opts);
-    if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr.trim().split("\n").pop() ?? r.code}`);
+    if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${failReason(r)}`);
     return r.stdout;
   }
 
@@ -216,7 +236,7 @@ export class Git {
    */
   async mergeTreeOf(head: string, base: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
     const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", head, base]);
-    if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${r.stderr.trim().split("\n").pop() ?? r.code}`);
+    if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${failReason(r)}`);
     const parts = r.stdout.split("\0");
     const tree = parts[0]!.trim();
     const conflicted: string[] = [];

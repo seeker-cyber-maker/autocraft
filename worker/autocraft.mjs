@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.13.1";
+export const HELPER_VERSION = "1.14.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -5355,9 +5355,10 @@ const N_LOCAL = "a server in the user-local inference mode";
 /**
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
  * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
- * `why`: one line on why the credential is not offered the tool; `needs`: who may use it, when not everyone; `example`: a copyable line.
+ * `why`: one line on why the credential is not offered the tool; `needs`: who may use it, when not everyone; `example`: a copyable line;
+ * `lists`: the command that lists the valid values, which a usage error prints.
  * Options not named here pass through as `--<argument>`. Help is built from these entries (see COMMAND_DOCS).
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, args?: string[], rest?: string, images?: boolean, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], rest?: string, images?: boolean, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
@@ -5389,9 +5390,9 @@ export const CLI_COMMANDS = [
   { path: ["workspace", "status"], tool: "workspace_status", args: ["workspace"], usage: "<id>", summary: "a workspace's state, patch and last calls", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "diff"], tool: "workspace_diff", args: ["workspace"], usage: "<id> [--format json]", summary: "its changes against the base, as a patch", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "close"], tool: "workspace_close", args: ["workspace"], usage: "<id>", summary: "end it; what workspace diff did not save is lost", why: workspaceWhy, needs: N_WORKSPACE },
-  { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing", why: commandWhy, needs: N_COMMAND, example: `autocraft do designcraft#1557 "review and merge"` },
-  { path: ["skill"], tool: "run_skill", args: ["item", "skill"], flags: { merge: "approveMerge" }, usage: "<item> <skill> [--instructions T] [--parts 1,3] [--merge]", summary: "start one skill on an item without free text, with its instructions, part numbers and merge approval; `commands` lists the skills", why: commandWhy, needs: N_COMMAND, example: `autocraft skill designcraft#1557 fix-up --parts 1,3 --merge` },
-  { path: ["withdraw"], tool: "withdraw_message", args: ["item"], usage: "<item> [--message K]", summary: "withdraw your message on an item while its work still waits for a Task Runner (--message: its key from `history`; default your newest such message)", why: commandWhy, needs: N_COMMAND, example: `autocraft withdraw designcraft#1557` },
+  { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q] [--dry-run]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing; --dry-run: show what it would run and send nothing", why: commandWhy, needs: N_COMMAND, example: `autocraft do designcraft#1557 "review and merge"`, lists: "`autocraft commands` lists the commands; `autocraft item <item>` shows the question id for --asked" },
+  { path: ["skill"], tool: "run_skill", args: ["item", "skill"], flags: { merge: "approveMerge" }, usage: "<item> [<skill>] [--instructions T] [--parts 1,3] [--merge] [--dry-run]", summary: "start one skill on an item without free text, with its instructions, part numbers and merge approval; without a skill, list the skills that fit the item now; --dry-run: show what it would run and send nothing", why: commandWhy, needs: N_COMMAND, example: `autocraft skill designcraft#1557 fix-up --parts 1,3 --merge`, lists: "`autocraft skill <item>` lists the skills that fit it; `autocraft commands` lists every command" },
+  { path: ["withdraw"], tool: "withdraw_message", args: ["item"], usage: "<item> [--message K]", summary: "withdraw your message on an item while its work still waits for a Task Runner (--message: its key; without it, your one such message, and with several it lists them and withdraws nothing)", why: commandWhy, needs: N_COMMAND, example: `autocraft withdraw designcraft#1557`, lists: "`autocraft withdraw <item>` lists your waiting messages with their keys; `autocraft history <item>` shows each message's key" },
   { path: ["item"], tool: "get_item", args: ["item"], usage: "<item>", summary: "an item's workflow: state, open recommendation, who started and approved it", example: `autocraft item designcraft#1557` },
   { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI", example: `autocraft history designcraft#1557 --github` },
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read", example: `autocraft notes read designcraft#1557` },
@@ -5613,7 +5614,7 @@ export function parseToolArgs(tool, argv, cmd) {
       } else if (st === "object" || st === "array") {
         try { out = JSON.parse(v); } catch { throw bad("not valid JSON"); }
       }
-      if (spec?.enum && !spec.enum.includes(out)) throw bad(`${JSON.stringify(v)} is not one of ${spec.enum.join(", ")}`);
+      if (spec?.enum && !spec.enum.includes(out)) throw bad(`${JSON.stringify(v)} is not one of ${spec.enum.join(", ")}${cmd?.lists ? `\n${cmd.lists}` : ""}`);
       return out;
     };
     if (t === "array") {
@@ -5688,6 +5689,8 @@ export function parseToolArgs(tool, argv, cmd) {
     args[pos] = positional[0];
   }
   const missing = (tool.inputSchema?.required ?? []).filter((/** @type {string} */ k) => args[k] === undefined);
+  // `item` or `items` is one of the two: neither is required alone, so the item a command names first is missing when both are.
+  if (cmd?.args?.[0] === "item" && props.items && args.item === undefined && args.items === undefined) missing.unshift("item");
   if (missing.length && cmd) throw new UsageError(usageHint(`${name} needs ${missing.map((/** @type {string} */ k) => (cmd.args?.includes(k) ? `<${k}>` : flagOf(k))).join(", ")}`, cmd.path));
   if (missing.length) throw new UsageError(usage ?? `${tool.name} needs ${missing.map((/** @type {string} */ k) => `--${k.replace(/_/g, "-")}`).join(", ")}; see \`autocraft call ${tool.name} --help\``);
   return { args, json };
@@ -6123,7 +6126,8 @@ function nearestCommand(word) {
 function usageHint(what, words) {
   const { docs } = findCommandDocs(words);
   const near = docs[0] ? usageOf(docs[0]) : words[0] ? nearestCommand(words[0]) : null;
-  return [what, ...(near ? [`nearest: ${near}`] : []), "`autocraft help` lists the commands"].join("\n");
+  const lists = CLI_COMMANDS.find((c) => c.path.join(" ") === words.join(" "))?.lists;
+  return [what, ...(near ? [`nearest: ${near}`] : []), ...(lists ? [lists] : []), "`autocraft help` lists the commands"].join("\n");
 }
 
 /** `<command> --help` and `help <command>`: usage, what it does, who may use it, an example. @param {string[]} words */

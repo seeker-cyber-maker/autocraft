@@ -1,4 +1,5 @@
 // The CI state merging acts on, read from a PR's stored checks. Pure.
+import { optionalMatcher } from "../core/optional-checks.ts";
 
 export type CiState = "success" | "failure" | "pending" | "none" | "unknown";
 type CheckLike = { name: string; state: string };
@@ -11,7 +12,8 @@ type CheckLike = { name: string; state: string };
  */
 function effectiveOverall(overall: string, checks: CheckLike[], optional: readonly string[], excused: readonly string[]): string {
   if ((overall !== "failure" && overall !== "pending") || (!optional.length && !excused.length)) return overall;
-  const dropped = (c: CheckLike): boolean => optional.includes(c.name);
+  const isOptional = optionalMatcher(optional);
+  const dropped = (c: CheckLike): boolean => isOptional(c.name);
   const passed = (c: CheckLike): boolean => !dropped(c) && c.state === "failure" && excused.includes(c.name);
   if (!checks.some((c) => (dropped(c) || passed(c)) && c.state === overall)) return overall;
   const rest = checks.filter((c) => !dropped(c)).map((c) => (passed(c) ? "success" : c.state));

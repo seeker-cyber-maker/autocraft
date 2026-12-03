@@ -17,6 +17,7 @@ import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterW
 import { noteSerialFailure, noteSerialRetry } from "./lock-stats.ts";
 import { defaultWriteMode, gateSql, parseWriteMode, SERIAL_TRIES, serialBackoffMs, SerializationGaveUp, WRITE_GATE, WRITE_MODE_SETTING, type WriteMode } from "./write-mode.ts";
 import { COLUMNS } from "./types.ts";
+import { rootSection } from "../loop-sections.ts";
 
 /**
  * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
@@ -452,6 +453,34 @@ function schemaCompiler(k: typeof K, mainSchema: string | undefined): K.QueryCom
   return new Compiler();
 }
 
+/** How many answer limits (answerMs) a request waits for a free pool connection before it fails; 0 (no limit) without a statement timeout. */
+const POOL_WAIT_ANSWERS = 6;
+
+/** What pg-pool calls a connection that did not open in time; isConnectionLost and lostAfterWaiting know it. */
+const CONNECT_TIMEOUT_TEXT = "Connection terminated due to connection timeout";
+
+/**
+ * The pool's client class: a connection that has not opened within `ms` fails, as it did under the pool's own
+ * connectionTimeoutMillis, which would also bound the wait for a free connection. pg's own timer fails it as "timeout
+ * expired", given the pool's text here. `pg.Client` itself when `ms` is 0.
+ */
+function boundedClient(pg: typeof Pg.default, ms: number): typeof Pg.Client {
+  if (ms <= 0) return pg.Client;
+  return class BoundedClient extends pg.Client {
+    constructor(config?: string | Pg.ClientConfig) {
+      super({ ...(typeof config === "string" ? { connectionString: config } : config), connectionTimeoutMillis: ms });
+    }
+
+    override connect(): Promise<Pg.Client>;
+    override connect(callback: ((err: Error) => void) | ((err: null, c: Pg.Client) => void)): void;
+    override connect(callback?: ((err: Error) => void) | ((err: null, c: Pg.Client) => void)): Promise<Pg.Client> | void {
+      if (!callback) return new Promise((resolve, reject) => this.connect((e: Error | null) => (e ? reject(e) : resolve(this))));
+      const done = callback as (err: Error | null, c?: Pg.Client) => void;
+      super.connect((e: Error | null) => done(e?.message === "timeout expired" ? new Error(CONNECT_TIMEOUT_TEXT, { cause: e }) : e, this));
+    }
+  };
+}
+
 /** An engine on the Postgres database at `url`. `k` and `pg` are the modules src/db/open.ts loaded. */
 export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, opts: PgOptions, ctx: EngineContext): Engine {
   const lockTimeout = (tx: Tx | undefined) => Math.max(1, Math.floor(tx?.lockTimeoutMs ?? opts.busyTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS));
@@ -460,8 +489,12 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const pool = new pg.Pool({
     connectionString: pgConnectionString(opts.scope ? scopedUrl(url, opts.scope) : url),
     max: POOL_MAX[opts.role],
-    // Bounds both opening a connection and waiting for a free one: the holders' statements end within the statement timeout.
-    connectionTimeoutMillis: answerMs,
+    // A large limit on the wait for a free connection, several times the answer limit: a waiter behind several holders waits
+    // for all of them, so a limit of one answer per waiter fails a queue of short holders. It stays a backstop for a holder
+    // that does not end (a transaction held across a network call, a load that waits for the connection its caller holds).
+    // Opening a connection keeps its own, shorter limit (boundedClient).
+    connectionTimeoutMillis: answerMs * POOL_WAIT_ANSWERS,
+    Client: boundedClient(pg, answerMs),
     keepAlive: true,
     keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS,
     allowExitOnIdle: true,
@@ -994,11 +1027,11 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
     if (waits) c?.ref?.();
     else c?.unref?.();
   };
-  const dispatch = (channel: string, payload: string | null): void => {
+  const dispatch = (channel: string, payload: string | null): void => rootSection(`listen ${channel}`, () => {
     for (const fn of fns.get(channel) ?? []) {
       try { fn(payload); } catch (e) { console.warn(`db: listener of ${channel} failed: ${(e as Error).message}`); }
     }
-  };
+  });
   const lost = (c: Pg.Client, why: string): void => {
     if (client !== c) return;
     client = null;

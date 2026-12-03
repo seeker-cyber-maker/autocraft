@@ -7,7 +7,7 @@ import { loadCalls } from "../runners/index.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
-import type { CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
+import type { BoundCall, CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
 import { LIVE_STATES } from "./types.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
@@ -65,7 +65,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
     q.all(k.selectFrom("main.workspace_calls as c").innerJoin("main.workspaces as w", "w.id", "c.workspace_id")
       .select((eb) => {
         const res = eb.case().when(kx.jsonValid(db, "c.result")).then(eb.ref("c.result")).end();
-        return ["c.workspace_id", "c.id", "c.tool", "c.started_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
+        return ["c.workspace_id", "c.id", "c.tool", "c.started_at", "c.finished_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
           kx.jsonNum(db, res, "$.acct.ref").as("ref"), kx.jsonNum(db, res, "$.acct.ended").as("ended")] as const;
       })
       .where("w.env_id", "=", envId).where("w.state", "=", "ready").where("c.tool", "in", BG_TOOLS).where("c.state", "=", "done")
@@ -75,12 +75,34 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
   const slot = (id: number): CallActivity => calls.get(id) ?? calls.set(id, { running: [], background: [] }).get(id)!;
   for (const r of running) slot(Number(r.workspace_id)).running.push({ id: Number(r.id), tool: r.tool, deadlineAt: r.deadline_at! });
   for (const r of background) {
-    slot(Number(r.workspace_id)).background.push({ id: Number(r.id), tool: r.tool, startedAt: r.started_at, bg: r.bg === null ? null : Number(r.bg), limit: r.lim === null ? null : Number(r.lim),
+    slot(Number(r.workspace_id)).background.push({ id: Number(r.id), tool: r.tool, startedAt: r.started_at, finishedAt: r.finished_at, bg: r.bg === null ? null : Number(r.bg), limit: r.lim === null ? null : Number(r.lim),
       ref: r.ref === null ? null : Number(r.ref), ended: r.ended === null ? null : Number(r.ended) });
   }
   const bound = new Map<number, "queued" | "leased">();
-  for (const [ws, live] of await liveBoundCalls(db, rows as WorkspaceRow[])) bound.set(ws, live.some((c) => c.state === "leased") ? "leased" : "queued");
-  return { rows: rows as WorkspaceRow[], calls, bound };
+  const queuedSince = new Map<number, number>();
+  for (const [ws, live] of await liveBoundCalls(db, rows as WorkspaceRow[])) {
+    const leased = live.some((c) => c.state === "leased");
+    bound.set(ws, leased ? "leased" : "queued");
+    if (!leased) queuedSince.set(ws, Math.max(...live.map((c) => c.queuedSince ?? Infinity)));
+  }
+  return { rows: rows as WorkspaceRow[], calls, bound, queuedSince };
+}
+
+/**
+ * Whether workspace `id` is in use now: a bound call leased, or a call other than the launcher's checkpoint running within its
+ * deadline. The launcher's last look before it parks a workspace for its run's wait. 3 statements.
+ */
+export async function workspaceInUse(db: Db, id: number, nowMs: number): Promise<boolean> {
+  const q = queryDb(db);
+  const [row, running] = await db.together(() => Promise.all([
+    q.get(q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "=", id)),
+    q.get(q.k.selectFrom("main.workspace_calls").select("id").where("workspace_id", "=", id).where("state", "=", "running").where("tool", "!=", "checkpoint")
+      .where("deadline_at", ">", new Date(nowMs).toISOString()).limit(1)),
+  ]));
+  if (!row) return false;
+  if (running) return true;
+  const bound = (await liveBoundCalls(db, [{ id: Number(row.id), remote_call_id: row.remote_call_id === null ? null : Number(row.remote_call_id) }])).get(id) ?? [];
+  return bound.some((c) => c.state === "leased");
 }
 
 /**
@@ -166,8 +188,8 @@ export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: W
  * holds the workspace alone) and the read-only siblings beside it (remote_calls.workspace_id). Workspaces with none are absent.
  * 2 statements.
  */
-export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "id" | "remote_call_id">[]): Promise<Map<number, { id: number; state: "queued" | "leased"; alone: boolean }[]>> {
-  const out = new Map<number, { id: number; state: "queued" | "leased"; alone: boolean }[]>();
+export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "id" | "remote_call_id">[]): Promise<Map<number, BoundCall[]>> {
+  const out = new Map<number, BoundCall[]>();
   if (!rows.length) return out;
   const q = queryDb(db);
   const siblings = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "workspace_id"]).where(kx.inList(db, "workspace_id", rows.map((r) => Number(r.id)), "bigint"))
@@ -176,11 +198,12 @@ export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "
   const owner = new Map<number, number>([...siblings.map((c) => [Number(c.id), Number(c.workspace_id)] as const), ...primary]);
   const states = owner.size ? await loadCalls(db, [...owner.keys()]) : new Map();
   for (const [id, ws] of owner) {
-    const s = states.get(id)?.state;
+    const call = states.get(id);
+    const s = call?.state;
     if (s !== "queued" && s !== "leased") continue;
     let l = out.get(ws);
     if (!l) out.set(ws, l = []);
-    l.push({ id, state: s, alone: primary.has(id) });
+    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? call!.queuedSince ?? call!.since : null });
   }
   return out;
 }

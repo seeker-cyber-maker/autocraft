@@ -179,7 +179,7 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "close", word: "close", name: "close", usage: "close [as completed | as not planned | as duplicate of <item>]", aliases: [], entry: null,
     summary: tk("Close the item."),
-    does: tk("Closes the issue or pull request on GitHub as you, with a short comment. The reason is optional: completed, not planned, or the item it duplicates. Nothing more runs."),
+    does: tk("Closes the issue or pull request on GitHub as you, with a short comment. The reason is optional: completed, not planned, or the item it duplicates. The words after close: become the closing comment, under your name. Nothing more runs."),
     back: tk("Never."),
     example: "close as duplicate of #12",
     routerHint: "Closes the issue or pull request on GitHub, optionally as completed, as not planned, or as a duplicate of a named item. People say: close it, close as dupe of #12, we won't do this, this is done. Not backlog (which keeps it open) and not hold.",

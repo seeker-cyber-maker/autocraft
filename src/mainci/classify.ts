@@ -1,5 +1,6 @@
 // State of a default-branch head from its checks, and what a repo's head history says about when it
 // turned red. Pure: no database, no GitHub.
+import { optionalMatcher } from "../core/optional-checks.ts";
 import type { CheckState } from "../github/pr-checks.ts";
 
 export type MainCiState = "green" | "red" | "optional" | "running" | "none";
@@ -9,7 +10,7 @@ export type MainCheck = { name: string; state: CheckState; url: string | null };
 export const GATE = /gate/i;
 
 /**
- * red: a gate check failed (a repo without gate-named checks: any failed check not on the optional list).
+ * red: a gate check failed (a repo without gate-named checks: any failed check the optional list does not match).
  * running: something is pending and nothing blocks. optional: only non-blocking checks failed.
  * green: every check passed or was skipped. none: no checks. `expected`: checks the head will get (AutoCraft CI in a repo whose CI
  * AutoCraft runs); one not posted yet counts as pending, so the head is running, never none or green, until it reports.
@@ -19,7 +20,8 @@ export function classify(given: MainCheck[], optional: string[] = [], expected: 
   if (!checks.length) return "none";
   const failed = checks.filter((c) => c.state === "failure");
   const hasGate = checks.some((c) => GATE.test(c.name));
-  const blocking = hasGate ? failed.filter((c) => GATE.test(c.name)) : failed.filter((c) => !optional.includes(c.name));
+  const isOptional = optionalMatcher(optional);
+  const blocking = hasGate ? failed.filter((c) => GATE.test(c.name)) : failed.filter((c) => !isOptional(c.name));
   if (blocking.length) return "red";
   if (checks.some((c) => c.state === "pending")) return "running";
   return failed.length ? "optional" : "green";

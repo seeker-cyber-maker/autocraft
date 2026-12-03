@@ -3,7 +3,9 @@
 // waiting state has a move of the generator that ends it, and no history ends in a state with no exit. The histories run
 // in child processes, a few seeds each, so a failing seed reproduces on its own: `node test/sim/property.ts <seed>`.
 // PROPERTY_SEEDS (a count, or `a-b`) and PROPERTY_JOBS change the run; PROPERTY_OUT keeps every history's result as JSON lines.
-// The suite runs the first 60 seeds; the switch gate (design 10.2) runs PROPERTY_SEEDS=2000.
+// The suite runs the first 12 seeds, a few CPU-seconds each; PROPERTY_SEEDS=60 is a longer local run, and the switch gate
+// (design 10.2) runs PROPERTY_SEEDS=2000. The histories run on as many processes at once as the suite's CPUs
+// (AUTOCRAFT_TEST_CPUS, set by scripts/test.ts from the CPUs its container is guaranteed), or the CPUs less two.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
@@ -14,9 +16,10 @@ import type { Finding, HistoryResult } from "./sim/property.ts";
 
 const SCRIPT = fileURLToPath(new URL("./sim/property.ts", import.meta.url));
 const CHUNK = 5;
+const CPUS = Math.max(1, Math.min(availableParallelism() - 2, Number(process.env.AUTOCRAFT_TEST_CPUS) || Infinity));
 
 function seedList(): number[] {
-  const spec = process.env.PROPERTY_SEEDS ?? "60";
+  const spec = process.env.PROPERTY_SEEDS ?? "12";
   const m = /^(\d+)-(\d+)$/.exec(spec);
   const [lo, hi] = m ? [Number(m[1]), Number(m[2])] : [1, Number(spec)];
   return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
@@ -53,9 +56,10 @@ function describe(f: Finding): string {
 
 test("random histories through next() and the reducer keep I1–I7 and never end without an exit", { timeout: 3 * 3600_000 }, async () => {
   const seeds = seedList();
-  const jobs = Number(process.env.PROPERTY_JOBS ?? Math.max(1, availableParallelism() - 2));
+  const jobs = Number(process.env.PROPERTY_JOBS ?? CPUS);
   const chunks: number[][] = [];
-  for (let i = 0; i < seeds.length; i += CHUNK) chunks.push(seeds.slice(i, i + CHUNK));
+  const chunk = Math.max(1, Math.min(CHUNK, Math.ceil(seeds.length / jobs)));
+  for (let i = 0; i < seeds.length; i += chunk) chunks.push(seeds.slice(i, i + chunk));
   const results: HistoryResult[] = [];
   await Promise.all(Array.from({ length: Math.min(jobs, chunks.length) }, async () => {
     for (let c = chunks.shift(); c; c = chunks.shift()) results.push(...(await runChunk(c)));
@@ -87,7 +91,7 @@ test("random histories through next() and the reducer keep I1–I7 and never end
 const TRAIN_SEEDS = [1, 6, 8, 20, 34, 36, 49, 51];
 
 test("the merge train keeps its invariants on the histories that once broke them", { timeout: 3600_000 }, async () => {
-  const jobs = Math.max(1, Math.min(TRAIN_SEEDS.length, Number(process.env.PROPERTY_JOBS ?? availableParallelism() - 2)));
+  const jobs = Math.max(1, Math.min(TRAIN_SEEDS.length, Number(process.env.PROPERTY_JOBS ?? CPUS)));
   const results = (await Promise.all(Array.from({ length: jobs }, (_, i) => runChunk(TRAIN_SEEDS.filter((_, j) => j % jobs === i), true)))).flat();
   const findings = results.flatMap((r) => r.findings);
   if (findings.length) console.log(findings.map(describe).join("\n"));

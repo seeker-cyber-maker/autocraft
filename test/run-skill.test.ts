@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
 import { request, type RequestStore } from "../src/commands/request.ts";
 import type { Facts, ItemEvent, ItemRow, Reduced, View } from "../src/item/contract.ts";
-import { runSkillV2 } from "../src/dash/mcp/v2.ts";
-import { skillCommands } from "../src/commands/skill.ts";
+import { runSkillV2, sendCommandV2 } from "../src/dash/mcp/v2.ts";
+import { skillCommands, skillsFor } from "../src/commands/skill.ts";
+import { commandText } from "../src/item/line.ts";
 import type { User } from "../src/dash/types.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
@@ -71,6 +72,61 @@ test("run_skill runs plan and its sequences, the merge approval carried into the
   assert.deepEqual(plan("review and plan and merge"), [{ word: "plan", reviewFirst: true, thenMerge: true }]);
   assert.deepEqual(plan("review and plan", { instructions: "keep the old flag" }), [{ word: "plan", reviewFirst: true, instructions: "keep the old flag" }]);
   assert.deepEqual(plan("plan", { instructions: "keep the old flag", approveMerge: true }), [{ word: "plan", instructions: "keep the old flag", thenMerge: true }]);
+});
+
+test("a dry run of run_skill or command records nothing and shows the line and the commands, in order, that a real send gives", async () => {
+  const words = "merge main first";
+  const real = world();
+  const sent = await runSkillV2(null as never, USER, { items: [ITEM], skill: "fix-up", instructions: words, approveMerge: true }, opts(real));
+  assert.ok(sent.ok);
+  const ran = real.events.find((e) => e.kind === "command");
+  assert.ok(ran && ran.kind === "command" && ran.commands);
+
+  const dry = world();
+  const before = dry.row();
+  const shown = await runSkillV2(null as never, USER, { items: [ITEM], skill: "fix-up", instructions: words, approveMerge: true, dryRun: true }, opts(dry));
+  assert.ok(shown.ok);
+  assert.deepEqual(dry.events, [], "a dry run hands the reducer nothing");
+  assert.equal(dry.row(), before, "the row stays as it was");
+  assert.ok(shown.text.includes(`photocraft#12: ${sent.text}`), shown.text);
+  // Each command's own line, in the order the real send applied them.
+  const at = ran.commands.map((c, i) => shown.text.indexOf(`${i + 1}. ${commandText(c)}`));
+  assert.ok(at.every((x) => x >= 0), shown.text);
+  assert.deepEqual(at, [...at].sort((a, b) => a - b));
+
+  const text = `fix-up and merge: ${words}`;
+  const typedReal = world();
+  const typed = await sendCommandV2(null as never, USER, { items: [ITEM], text }, opts(typedReal));
+  const typedDry = world();
+  const typedShown = await sendCommandV2(null as never, USER, { items: [ITEM], text, dryRun: true }, opts(typedDry));
+  assert.deepEqual(typedDry.events, []);
+  assert.ok(typedReal.events.length > 0);
+  assert.ok(typedShown.includes(`photocraft#12: ${typed}`), typedShown);
+});
+
+test("the skills that fit an item follow its kind, its open parts and whether it is still open", () => {
+  const facts = (kind: "pr" | "issue", o: { state?: string; parts?: number[] } = {}) => ({
+    item: ITEM, kind,
+    row: {
+      ...world().row(), kind, state: o.state ?? "idle",
+      parts: (o.parts ?? []).map((n) => ({ n, title: `part ${n}`, source: "review", blocking: false, state: "listed" })),
+    },
+    question: null, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev", base: "main", defaultBranch: "main" },
+  }) as unknown as Facts;
+  const names = (f: Facts) => skillsFor(f).map((x) => x.entry.name);
+
+  const pr = names(facts("pr", { parts: [1, 2] }));
+  for (const n of ["fix-up", "fix-up and merge", "drop"]) assert.ok(pr.includes(n), `${n} fits a PR with open parts: ${pr.join(", ")}`);
+  for (const n of ["implement", "plan"]) assert.ok(!pr.includes(n), `${n} does not fit a PR`);
+  assert.ok(!names(facts("pr")).includes("drop"), "drop needs open parts");
+
+  const issue = names(facts("issue"));
+  for (const n of ["plan", "implement"]) assert.ok(issue.includes(n), `${n} fits an issue: ${issue.join(", ")}`);
+  for (const n of ["fix-up", "merge"]) assert.ok(!issue.includes(n), `${n} does not fit an issue nobody started`);
+
+  assert.deepEqual(names(facts("pr", { state: "closed" })), ["ask"]);
+  // Every example is arguments its skill takes.
+  for (const x of skillsFor(facts("pr", { parts: [1] }))) assert.ok(skillCommands(x.entry.name, x.example, ITEM.repo).ok, x.entry.name);
 });
 
 test("run_skill on a list of items applies the skill to each, a short reference completed with each item's own repo", async () => {

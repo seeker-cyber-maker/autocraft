@@ -19,6 +19,8 @@ export const NOT_WAITING = /not waiting for approval/i;
 export const NO_PERMISSION = /Resource not accessible by integration|Must have admin rights/i;
 /** Refusals of one run before AutoCraft leaves it to a person. */
 const MAX_RUN_FAILURES = 3;
+/** approveBatchRuns' answer when the only runs still at `action_required` were already approved, or answered 'not waiting', at this head. */
+export const STALE_RUNS_NOTE = "GitHub no longer accepts approval for the runs waiting on the car's PR: a person reruns or approves them on GitHub";
 
 export type { Suite, WaitingRun };
 
@@ -68,6 +70,8 @@ export async function overallsAt(db: Db, prs: readonly { repo: string; number: n
  * code, each reviewed at the head it was batched at (guardBatchRuns). Runs of other events are left alone. A refusal of the
  * identity's permission is stored (RUNS_DENIED), so the batch's note says a person approves them, until the installation's
  * permissions change (clearRunDenials) or other runs wait; a run GitHub refused MAX_RUN_FAILURES times is left to a person too.
+ * Each run is approved at most once per head: one GitHub accepted or answered 'not waiting for approval' for is in `approved`, and
+ * when only such runs still show `action_required` it returns STALE_RUNS_NOTE, which leaves them to a person.
  * The batch pass calls it each time it finds runs waiting at the tip. Returns what it did, for the pass's log.
  */
 export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: { number: number; head: string }[]): Promise<string> {
@@ -82,9 +86,10 @@ export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live:
     runs = ((JSON.parse(r.stdout) as Reply).workflow_runs ?? []).filter((x) => x.head_sha === batch.head && x.head_repository?.full_name !== x.repository?.full_name)
       .map((x) => ({ id: x.id, name: x.name ?? "", event: x.event ?? "" }));
   }
-  const todo = runs.filter((r) => r.event === "pull_request" && (stored.failed[String(r.id)] ?? 0) < MAX_RUN_FAILURES);
+  const todo = runs.filter((r) => r.event === "pull_request" && !stored.approved.includes(r.id) && (stored.failed[String(r.id)] ?? 0) < MAX_RUN_FAILURES);
   if (!todo.length) {
     if (stored.reread) await saveRunResults(db, [{ key, runs, approved: [], failed: stored.failed, approvedNow: false }]);
+    if (runs.some((r) => r.event === "pull_request" && stored.approved.includes(r.id))) return STALE_RUNS_NOTE;
     return runs.length ? "no run AutoCraft may approve" : "no runs wait";
   }
   const g = await guardBatchRuns(db, batch, members, d.live);

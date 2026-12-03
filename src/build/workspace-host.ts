@@ -10,7 +10,7 @@
 import { allocation } from "../agents/call.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  claimHostedCalls, loadHostedCalls, loadHostWork, loadRunningHosted, loadServeLease, releaseServeLeases, renewServeLeases, takeServeLease, type ServeLease, type WorkspaceCallRow,
+  claimHostedCalls, loadHostedCalls, loadHostWork, loadWorkspaces, loadRunningHosted, loadServeLease, releaseServeLeases, renewServeLeases, takeServeLease, type ServeLease, type WorkspaceCallRow,
 } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { assertFence } from "../db/fence.ts";
@@ -212,7 +212,11 @@ export class WorkspaceHost {
     for (const c of calls.keys()) if (open(c)) h.calls.add(c);
     await this.#adoptLeft(id, h);
     const callOfRun = new Map([...calls].flatMap(([c, v]) => (v.runId === null ? [] : [[v.runId, c] as const])));
-    await h.rows.serve(async () => await claimHostedCalls(this.db, id, this.holder), (run) => callOfRun.get(run));
+    // A call the workspace does not name as its own (workspaces.remote_call_id) is a read-only sibling's.
+    await h.rows.serve(async () => await claimHostedCalls(this.db, id, this.holder), (run) => callOfRun.get(run), async (call) => {
+      const own = (await loadWorkspaces(this.db, { ids: [id] })).get(id)?.remote_call_id;
+      return own === null || own === undefined || Number(own) !== call;
+    });
     if (h.calls.size || h.rows.running || h.left.size) {
       h.idleSince = null;
       return;

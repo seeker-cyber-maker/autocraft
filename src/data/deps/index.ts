@@ -353,13 +353,15 @@ export async function openPrsWithGoal(db: Db): Promise<{ item: Key; head: string
 /**
  * The open PRs of tracked repos whose text names a pull request (`#` or a pull link) beside a word that may say it depends on
  * it (`depend`, `needs`, `requires`, `blocked`, `built`, any case), with their text: the PRs whose text links the caller reads
- * (src/deps/text.ts). 1 statement.
+ * (src/deps/text.ts). With `numbers`, only those whose text also has `#n` or `/pull/n` (any case) for one of them: every text
+ * that names such a PR in lower case has it, since lower case makes no `#`, digit or slash, and `pull` only from ASCII letters. 1 statement.
  */
-export async function openPrsNaming(db: Db): Promise<{ item: Key; body: string }[]> {
+export async function openPrsNaming(db: Db, numbers?: readonly number[]): Promise<{ item: Key; body: string }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("items as i").innerJoin("tracked_repos as t", "t.name", "i.repo")
     .select(["i.repo", "i.number", "i.body"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
     .where((eb) => eb.or([eb("i.body", "like", "%#%"), eb("i.body", "like", "%/pull/%")]))
+    .$if(numbers !== undefined, (q) => q.where((eb) => eb.or([...new Set(numbers)].flatMap((n) => [eb("i.body", "like", `%#${n}%`), eb(eb.fn("lower", ["i.body"]), "like", `%/pull/${n}%`)]))))
     .where((eb) => eb.or(["%depend%", "%needs%", "%requires%", "%blocked%", "%built%"].map((w) => eb(eb.fn("lower", ["i.body"]), "like", w)))), { label: "deps.openPrsNaming" });
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, body: r.body ?? "" }));
 }
