@@ -24,6 +24,14 @@ test("three infra failures back off, the fourth is wait infra, and they are not 
   assert.ok(d.type === "backoff" && Date.parse(d.until) - Date.parse(T0) === 5 * 60_000);
 });
 
+test("a call given back by its bound Task Runner is bound again at once and does not count toward wait infra", () => {
+  const givenBack = { end: "infra", layer: "runner", error: "call given back: m's Task Runner can no longer take it (not-ready)" } as const;
+  const t = { ...resetTries("h1", null), infra: 3 };
+  const d = retryRule(t, givenBack, T0);
+  assert.ok(d.type === "backoff" && d.until === T0 && d.infraFailures === t.infra);
+  assert.equal(retryRule(t, { ...givenBack, error: "no user-local helper took the call in time" }, T0).type, "infra");
+});
+
 test("a progress stop goes on once per task; the task's next stop is a failed try", () => {
   const stop = { end: "stopped" as const, limit: "cap" as const, error: "timed out", note: "" };
   assert.equal(retryRule(resetTries("h1", null), stop, T0).type, "continue");

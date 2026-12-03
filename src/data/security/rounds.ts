@@ -51,6 +51,8 @@ export async function markRounds(db: Db, rows: { repo: string; number: number; r
   }
   let changed = 0;
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    changed = 0;
     for (const [shape, group] of shapes) {
       if (!shape) continue;
       changed += await kx.updateFrom(db, "security_fix_rounds", ["repo", "number", "round"], group.map((r) => ({ repo: r.repo, number: r.number, round: r.round, ...(r.set as Record<string, string | number | null>) })), shape.split(","));
@@ -69,6 +71,8 @@ export async function clearRounds(db: Db, keys: FindingKey[]): Promise<{ session
   const ended = nowIso();
   const sessions: string[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    sessions.length = 0;
     for (const chunk of kx.chunks(keys)) {
       const select = q.k.selectFrom("security_fix_rounds as r").leftJoin("security_findings as f", (j) => j.onRef("f.repo", "=", "r.repo").onRef("f.number", "=", "r.number"))
         .select((eb) => ["r.repo", "r.number", eb.fn.coalesce("f.fix_attempts", eb.lit(0)).as("attempt"), "r.round",

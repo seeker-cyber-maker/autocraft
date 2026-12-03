@@ -27,6 +27,9 @@ test("classify: gate failures are red, optional failures are not, pending is run
   assert.equal(classify([c("build", "failure"), c("sonar", "failure")], ["sonar"]), "red");
   assert.equal(classify([c("build", "success"), c("sonarcloud / SonarCloud Scan", "failure")], ["sonarcloud / SonarCloud Scan"]), "optional", "no gate check: only listed checks failed");
   assert.equal(classify([c("build", "success"), c("sonarcloud / SonarCloud Scan", "failure")]), "red", "unlisted");
+  assert.equal(classify([c("build", "success"), c("sonarcloud / Tests 1/4", "failure")], ["sonarcloud / *"]), "optional", "a prefix entry matches the workflow's jobs");
+  assert.equal(classify([c("build", "success"), c("sonar-other", "failure")], ["sonarcloud / *"]), "red", "a name outside the prefix still counts");
+  assert.equal(classify([c("build", "success"), c("sonar", "failure")], ["*"]), "red", "a bare * matches nothing");
 });
 
 test("prNumberOf reads merge commits and squash titles", () => {

@@ -81,6 +81,7 @@ class FakeKube implements KubeApi {
   async createPvc(_ns: string, pvc: object) { const v = structuredClone(pvc) as any; this.pvcs.set(v.metadata.name, v); }
   async deletePvc(_ns: string, name: string) { this.pvcs.delete(name); }
   async canI() { return true; }
+  async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
   async exec(_ns: string, _pod: string, _container: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {
     const chunks: Buffer[] = [];
     const input = opts.stdin ?? Buffer.alloc(0);
@@ -164,8 +165,11 @@ test("a workspace whose repo has a warm version on a node starts warm on that no
   await pass();
   let c = (await getWorkspace(db, cold))!;
   const coldSpec = kube.pods.get(c.pod!)!.spec;
-  assert.ok(!coldSpec.initContainers.some((x: { name: string }) => x.name === WARM_COPY_CONTAINER), "no copy");
-  assert.ok(!coldSpec.volumes.some((v: any) => v.persistentVolumeClaim?.claimName.startsWith("craft-warm-")), "no warm claim");
+  const coldCopy = (coldSpec.initContainers as { name: string; env: { name: string; value: string }[] }[]).find((x) => x.name === WARM_COPY_CONTAINER);
+  assert.ok(coldCopy, "the node's CARGO_HOME is still copied");
+  const coldEnv = Object.fromEntries(coldCopy.env.map((e) => [e.name, e.value]));
+  assert.equal(coldEnv.AUTOCRAFT_WARM_PART, "cargo", "only the crates, not the target");
+  assert.equal(coldEnv.AUTOCRAFT_WARM_SAME_LOCK, undefined, "the target is not reused");
   kube.run(c.pod!, "node-a");
   await pass();
   c = (await getWorkspace(db, cold))!;

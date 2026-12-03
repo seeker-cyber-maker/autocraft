@@ -14,14 +14,15 @@
 // A fresh volume starts warm when a node's status holds the repository's key with the workspace's image and CI env, and (for
 // `pvc`) the base commit's Cargo.lock: the pod mounts that node's warm claim, which pins it there, and `warm-copy` fills the
 // target and CARGO_HOME before the workspace container starts. The checkout arrives later (seeding), so its mtimes are set
-// then (WARM_MTIMES_SH). A resume onto a kept volume never copies again: the target is already there. A workspace's target is
+// then (WARM_MTIMES_SH). When no node's version fits the target, the pod still copies a node's CARGO_HOME, so the seed's
+// dependency fetch downloads only what that version lacks. A resume onto a kept volume never copies again: the target is already there. A workspace's target is
 // always on its volume, whatever the repository's warm target: that only decides whether the workspace starts warm.
 import { createHash } from "node:crypto";
 import { OLD_MTIME_SEC } from "../worker/warm-copy.ts";
 import { gateEnvOf, warmEnvHash } from "./pods.ts";
 import { checkoutsOf, type CheckoutRef } from "../worker/ext-checkouts.ts";
-import { decideWarm, type WarmTarget, type WarmUse } from "./warm-mount.ts";
-import type { ToolchainId } from "../warm/toolchain.ts";
+import { decideCargoWarm, decideWarm, type WarmTarget, type WarmUse } from "./warm-mount.ts";
+import { toolchainRefusal, type ToolchainId } from "../warm/toolchain.ts";
 import type { WarmNode } from "./warm-status.ts";
 
 export const LAYOUT_CI = 2;
@@ -43,10 +44,12 @@ export type WorkspaceWarm = {
   target: WarmTarget;
   /** The volume's size request. */
   storageBytes: number;
-  /** The version the current pod copies; null: it starts cold, or keeps what its volume holds. */
+  /** The version the current pod copies (only its CARGO_HOME when `cargoOnly`); null: it copies nothing. */
   use: WarmUse | null;
   /** Why the target starts cold; null when it starts warm or keeps its volume's. */
   why: string | null;
+  /** The commit of the version whose CARGO_HOME the volume holds, once seeding found the copy done. */
+  crates?: string;
   /** What the item page shows once seeding is done, and when. */
   note?: string; at?: string;
 };
@@ -113,8 +116,11 @@ export const WARM_NODE_MAX_FS_PCT = 85;
 /**
  * The node and version a fresh workspace target starts from, or why it starts cold. Nodes holding the newest version come
  * first, then the one with the fewest workspaces, then the one with the lower disk usage; nodes above WARM_NODE_MAX_FS_PCT are skipped.
+ * When no node's version fits the target, the workspace still copies one version's CARGO_HOME (`cargoOnly`), preferring one
+ * built from the base commit's Cargo.lock, so its dependency fetch downloads only what that version lacks; `why` then says why
+ * the target starts cold.
  */
-export function chooseWarm(c: WarmChoice): { use: WarmUse; why: null } | { use: null; why: string } {
+export function chooseWarm(c: WarmChoice): { use: WarmUse; why: string | null } | { use: null; why: string } {
   if (c.target === "none") return { use: null, why: "the repository has no warm target" };
   const envHash = workspaceEnvHash(c.prepared);
   const holding = c.nodes.filter((n) => (!c.node || n.node === c.node) && (!c.commit || n.commit === c.commit));
@@ -131,7 +137,14 @@ export function chooseWarm(c: WarmChoice): { use: WarmUse; why: null } | { use: 
   }
   if (!nodes.length && holding.length) return { use: null, why: `every node holding ${c.key} has its disk over ${WARM_NODE_MAX_FS_PCT}% full` };
   const where = c.node ? `node ${c.node}` : "no node";
-  return { use: null, why: why ?? `${where} holds a version of ${c.key}${c.commit ? ` at ${c.commit.slice(0, 12)}` : ""}` };
+  why ??= `${where} holds a version of ${c.key}${c.commit ? ` at ${c.commit.slice(0, 12)}` : ""}`;
+  const sameLock = (n: WarmNode) => (c.prepared.cargoLock !== null && n.cargoLock === c.prepared.cargoLock ? 1 : 0);
+  for (const n of [...nodes].sort((a, b) => sameLock(b) - sameLock(a))) {
+    const d = decideCargoWarm({ target: c.target, key: c.key, node: n.node, status: n, checkout: c.checkout });
+    const tc = { image: c.image, rustc: c.toolchain?.rustc ?? null, toolchain: c.toolchain?.toolchain ?? null };
+    if (d.use) return { use: { ...d.use, sameToolchain: toolchainRefusal({ image: n.image, rustc: n.rustc ?? null, toolchain: n.toolchain ?? null }, tc) === null }, why };
+  }
+  return { use: null, why };
 }
 
 /** sha256 of a file's content. */

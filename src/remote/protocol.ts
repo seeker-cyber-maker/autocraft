@@ -67,8 +67,6 @@ export type Claim = {
   tiers: Partial<Record<Tier, string>>;
   /** The highest effort the helper passes to its harness per tier (for Claude the prompt's effort as given, for Codex the reasoning effort its adapter maps to). The server offers a tier only when this meets the tier's minimum effort; a tier without it meets no minimum. */
   efforts?: Partial<Record<Tier, Effort>>;
-  /** Only calls on these repos, within the repos the user picked on the Connect page; absent means any the user may take. */
-  repos?: string[];
   /** A follow-up turn for a session this helper still holds: the server offers follow-ups for these call ids first. */
   sessions?: number[];
   /**

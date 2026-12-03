@@ -88,7 +88,7 @@ for (const pooled of [false, true]) test(`a completed ${pooled ? "pooled " : ""}
   assert.ok(starts.every((s) => s.pooled === pooled && s.pid !== undefined), "both jobs use the selected execution path");
   if (pooled) {
     assert.equal(starts[0]!.pid, starts[1]!.pid, "the same live worker accepts another job after the failed final copy");
-    assert.equal(w.runner.poolWorkers, 1);
+    assert.doesNotThrow(() => process.kill(starts[1]!.pid!, 0), "the reused pool worker remains live after both jobs finish");
   }
   const copied = await w.text(first.id);
   assert.ok(copied.endsWith(tail), `a later pass must store the final partial line; got ${JSON.stringify(copied)}`);

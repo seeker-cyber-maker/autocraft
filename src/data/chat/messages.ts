@@ -58,6 +58,8 @@ async function ensureMainConversations(db: Db, items: readonly { repo: string; n
   const q = queryDb(db);
   const now = new Date().toISOString();
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    out.clear();
     for (const part of kx.batches([...byKey.values()])) {
       await q.run((q.k as any).insertInto("main.chat_conversations").values(part.map((i) => ({
         repo: i.repo, number: i.number, is_main: 1, title: titleOf(q, i.repo, i.number), created_at: i.at ?? now, created_by: i.by,

@@ -15,9 +15,13 @@ export const ENDED_CHANNEL = "build_task_ended";
 type Waiter = (id: number | null) => void;
 const waiters = new Set<Waiter>();
 
-/** Signals that tasks `ids` ended. Called after the write that ended them; inside a transaction the NOTIFY goes out at commit. */
+/**
+ * Signals that tasks `ids` ended. Called after the write that ended them; inside a write transaction it waits for the
+ * commit (Db.afterCommit), so a try that rolls back and runs again wakes nobody.
+ */
 export async function taskEnded(db: Db, ids: readonly number[]): Promise<void> {
   if (!ids.length) return;
+  if (db.inTransaction("write")) return db.afterCommit(() => taskEnded(db, ids));
   // After the current turn, so a waiter that reads the task at once sees the write that ended it.
   setImmediate(() => { for (const id of ids) for (const w of [...waiters]) w(id); });
   for (const id of ids) await db.notify(ENDED_CHANNEL, String(id)).catch(() => { /* this process's waiters woke; another process's wake on the runner's tick */ });

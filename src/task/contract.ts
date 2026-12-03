@@ -52,6 +52,18 @@ export type TaskTrigger = {
   ciAt?: string;
   /** `ci-fix`: the merge batch the PR failed alone in, with its summary (the failure's tail when no check names it). */
   failedBatch?: { id: number; summary: string | null };
+  /**
+   * `ci-fix` of a red merge train car whose log traced no culprit (`needs-car-fix`), on the car's last PR: the triage session works on
+   * the car's `tip` (also `ciAt`), with the car's PRs `prs` (absent on older tasks), judges the failure, and only a clear fix is kept,
+   * on AutoCraft's side, for the PR at its head onto `base`, the commit before its merge in the car (car_fixes), which the car builder
+   * merges in its place. Nothing is pushed to the PR's branch.
+   */
+  carFix?: { car: number; tip: string; base: string; prs?: number[] };
+  /**
+   * `review` post-merge of a PR a merge train car landed with AutoCraft's CI fix of the car: each fix commit with the car tip it
+   * was made on, so the review reads the fix's own diff beside the PR's.
+   */
+  carFixes?: { car: number; tip: string; commit: string }[];
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */
@@ -173,9 +185,10 @@ export type FollowUp = { title: string; body: string };
 
 /**
  * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
- * none reported), candidates it gave, and why it gave none.
+ * none reported), candidates it gave, and why it gave none. `late`: a parallel pass that had not ended when the passes' time
+ * bound ran out; its call was withdrawn and `error` says what it was waiting on.
  */
-export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
+export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string; late?: true };
 /** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
 export type ReviewPasses = {
   variant: string; config: unknown; calls: PassCall[];
@@ -247,6 +260,17 @@ export type TaskResult = {
    * `nothing-to-do` (kept): `commit` is null, the default branch merged cleanly and the batch merges the head as it is.
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
+  /**
+   * `ci-fix` of a merge train car (TaskTrigger.carFix), outcome `pushed` with no pushed head of the PR: the fix commit on the car's
+   * `tip`, on AutoCraft's branch `branch` of `remote` (owner/name) and recorded in car_fixes.
+   */
+  carFix?: { commit: string; tip: string; remote?: string; branch?: string };
+  /**
+   * `ci-fix` of a merge train car (TaskTrigger.carFix): the session's verdict on the failure, which the train acts on (failure.ts):
+   * `fix` (outcome pushed), `flake`, `culprits` (the car's PRs whose own change causes it) or `unclear`. `ran`: the commands it ran in
+   * the workspace to check the failure or the fix, and their outcome; null when it ran none.
+   */
+  carTriage?: CarTriage;
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Review run as a variant other than the production review (src/task/review/variant.ts): its calls with time and cost. */
@@ -318,6 +342,8 @@ export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result
 /** A person-only blocker found during a task. */
 export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
+/** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
+export const GIVEN_BACK = "call given back:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**
@@ -411,9 +437,15 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "too-large" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
   | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
+
+/**
+ * A dependency licence lookup that could not run. `tooLarge`: the change is over the build layer's patch limit, a problem of the
+ * change the session can make smaller (`too-large`), not a failure of the lookup itself.
+ */
+export type LicenceFailure = { failed: string; tooLarge?: true };
 
 /** One gate pass. A refusal names every problem found up to the step that refused. */
 export type GateResult =
@@ -443,7 +475,7 @@ export const GATE_REFUSALS_MAX = 2;
 export type GateInput = {
   task: Task;
   repo: string;
-  /** The head the task started from (the lease) and the commit the session made on it. */
+  /** The head the task started from (the lease), or the default-branch commit an issue's session was seeded at, and the commit the session made on it. */
   base: string;
   commit: string;
   /**
@@ -600,6 +632,17 @@ export type PassContext = {
    * inputs again (the try's and those `place` added), once per try whose passes ran; the record keeps what it found.
    */
   treeChanged(): boolean;
+  /**
+   * What the keyed pass `key` is stuck on, in words, for a pass cut at the passes' time bound: how long its call has waited in
+   * the queue for its Task Runner, or its last workspace tool call and how long that has been open, or how long it has made
+   * no tool call. Null when the key has no call.
+   */
+  stalled(key: string): Promise<string | null>;
+  /**
+   * Withdraws the open calls of the keyed passes `keys` with `reason`, so their turns end (the call fails) and their
+   * workspace calls are refused or killed.
+   */
+  withdraw(keys: readonly string[], reason: string): Promise<void>;
 };
 /** `as` absent: the plan's turns run with the task's own prompt, model and effort. */
 export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
@@ -611,4 +654,7 @@ export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(
 export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
 
 /** The report a session returns (design 3.1). */
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock };
+/** A car triage session's verdict (TaskResult.carTriage). */
+export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
+
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown };

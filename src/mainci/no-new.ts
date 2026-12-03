@@ -8,6 +8,7 @@ import { gh as ghRead } from "../task/review/diff.ts";
 import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type Reading } from "../task/ci-logs.ts";
 import { crashed, failedTargets, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
+import { optionalMatcher } from "../core/optional-checks.ts";
 import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun } from "../data/merge/index.ts";
 import { loadLatestMainHeads, loadMainCiAt, loadMainHeadTimes } from "../data/mirror/index.ts";
 import { logSignals } from "../task/ci-triage.ts";
@@ -93,20 +94,49 @@ export function headFailures(f: CiFailure): HeadFailures {
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
 
+const LABEL = /\s*\([^()]*\)\s*$/;
+const SHARD = /\b\d+\s*\/\s*\d+\b/g;
+
+/**
+ * The job a check name stands for, whatever runner it ran on and however its tests were split: the trailing `(<runner label>)`
+ * dropped and every shard `N/M` made `*`. A repo's default branch and its PRs can run one job on different labels with different
+ * shard counts (`gate / test 4/4 (main-runners)` and `gate / test 3/4 (ubuntu-24.04)` are both `gate / test *`).
+ */
+export function checkFamily(name: string): string {
+  return name.replace(LABEL, "").replace(SHARD, "*").replace(/\s+/g, " ").trim();
+}
+
+/** The runner label of a check name: its trailing parenthesised part, or "" when it has none. */
+export function checkLabel(name: string): string {
+  return /\(([^()]*)\)\s*$/.exec(name)?.[1]?.trim() ?? "";
+}
+
 /** Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer serves one. */
 async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
   const stored = await loadMainFailures(db, repo, sha);
-  if (stored?.state === "read") return { keys: stored.keys };
+  // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
+  const isOptional = optionalMatcher(optional);
+  const late = stored?.state === "read" ? (await failedNamesAt(db, repo, sha)).filter((n) => !isOptional(n) && !(n in stored.keys)) : [];
+  if (stored?.state === "read" && !late.length) return { keys: stored.keys };
   if (stored?.state === "gone") return { why: `main's failure log: ${stored.reason ?? "gone"}`, permanent: true };
   const reading = await readFailure(gh, repo, sha, optional, compareRead(db, repo, sha));
+  if (reading.kind === "unread" && stored?.state === "read") return { keys: stored.keys };
   if (reading.kind === "unread") {
     const why = oneLine(reading.why);
     await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
     return { why: `main's failure log: ${why}`, permanent: reading.permanent };
   }
-  const keys = reading.kind === "failure" ? headFailures(reading.failure) : {};
+  const keys = reading.kind === "failure" ? headFailures(reading.failure) : { ...(stored?.state === "read" ? stored.keys : {}) };
+  // A failed check the read cannot compare stands by its name (it adds no test or location), so it is not read again.
+  for (const n of late) keys[n] ??= NO_RUN;
   await saveMainFailures(db, { repo, headSha: sha, state: "read", keys, reason: null, readAt: at });
   return { keys };
+}
+
+/** The checks the mirror saw failed at default-branch head `sha`. */
+async function failedNamesAt(db: Db, repo: string, sha: string): Promise<string[]> {
+  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+  try { return head ? (JSON.parse(head.failing) as { name?: string }[]).flatMap((f) => (f.name ? [f.name] : [])) : []; } catch { return []; }
 }
 
 /** Stored failures of a head that stays unread this long count as new (design 4.3). */
@@ -198,8 +228,8 @@ export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () 
 export const headReadKey = (repo: string, head: string): string => `${repo}@${head}`;
 
 /**
- * `byName`: a failing check whose log names nothing to compare counts as the default branch's where the same check failed there
- * by name: at the CI's base, a head its run's merge commit may hold, or the current head. Only readings that make an item wait
+ * `byName`: a failing check whose log names nothing to compare counts as the default branch's where the same job (checkFamily)
+ * failed there by name: at the CI's base, a head its run's merge commit may hold, or the current head. Only readings that make an item wait
  * for the default branch or update from it use this (src/item/facts.ts fromDefault); the reading a merge takes never does.
  */
 export type CompareOptions = HeadReadsInTx & { byName?: boolean };
@@ -347,8 +377,10 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   const sets = new Map<string, Promise<Set<string> | "unknown" | "late">>();
   const setOf = (sha: string): Promise<Set<string> | "unknown" | "late"> =>
     sets.get(sha) ?? sets.set(sha, setAt(db, repo, sha, now).then((x) => (typeof x === "string" ? x : new Set([...x].map(bare))))).get(sha)!;
+  // By job (checkFamily), so the same job on the default branch's runner label or shard split counts as the same check.
   const names = new Map<string, Promise<Set<string>>>();
-  const namesOf = (sha: string): Promise<Set<string>> => names.get(sha) ?? names.set(sha, checksRedAt(db, repo, sha)).get(sha)!;
+  const namesOf = (sha: string): Promise<Set<string>> =>
+    names.get(sha) ?? names.set(sha, checksRedAt(db, repo, sha).then((s) => new Set([...s].map(checkFamily)))).get(sha)!;
   const stored = new Map<string, Promise<Awaited<ReturnType<typeof loadMainFailures>>>>();
   /** Whether the default branch's head `sha` stopped the entry's check at its step; true for an entry of any other check. */
   const sameStop = async (sha: string, stop: Stop | undefined): Promise<boolean> => {
@@ -361,7 +393,7 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
     if (name) {
       const shas = [...new Set([...(run ? basesOfRun(heads, run) : []), at.base, current?.head_sha].filter((s): s is string => !!s))];
       let any = false;
-      for (const sha of shas) if ((await namesOf(sha)).has(name) && (await sameStop(sha, stop))) any = true;
+      for (const sha of shas) if ((await namesOf(sha)).has(checkFamily(name)) && (await sameStop(sha, stop))) any = true;
       if (!any) outside = true;
       continue;
     }

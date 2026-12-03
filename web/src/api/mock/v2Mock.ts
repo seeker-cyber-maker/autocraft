@@ -212,8 +212,8 @@ function queueMock(): QueueResponse {
       wait: { kind: "green" }, waitText: "green; it lands next", feed: [ev(-28, "opened"), ev(-25, "ci-started")] },
     { ...base(42, 2, "running", [918, 920], -12, -9), checks: [chk("AutoCraft CI", "running", -9, null, "required", "/ci/48/log"), chk("CodeQL", "passed", -9, -2), chk("Analyze", "passed", -9, -3), chk("Docs", "skipped", -9, -8), chk("Lockfile", "pending", null, null, "optional")],
       wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })] },
-    { ...base(43, 3, "culprit", [923, 925], -50, -46), failedJob: "test (ubuntu)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
-      wait: { kind: "culprit", job: "test (ubuntu)" }, waitText: "test (ubuntu) failed; finding which PR caused it", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "test (ubuntu)" }), ev(-29, "rerun"), ev(-20, "ejected", { number: 897, text: "its car failed the same test without it passing" })] },
+    { ...base(43, 3, "fixing", [923, 925], -50, -46), failedJob: "docs (scorecard)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
+      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })] },
     { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")] },
   ];
   return { repos: [
@@ -247,6 +247,8 @@ function mockHeadline(days: number): HeadlineResponse {
   return { now: new Date().toISOString(), days, from: new Date(start).toISOString(), perDay, merged: ours + perDay.reduce((a, d) => a + d.others, 0), mergedOurs: ours, reviewed: 14 * days, implemented: 3 * days, backlog: 25_308, backlogChange: days === 7 ? -38 : 21 };
 }
 
+const MOCK_STEPS = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
+
 function mockCost(days: number): CostResponse {
   const DAY = 86_400_000;
   const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
@@ -257,18 +259,22 @@ function mockCost(days: number): CostResponse {
       m.calls += calls;
       return { model: m.model, usd: Math.round(calls * m.usd * 100) / 100, calls };
     });
-    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd: models.reduce((a, m) => a + m.usd, 0), calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd) };
+    const usd = models.reduce((a, m) => a + m.usd, 0);
+    // That day's spend spread over the steps, with some wobble so the stack changes from day to day.
+    const weights = MOCK_STEPS.map(([, , f], k) => f * wobble(i, k + 4));
+    const w = weights.reduce((a, x) => a + x, 0);
+    const steps = MOCK_STEPS.map(([step], k) => ({ step: step as string, usd: Math.round((usd * weights[k]!) / w * 100) / 100 })).filter((x) => x.usd > 0).sort((a, b) => b.usd - a.usd);
+    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd, calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd), steps };
   });
   const models = perModel.map((m) => ({ model: m.model, ...spend(m.calls, m.usd, m.tok, m.model === "jev-1" ? 12 : 0) }));
   const sum = (rows: SpendTotals[]): SpendTotals => rows.reduce((a, r) => ({ calls: a.calls + r.calls, input: a.input + r.input, output: a.output + r.output, cacheRead: a.cacheRead + r.cacheRead, cacheWrite: a.cacheWrite + r.cacheWrite, usd: a.usd + r.usd, unpriced: a.unpriced + r.unpriced }), { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpriced: 0 });
   const total = sum(models);
   const share = (f: number): SpendTotals => ({ calls: Math.round(total.calls * f), input: Math.round(total.input * f), output: Math.round(total.output * f), cacheRead: Math.round(total.cacheRead * f), cacheWrite: Math.round(total.cacheWrite * f), usd: Math.round(total.usd * f * 100) / 100, unpriced: 0 });
-  const steps = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
   const repos = [["photocraft", 0.46], ["designcraft", 0.22], ["craft-libs", 0.17], ["wordcraft", 0.1], [null, 0.05]] as const;
   return {
     now: new Date().toISOString(), days, from: new Date(start).toISOString(), total, perDay,
     models: models.sort((a, b) => b.usd - a.usd),
-    steps: steps.map(([step, title, f]) => ({ step, title, ...share(f) })),
+    steps: MOCK_STEPS.map(([step, title, f]) => ({ step, title, ...share(f) })),
     repos: repos.map(([repo, f]) => ({ repo, ...share(f) })),
   };
 }

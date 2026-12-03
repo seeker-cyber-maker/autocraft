@@ -23,8 +23,11 @@ export const PREPARE_MS = scaled(PREPARE_MAX_S * 1000);
 /** Ended calls are kept this long, then deleted. */
 export const KEEP_MS = 24 * 3600_000;
 export const LEASE_PREFIX = "aclease_";
-/** How long claims reuse the queued calls before reading them again. */
-export const QUEUE_CACHE_MS = 2_000;
+/**
+ * How long claims reuse the queued calls before reading them again. A caller's `seen_at` stamp does not change the cache's signature,
+ * so this must stay well under CALLER_STALE_MS, under the time scale too, or a claim passes over a call whose caller still waits.
+ */
+export const QUEUE_CACHE_MS = scaled(2_000);
 /** Prompt id prefixes of calls a person waits for, which run on the interactive lane; each is withdrawn after a few seconds without a taker. */
 export const INTERACTIVE_PROMPTS: readonly string[] = ["discord.", "interactive."];
 /**
@@ -104,10 +107,11 @@ export const DECLARED_CALLS_MAX = 64;
 
 /**
  * A write under the `calls` domains `locks`. Inside an open write transaction it joins as an undeclared write does: the outer
- * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way.
+ * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way; a serializable
+ * one takes the domains as it joins (WriteOptions.joinAny), for the counts read under them (a login's picks).
  */
 export async function callsWrite<T>(db: Db, locks: readonly string[], fn: () => Promise<T>): Promise<T> {
-  return db.inTransaction("write") || !locks.length ? await db.write(fn) : await db.write(fn, { locks });
+  return !locks.length ? await db.write(fn) : await db.write(fn, { locks, joinAny: true });
 }
 
 export const sha256hex = (s: string): string => createHash("sha256").update(s).digest("hex");
@@ -215,6 +219,12 @@ export function queuedMsAfter(db: Db, eb: Eb, now: number): Expression<number> {
  * took it over. The job awaiting such a call skips the item without a failure and asks no model again (src/remote/calls.ts awaitCall).
  */
 export const ITEM_WITHDRAWN_PREFIX = "withdrawn for the item: ";
+
+/**
+ * Starts the error of a follow-up turn withdrawn on purpose because the Task Runner that held its session can no longer take it:
+ * no failure, its caller asks the turn again as a fresh session (src/remote/calls.ts awaitCall gives it as `unclaimed`).
+ */
+export const SESSION_FALLBACK_PREFIX = "withdrawn for a fresh session: ";
 
 /** Starts the error of a call that ended because the model's safety filter declined it. */
 export const REFUSED_PREFIX = "refused by the model's safety filter";

@@ -135,3 +135,17 @@ export function sweepMarkOf(value: string | null | undefined): SweepMark | null 
 export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
   await saveLaneState(db, [{ kind: "mark", step: CORE_SWEEP_MARK, value: JSON.stringify(mark) }]);
 }
+
+/**
+ * How far a sweep job got (src/item/sweep.ts SweepCursor, as JSON): one lane_state cursor row that names its job, so a sweep a
+ * runner restart interrupted goes on where it stopped and a new sweep job starts from the first item.
+ */
+export async function loadSweepCursor(db: Db, jobId: number): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("lane_state").select(["value", "job_id"]).where("kind", "=", "cursor").where("step", "=", CORE_SWEEP_MARK).where("repo", "=", ""));
+  return r && Number(r.job_id) === jobId ? r.value : null;
+}
+
+export async function saveSweepCursor(db: Db, jobId: number, value: string): Promise<void> {
+  await saveLaneState(db, [{ kind: "cursor", step: CORE_SWEEP_MARK, value, job_id: jobId }]);
+}

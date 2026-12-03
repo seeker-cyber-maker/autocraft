@@ -27,6 +27,7 @@ import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./worksp
 import { isToolName, SESSION_IMAGES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
 import { SESSION_LIMITS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { capJson, createWorkspace, endWorkspace, getWorkspace, LIVE_STATES, type WorkspaceRow } from "./workspaces.ts";
+import { section } from "../loop-sections.ts";
 
 export const OWNER_PREFIX = "agent:";
 export const ownerOf = (login: string): string => `${OWNER_PREFIX}${login}`;
@@ -607,7 +608,7 @@ export function startAgentWorkspaces(db: Db, signal: AbortSignal, log: (line: st
     }
     while (!signal.aborted) {
       try {
-        await server.serve();
+        await section("agent-workspaces", () => server.serve());
       } catch (e) {
         log(`agent workspaces: ${(e as Error).stack ?? e}`);
       }

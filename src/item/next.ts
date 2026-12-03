@@ -339,6 +339,21 @@ export function nextPr(f: PrFacts): Next {
   const forkUnrun = resolved && f.github.fork && !ci.build && ci.total === 0 && (ci.state === "pending" || ci.state === "unreported");
   const own = forkUnrun ? null : ownCi(f, ownSide);
   if (own) return own;
+  // 18c. The PR's car failed with no culprit in its log, and the train asked its triage on this PR (MergeFacts.carFix): a ci-fix of
+  // the car's tip that judges the failure, and whose clear fix is kept on AutoCraft's side for this head onto the commit before its
+  // merge in the car, which the rebuilt car merges in its place. Nothing is pushed to the branch, so the approval and the accepted
+  // head stay. Once a ci-fix of the car was started, the PR waits in the merge queue again and the train acts on its verdict.
+  const carFix = f.merge.carFix;
+  if (carFix && f.merge.batch?.id === carFix.car) {
+    const held = reviewHold(f);
+    if (held) return held;
+    const checks = [...new Set(carFix.failing.flatMap((t) => (t.check ? [t.check] : [])))];
+    const trigger: TaskTrigger = {
+      failingChecks: checks, failingTests: carFix.failing.map((t) => t.id), ciAt: carFix.tip,
+      carFix: { car: carFix.car, tip: carFix.tip, base: carFix.base, ...(carFix.prs ? { prs: carFix.prs } : {}) },
+    };
+    return start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} failed with no pull request named in its log: a model triages the failure on the car`);
+  }
   // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
   // to fix, with its merge approval kept. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's
   // yes on its failed-twice question, sets the ejection aside (reduce.ts); and after a ci-fix, the default branch moved past the
@@ -382,7 +397,7 @@ export function nextPr(f: PrFacts): Next {
   }
   if (f.merge.humanRule) {
     // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).
-    const again: Command[] = f.merge.humanRule === "human-review" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
+    const again: Command[] = f.merge.humanRule === "human-review" || f.merge.humanRule === "repin-failed" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
     return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), again), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
   }
   const paused = f.paused.merge;
@@ -650,7 +665,7 @@ function layersOf(kind: TaskKind): InfraLayer[] {
 export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness" {
   const f = facts;
   const id = "id" in task ? task.id : task.taskId;
-  const key = triesKey({ kind: task.kind, id });
+  const key = triesKey({ kind: task.kind, id, trigger: task.trigger });
   const tries: Tries | undefined = key ? f.tries[key] : undefined;
   // paused: the switches and the surge breaker pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
@@ -813,6 +828,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
+        // Until a yes (reduce.ts answer) or a new head.
+        case "repin-failed": return f.merge.humanRule === "repin-failed";
         // A new head withdraws it (the check above).
         case "protected-file": return true;
         // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
@@ -991,7 +1008,7 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null;
+    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
     case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
@@ -1172,6 +1189,10 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
 }
 
 function humanRuleText(rule: CannotRule, reason: string | undefined): string {
+  if (rule === "repin-failed") {
+    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The merge train could not repin this PR's dependency pins with the rest of its car";
+    return `${what}. That repin failed twice, so the PR left its car. Repin the PR yourself, or a yes tries again.`;
+  }
   // `human-review` is any refusal only a person can clear; the review wording only where the reason is a required review.
   if (rule === "human-review" && (!reason || /\breview/i.test(reason))) return "The repo requires a review by a person. Review it on GitHub; AutoCraft merges when it is approved.";
   return `GitHub refuses the merge for a rule only a person can satisfy${reason ? `: ${reason}` : ""}.`;
@@ -1188,9 +1209,10 @@ function workTries(t: Tries | undefined): number {
  */
 function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskTrigger, why: string): Next {
   const head = headOf(f);
-  const key = triesKey({ kind });
+  const key = triesKey({ kind, trigger });
   const t = key ? f.tries[key] : undefined;
-  if (t && workTries(t) >= WORK_TRIES_MAX) {
+  // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts).
+  if (t && key !== "ci-fix:car" && workTries(t) >= WORK_TRIES_MAX) {
     const own = (t.own ?? 0) >= workTries(t);
     return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0, undefined, own), why: `${why}; two tries failed at this head` };
   }

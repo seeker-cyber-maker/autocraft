@@ -56,11 +56,38 @@ export type { Cand };
 export { CALLER_GONE_MS, LEASE_IDLE_MS, LEASE_MARGIN_MS, QUEUE_CACHE_MS, REFUSED_PREFIX } from "../data/runners/index.ts";
 /**
  * How long a follow-up turn waits for the helper that holds its session before the caller falls back to a fresh call, while
- * that login runs no live lease. While it does (the helper is busy, and its fast lane takes the turn as soon as it is free),
- * the turn waits up to STICKY_CAP_MS.
+ * that helper runs no live lease and reported no status lately (runners.loadCallPolls parentLive). While it does (the helper is
+ * busy or between calls, and takes the turn as soon as it can), the turn waits up to STICKY_CAP_MS, or with `stickyCap: false`
+ * as long as any call (awaitCall). A claim of that helper whose session list leaves the parent out withdraws the turn at once
+ * (withdrawLostSessions).
  */
 export const STICKY_MS = LEASE_IDLE_MS;
 export const STICKY_CAP_MS = scaled(15 * 60_000);
+/** How long a Task Runner keeps a harness session after its call ended: worker/autocraft.mjs SESSION_TTL_MS, copied here. */
+export const HELPER_SESSION_TTL_MS = 3 * 3600_000;
+/** A resume is not queued when its parent ended this close to HELPER_SESSION_TTL_MS: it may wait in the queue that long. */
+const RESUME_TTL_MARGIN_MS = 15 * 60_000;
+/**
+ * A claim's session list (Claim.sessions) is read before the claim is sent: a parent that ended less than this before the claim
+ * arrived may be missing from it although the runner holds its session, so its follow-up is never withdrawn for that.
+ */
+const CLAIM_SESSIONS_MARGIN_MS = 60_000;
+
+/**
+ * Why a follow-up turn on the session of `parent` (runners.loadSessionParents) should not be queued for `login`'s Task Runner, which
+ * could never take it, so the turn starts a fresh session at once; null when it may be. Its parent must have ended done with a harness
+ * session, on a runner of `login` whose credential still lives, and recently enough that the runner still keeps the session
+ * (HELPER_SESSION_TTL_MS). Pure.
+ */
+export function resumeRefusal(parent: runners.SessionParent | undefined, login: string, nowMs: number): string | null {
+  if (!parent) return "its call is gone";
+  if (parent.state !== "done") return `call ${parent.id} did not end with a reply`;
+  if (parent.sessionId === null) return `call ${parent.id} kept no harness session`;
+  if (parent.userLogin === null || !sameLogin(parent.userLogin, login)) return `call ${parent.id} ran on another login's Task Runner than ${login}`;
+  if (parent.tokenId === null || !parent.tokenLive) return `the Task Runner credential that ran call ${parent.id} was removed or expired`;
+  if (parent.endedAt === null || nowMs - parent.endedAt > HELPER_SESSION_TTL_MS - RESUME_TTL_MARGIN_MS) return `call ${parent.id} ended too long ago for its Task Runner to keep the session`;
+  return null;
+}
 /** Seconds a helper waits before claiming again when nothing could be taken. */
 export const CLAIM_RETRY_S = scaledS(15);
 /** The oldest helper version that may run a lease. */
@@ -217,7 +244,6 @@ export function parseClaim(raw: unknown): Claim {
     if (!c.efforts || typeof c.efforts !== "object" || Array.isArray(c.efforts) || !Object.entries(c.efforts).every(([t, e]) => isTier(t) && isEffort(e))) throw new HttpError(400, "efforts must map a tier to an effort of the ladder low, medium, high, xhigh, max");
     efforts = c.efforts as Claim["efforts"];
   }
-  if (c.repos !== undefined && (!Array.isArray(c.repos) || c.repos.length > 500 || !c.repos.every((x) => short(x, 100)))) throw new HttpError(400, "repos must be a list of repo names");
   if (c.sessions !== undefined && (!Array.isArray(c.sessions) || c.sessions.length > 500 || !c.sessions.every((x) => Number.isInteger(x)))) throw new HttpError(400, "sessions must be a list of call ids");
   if (c.root !== undefined && (typeof c.root !== "string" || !validRoot(c.root))) throw new HttpError(400, "root must be an absolute path of plain characters (letters, digits, . _ + @ -) without . or .. components");
   if (typeof c.requestId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(c.requestId)) throw new HttpError(400, "requestId must be 8 to 64 letters, digits, - or _");
@@ -230,7 +256,7 @@ export function parseClaim(raw: unknown): Claim {
   // Protocol 3 helpers know no wait; a field they might send is not read.
   const wait = protocol >= 4 ? c.wait : undefined;
   if (wait !== undefined && (!Number.isInteger(wait) || (wait as number) < 0 || (wait as number) > 30)) throw new HttpError(400, "wait must be whole seconds from 0 to 30");
-  return { requestId: c.requestId, ...(c.fastLane === true && { fastLane: true }), ...(c.ownLane === true && { ownLane: true }), ...(c.withOwnLane === true && { withOwnLane: true }), ...(c.interactiveLane === true && { interactiveLane: true }), ...(wait !== undefined && { wait: wait as number }), protocol, helperVersion: c.helperVersion, harness: c.harness as HarnessId, harnessVersion: c.harnessVersion, tiers, ...(efforts && { efforts }), ...(c.repos !== undefined && { repos: c.repos as string[] }), ...(c.sessions !== undefined && { sessions: c.sessions as number[] }), ...(c.root !== undefined && { root: c.root as string }), ...(c.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: c.maxTimeoutSeconds as number }) };
+  return { requestId: c.requestId, ...(c.fastLane === true && { fastLane: true }), ...(c.ownLane === true && { ownLane: true }), ...(c.withOwnLane === true && { withOwnLane: true }), ...(c.interactiveLane === true && { interactiveLane: true }), ...(wait !== undefined && { wait: wait as number }), protocol, helperVersion: c.helperVersion, harness: c.harness as HarnessId, harnessVersion: c.harnessVersion, tiers, ...(efforts && { efforts }), ...(c.sessions !== undefined && { sessions: c.sessions as number[] }), ...(c.root !== undefined && { root: c.root as string }), ...(c.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: c.maxTimeoutSeconds as number }) };
 }
 
 /** Whether dotted version `v` is older than `min` (numeric parts compared in order; a part that is not a number counts as 0). */
@@ -391,7 +417,7 @@ export async function claimableCalls(db: Db, caller: Caller, opts: { tiers?: rea
   const w = claimView(x, nowMs);
   const can = memoWrite(canWrite);
   let n = 0;
-  for (const r of claimOrder(w.q, orderReadsOf(w.view, caller.login), caller, tiers, claimReposOf(set.repos, undefined), [], nowMs)) if (await mayTake(caller, r, can)) n++;
+  for (const r of claimOrder(w.q, orderReadsOf(w.view, caller.login), caller, tiers, claimReposOf(set.repos), [], nowMs)) if (await mayTake(caller, r, can)) n++;
   return n;
 }
 
@@ -414,8 +440,9 @@ const claimReplies = new Map<string, { at: number; reply: Promise<ClaimReply>; t
  * Gives the caller the first queued call it may take (claimOrder), filtered by eligibility. `canWrite` reads the caller's live
  * write permission on a repo. The reply carries the user's reserve either way. A claim repeated with the same request id
  * gets the first one's reply. While the runner's leases are at its "Max calls at once" (max-calls.ts), only a follow-up
- * of its own sessions is leased, one past the limit at most, so a session can finish; otherwise the reply says why.
- * With `hold`, a protocol 4 claim that finds nothing and has no reason to give waits for a call up to its `wait` (claim-wait.ts).
+ * of its own sessions is leased, one past the limit at most, so a session can finish; otherwise the reply says why. A follow-up
+ * of a session the helper's whole session list leaves out is withdrawn for a fresh session (withdrawLostSessions). With `hold`,
+ * a protocol 4 claim that finds nothing and has no reason to give waits for a call up to its `wait` (claim-wait.ts).
  */
 export function claimCall(db: Db, caller: Caller, claim: Claim, canWrite: (repo: string) => Promise<boolean>, nowMs: number = Date.now(), hold?: Hold, o: ClaimOptions = {}): Promise<ClaimReply> {
   void o;
@@ -520,6 +547,9 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     floors = x.floors;
     const w = claimView(x, now);
     await noteLoginRoom(db, caller, claim, w.view, nowMs, now);
+    // The first try's session list is the helper's whole one only without a path root (a macOS claim lists one slot's) and outside
+    // the interactive lane.
+    if (now === nowMs && claim.sessions !== undefined && claim.root === undefined && !lane) await withdrawLostSessions(db, caller, claim.sessions, w.q.followUps, nowMs);
     const reads = orderReadsOf(w.view, login);
     const cooled = f.cooled;
     // A cool-off holds back every call but those for work the user started or approved (started.ts), which a slot or the fast
@@ -534,7 +564,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     if (!tiers.size && cooled) return coolReply(cooled);
     if (!tiers.size) throw new HttpError(400, `no tier of the claim has an accepted model at the minimum effort; accepted: ${(Object.keys(x.accepted) as Tier[]).map((t) => `${t} ${x.accepted[t].join("/")}${x.floors[t] ? ` at effort ${x.floors[t]} or higher` : ""}`).join(", ")}`);
     const can = memoWrite(canWrite);
-    repos = claimReposOf(set.repos, claim.repos);
+    repos = claimReposOf(set.repos);
     const max = f.maxCalls;
     // An interactive-lane claim is bounded by the user's Interactive slots alone; Max calls at once and the pipeline slots do not apply to it.
     if (lane && !slots) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "your Interactive slots are 0 (Connect page, My settings)", reserve: set.reserve };
@@ -585,11 +615,11 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   };
   return {
     attempt,
-    // An idle helper, with what it takes (the user's picks narrowed by the helper's list). The fast lane and the own lane say
+    // An idle helper, with the tiers it takes. The fast lane and the own lane say
     // nothing about the helper's other slots.
     // A claim that left calls for want of login room is no idle helper's (its renewal is recorded by noteLoginRoom).
     idle: async (now) => {
-      if (!tooLong && !fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers], repos: repos ? [...repos] : null });
+      if (!tooLong && !fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers] });
     },
     empty: async (now, held) => ({ lease: null, retryAfter: held ? scaledS(1) : CLAIM_RETRY_S, reserve: last?.at === now ? last.reserve : settingsOf(await runners.loadRunnerSnapshot(db, now), login).reserve,
       ...(!tooLong && oldHelper && { reason: `${oldHelper} queued workspace call${oldHelper === 1 ? "" : "s"} need a helper of ${WORKSPACE_HELPER} or newer, this one is ${claim.helperVersion}: update the Task Runner` }),
@@ -616,6 +646,25 @@ async function noteLoginRoom(db: Db, caller: Caller, claim: Claim, v: RemoteView
   if (at === null ? was === null : was !== null && Math.abs(was - at) < RENEWAL_SAME_MS) return;
   await runners.markLoginRenewal(db, caller.tokenId, at);
   if ((was !== null && was > now) !== (at !== null)) await runnerChanged(db, caller.login);
+}
+
+/**
+ * Withdraws, as a fallback to a fresh session (SESSION_FALLBACK_PREFIX), the queued follow-ups the claiming helper would hold the
+ * session of but whose parent its whole session list (`sessionIds`, Claim.sessions) leaves out: the helper dropped the session
+ * (HELPER_SESSION_TTL_MS, a cleared cache) and can never take them. Only follow-ups queued before the claim arrived at `nowMs`,
+ * whose parent ran on the caller's own credential and ended at least CLAIM_SESSIONS_MARGIN_MS before; the parents are read only
+ * when such a follow-up is queued.
+ */
+async function withdrawLostSessions(db: Db, caller: Caller, sessionIds: readonly number[], followUps: readonly Cand[], nowMs: number): Promise<void> {
+  const held = new Set(sessionIds);
+  const missing = followUps.filter((r) => r.parent_id !== null && !held.has(r.parent_id) && sameLogin(r.sticky_login, caller.login) && r.seen_at >= nowMs - CALLER_STALE_MS && r.since < nowMs);
+  if (!missing.length) return;
+  const parents = await runners.loadSessionParents(db, [...new Set(missing.map((r) => r.parent_id!))], nowMs);
+  const lost = missing.filter((r) => {
+    const p = parents.get(r.parent_id!);
+    return p !== undefined && p.tokenId === caller.tokenId && p.endedAt !== null && p.endedAt <= nowMs - CLAIM_SESSIONS_MARGIN_MS;
+  });
+  if (lost.length) await runners.withdrawCalls(db, lost.map((r) => ({ id: r.id, reason: `${runners.SESSION_FALLBACK_PREFIX}the Task Runner no longer holds the session of call ${r.parent_id}` })), { states: ["queued"], now: nowMs });
 }
 
 /** Two renewal times this close are one renewal: a later claim of the same login names its room a little differently. */
@@ -910,8 +959,11 @@ export type Outcome =
   | { state: "done"; text: string; usage: Usage; byModel: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }> | null; costUsd: number | null; turns: number | null; sessionId: string | null; runId: number | null }
   /** `stop`: the run ended at a progress limit (Submit.limit) or, for an item session's turn, at a turn or login cut, with the model's last text. */
   | { state: "failed"; error: string; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | null; runId: number | null; stop?: CallStop }
-  /** A follow-up turn that the session's helper did not take in time (STICKY_MS, STICKY_CAP_MS); it was withdrawn. */
-  | { state: "unclaimed" };
+  /**
+   * A follow-up turn that the session's helper did not take in time (STICKY_MS, STICKY_CAP_MS) or can no longer take
+   * (withdrawLostSessions): it was withdrawn as a fallback (SESSION_FALLBACK_PREFIX), and `why` says why.
+   */
+  | { state: "unclaimed"; why: string };
 
 /** What an await serves while its call is leased: the tool calls of its workspace. */
 type Held = { workspaceId: number | null };
@@ -1060,7 +1112,9 @@ const pollerOf = (db: Db): CallPoller => {
  * Waits for the call's result. The process's poller reads every waiting call together every allocation.pollMs (CallPoller)
  * and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
  * thrown), after `maxWaitMs` in the queue (WaitLimitError), and, for a follow-up, after STICKY_MS while its session's helper
- * runs no live lease, else after STICKY_CAP_MS. A call the dashboard withdrew because no Task Runner could take it
+ * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false; such a follow-up, and
+ * one a claim withdrew because its helper no longer holds the session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with
+ * why. A call the dashboard withdrew because no Task Runner could take it
  * (takers.ts) throws a NoTakerError and counts as a skipped item (skipItem), so the planner runs the step again. A call withdrawn
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
@@ -1082,8 +1136,16 @@ export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Pr
 
 type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
-  /** Asked on each poll while the call is queued: a reason withdraws it and throws a GivenBackError (its bound runner can no longer take it). */
-  giveBack?: (nowMs: number) => Promise<string | null>;
+  /**
+   * Asked on each poll while the call is queued: a reason withdraws it, tells `gaveBack` the withdrawn call's id, and throws a
+   * GivenBackError (its bound runner can no longer take it).
+   */
+  giveBack?: ((nowMs: number) => Promise<string | null>) & { gaveBack?: (callId: number, nowMs: number) => Promise<void> };
+  /**
+   * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
+   * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long). Default true.
+   */
+  stickyCap?: boolean;
   /**
    * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
    * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none), and with `leased` on each poll while a Task Runner runs
@@ -1101,7 +1163,8 @@ const parseJson = (v: string | null): unknown => {
  * One look at a call its caller does not wait on in place (the caller records the call's id and comes back on its own passes):
  * `waiting` while it is queued or leased, else its end as awaitCall gives it. Each look stamps the caller's `seen_at` first, so a call
  * looked at at least every CALLER_STALE_MS stays queued; a lost lease is ended in the same look. A done call's reply is taken (handed
- * out once). Every failed end comes back as `failed` with its error, no taker and a withdrawn item included.
+ * out once). Every failed end comes back as `failed` with its error, no taker and a withdrawn item included; a follow-up withdrawn
+ * for a fresh session comes back `unclaimed`, as from awaitCall.
  */
 export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): Promise<Outcome | { state: "waiting" }> {
   await runners.markCallersSeen(db, [id], nowMs);
@@ -1115,6 +1178,7 @@ export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): 
     const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
     return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };
   }
+  if (r.error?.startsWith(runners.SESSION_FALLBACK_PREFIX)) return { state: "unclaimed", why: r.error.slice(runners.SESSION_FALLBACK_PREFIX.length) };
   return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId };
 }
 
@@ -1145,6 +1209,7 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
       log(`  call ${id} ${r.error}`);
       throw new ItemWithdrawnError(r.error);
     }
+    if (r.state === "failed" && r.error?.startsWith(runners.SESSION_FALLBACK_PREFIX)) return { state: "unclaimed", why: r.error.slice(runners.SESSION_FALLBACK_PREFIX.length) };
     if (r.state === "failed") {
       const stop = r.stop ? parseJson(r.stop) as CallStop : null;
       return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId, ...(stop?.limit && { stop }) };
@@ -1158,13 +1223,18 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
       }
       if (queued) {
         const waited = nowMs - (queued.queuedSince ?? queued.since);
-        if (queued.parentId !== null && (waited >= STICKY_CAP_MS || (waited >= STICKY_MS && !poll.parentLive))) {
-          if (await withdrawCall(db, id, "the helper holding the session did not take the follow-up", ["queued"])) return { state: "unclaimed" };
+        if (queued.parentId !== null && ((opts.stickyCap !== false && waited >= STICKY_CAP_MS) || (waited >= STICKY_MS && !poll.parentLive))) {
+          const why = poll.parentLive ? `the Task Runner holding the session did not take the follow-up in ${Math.round(STICKY_CAP_MS / 60_000)} min` : "the Task Runner holding the session is not connected";
+          if (await withdrawCall(db, id, `${runners.SESSION_FALLBACK_PREFIX}${why}`, ["queued"])) return { state: "unclaimed", why };
           continue;
         }
         const back = opts.giveBack ? await opts.giveBack(nowMs) : null;
         if (back !== null) {
-          if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) throw new GivenBackError(back);
+          if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) {
+            // The give-back stands whether or not its count toward a cool-off is stored.
+            await opts.giveBack!.gaveBack?.(id, nowMs).catch((e: Error) => console.error(`the give-back of remote call ${id} is not counted toward a cool-off: ${e.message}`));
+            throw new GivenBackError(back);
+          }
           continue;
         }
         // Only time in the queue counts; a helper running the call is not waiting.
@@ -1176,7 +1246,7 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         if (opts.park) {
           const since = queued.queuedSince ?? queued.since;
           await opts.park(Math.min(opts.maxWaitMs === undefined ? Infinity : nowMs + opts.maxWaitMs - inQueue,
-            queued.parentId === null ? Infinity : since + (poll.parentLive ? STICKY_CAP_MS : STICKY_MS)));
+            queued.parentId === null ? Infinity : poll.parentLive ? (opts.stickyCap !== false ? since + STICKY_CAP_MS : Infinity) : since + STICKY_MS));
         }
         if (nowMs - lastLog >= allocation.logEveryMs) {
           lastLog = nowMs;

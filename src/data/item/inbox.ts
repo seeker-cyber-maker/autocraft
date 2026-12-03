@@ -13,6 +13,8 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
   const q = queryDb(db);
   const ids: number[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    ids.length = 0;
     for (const e of events) {
       const r = await q.get(q.k.insertInto("main.item_event_inbox").values({ event: JSON.stringify(e), tries: 0, next_at: nextAt, created_at: at }).returning("id"));
       if (r) ids.push(Number(r.id));

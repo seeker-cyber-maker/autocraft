@@ -97,7 +97,7 @@ export const itemFilterIn = (s: RunnerSnapshot, login: string): ItemFilter => it
 export function runnerOf(v: RemoteView, r: RunnerRow): Runner {
   const set = settingsOf(v.snapshot, r.login);
   return {
-    tokenId: r.tokenId, login: r.login, role: r.role ?? "", repos: claimReposOf(set.repos, r.idleRepos ?? undefined), skip: skipsIn(set.skipTasks),
+    tokenId: r.tokenId, login: r.login, role: r.role ?? "", repos: claimReposOf(set.repos), skip: skipsIn(set.skipTasks),
     items: itemFilterIn(v.snapshot, r.login), tiers: tiersOf(r.models, v.accepted), manual: set.manualOnly, row: r,
   };
 }

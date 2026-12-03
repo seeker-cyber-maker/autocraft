@@ -59,8 +59,11 @@ export function sizeOf(linesChanged: number): Size {
 /** Approval attempts per CI run before the PR is left to a person. */
 export const MAX_FAILURES = 2;
 
-/** The checks a repo starts with as optional: SonarCloud's scan and its analysis report fail no merge. */
-export const DEFAULT_OPTIONAL_CHECKS: readonly string[] = ["sonarcloud / SonarCloud Scan", "SonarCloud Code Analysis"];
+/**
+ * The checks a repo starts with as optional: every job of the SonarCloud workflow (its scan and test shards), its check and its
+ * analysis report fail no merge. An entry ending in `*` is a prefix (src/core/optional-checks.ts).
+ */
+export const DEFAULT_OPTIONAL_CHECKS: readonly string[] = ["sonarcloud / *", "SonarCloud", "SonarCloud Code Analysis"];
 
 /** Pushes GitHub refuses because they touch `.github/workflows` without the workflows permission (GitHub App) or scope (OAuth token). */
 export const WORKFLOWS_REFUSAL = /refusing to allow an? (GitHub App|OAuth App|Personal Access Token|integration)[^\n]*workflow/i;

@@ -82,13 +82,19 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId))));
 }
 
-/** Records the workspace and the latest model call of a live run (its first in first_call_id), and adds a turn's cost (`addCostUnreported`: turns that reported none). 1 statement. */
-export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number }): Promise<void> {
-  if (p.callId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts) return;
+/**
+ * Records the workspace and the latest model call of a live run (its first in first_call_id), and adds a turn's cost (`addCostUnreported`: turns that reported none).
+ * `fellBack`: a follow-up turn was withdrawn for a fresh session (`from`) and asked again as call `to`; a first_call_id that names
+ * `from` names `to` instead, the call that ran. 1 statement.
+ */
+export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } }): Promise<void> {
+  if (p.callId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return;
   const q = queryDb(db);
+  const fellBack = p.fellBack;
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
-    ...(p.callId != null && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
+    ...(p.callId != null && !fellBack && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
+    ...(fellBack && { first_call_id: eb.case().when("first_call_id", "=", fellBack.from).then(eb.val(fellBack.to)).else(p.callId != null ? eb.fn.coalesce("first_call_id", eb.val(p.callId)) : eb.ref("first_call_id")).end() }),
     ...(p.workspaceId !== undefined && { workspace_id: p.workspaceId }),
     ...(p.requestedWorkspaceId !== undefined && { requested_workspace_id: p.requestedWorkspaceId }),
     ...(p.addTurns && { turns: eb("turns", "+", p.addTurns) }),

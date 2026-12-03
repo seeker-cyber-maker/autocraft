@@ -9,8 +9,8 @@ import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { mergedVia, splitDiff, type DiffResult, type MergedFetcher } from "./diff.ts";
 import { changedHunks } from "./own-diff.ts";
-import { prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
-import { DELTA_PATH, INDEX_FILES_MAX } from "./prompts.ts";
+import { carFixDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
+import { CAR_FIX_PATH, DELTA_PATH, INDEX_FILES_MAX } from "./prompts.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
 import { loadRepoDeps } from "../../data/deps/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
@@ -29,6 +29,8 @@ export type ReviewContextDeps = {
   prDiff(db: Db, task: Task): Promise<DiffResult | null>;
   /** The tracked repos `repo`'s default branch depends on, when the repo has guidance (which says what belongs upstream); else none. */
   upstreams(db: Db, repo: string): Promise<string[]>;
+  /** The diff of a merge train car's CI fix, `commit` against the car tip it was made on (own-diffs.ts carFixDiff when absent). */
+  carFixDiff?: (repo: string, tip: string, commit: string) => Promise<DiffResult>;
 };
 
 /**
@@ -101,6 +103,26 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
 }
 
 /**
+ * A post-merge review's car fixes (TaskTrigger.carFixes): AutoCraft's CI fixes of the merge car that landed the PR, merged with its
+ * merge commit beside the PR's own diff. Their diffs go to CAR_FIX_PATH; one that neither git nor GitHub gives is named as unread.
+ */
+async function carFixesLanded(task: Task, deps: ReviewContextDeps): Promise<Pick<KindContext, "text" | "files">> {
+  const fixes = task.trigger.carFixes ?? [];
+  if (!fixes.length) return { text: null, files: [] };
+  const read = deps.carFixDiff ?? carFixDiff;
+  const parts: string[] = [], unread: string[] = [];
+  for (const f of fixes) {
+    const d = await read(task.item.repo, f.tip, f.commit);
+    if (d.ok) parts.push(d.text);
+    else unread.push(`${short(f.commit)} (${d.error})`);
+  }
+  const what = `The merge car that landed this pull request carried AutoCraft's CI fix of the car (${fixes.map((f) => `${short(f.commit)} on car tip ${short(f.tip)}`).join(", ")}): a change a model made on the car's tip because the car's CI failed with no single pull request to blame. It landed with this pull request's merge commit; the pull request's diff leaves out the files only the fix changed, so review the fix as part of what landed.`;
+  const where = parts.length ? ` Its diff against the car tip is at ${CAR_FIX_PATH}.` : "";
+  const missing = unread.length ? ` The diff of ${unread.join(", ")} could not be read: say so in the review.` : "";
+  return { text: `${what}${where}${missing}`, files: parts.length ? [{ path: CAR_FIX_PATH, text: parts.join("") }] : [] };
+}
+
+/**
  * The review task's own inputs by scope. What a merge landed, read before the seed (reviewBeforeRun), that cannot be read again
  * here is an infra failure of layer github. A full review
  * and the final check list the upstreams a placement finding may name.
@@ -110,7 +132,7 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
   if (task.scope === "post-merge") {
     const m = await deps.merged(task.item.repo, task.item.number);
     if (!m.ok) throw new InfraError("github", `what ${ref} landed could not be read: ${m.error}`);
-    return { text: null, files: [], diff: m.text };
+    return { ...(await carFixesLanded(task, deps)), diff: m.text };
   }
   if (task.scope === "full" || task.scope === "final") {
     const upstreams = await deps.upstreams(db, task.item.repo);

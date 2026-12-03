@@ -44,7 +44,8 @@ export type Command =
   | { word: "hold" }
   | { word: "backlog" }
   | { word: "resume" }
-  | { word: "close"; reason?: CloseReason }
+  /** `comment`: the person's words (`close: <words>`), posted on the item before it closes. */
+  | { word: "close"; reason?: CloseReason; comment?: string }
   | { word: "weight"; weight: number }
   /** `target`: the argument as written (`<pull request> [via <branch>]`, or `off`, which ends the person's autorepins on the item). */
   | { word: "autorepin"; target?: string }

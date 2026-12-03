@@ -95,6 +95,8 @@ export async function queuePrBuilds(db: Db, rows: NewPrBuild[]): Promise<Map<Hea
   for (const r of rows) byKey.set(headOf(r.repo, r.number, r.head), r);
   const list = [...byKey.values()];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    out.clear();
     const at = nowIso();
     const fresh: NewPrBuild[] = [];
     for (const values of kx.batches(list.map((r) => ({ repo: r.repo, number: r.number, head_sha: r.head, scope: r.scope, state: "queued", created_at: at })))) {

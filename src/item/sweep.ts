@@ -16,6 +16,16 @@ export const SWEEP_EVERY_MS = 10 * 60_000;
 
 export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10"; detail: string };
 export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[] };
+/** How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. */
+export type SweepCursor = { after: ItemKey; checked: number; corrected: SweepReport["corrected"] };
+/**
+ * `from`: the cursor an interrupted run of the same sweep saved; its re-runs go on after it. `save` is called with the cursor every
+ * CURSOR_EVERY re-runs, so a runner restart costs at most that many again.
+ */
+export type SweepOptions = { from?: SweepCursor | null; save?: (c: SweepCursor) => Promise<void> };
+
+/** Re-runs between two saves of the cursor: about half a minute of a sweep on a large instance. */
+export const CURSOR_EVERY = 25;
 
 const PAGE = 200;
 
@@ -55,9 +65,9 @@ export const SWEEP_DEPS: SweepDeps = {
  * I1–I5 and I10 on every open row that can break one (every working, waiting and asking row; an idle or parked one with a live
  * task or an open question). An open mirror item with no row gets one (state idle) and is reported under I1.
  */
-export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Promise<SweepReport> {
+export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const report: SweepReport = { checked: 0, corrected: [], violations: [] };
+  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [] };
   // First, so the items a lift resumes are re-run in this pass.
   await d.liftMergeBreakers(db);
 
@@ -70,15 +80,22 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Pro
     if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
   }
 
-  for await (const page of pages(db, d, SWEPT_STATES)) {
+  // The re-runs take most of a sweep's time: a runner restart (a deploy) between two saves repeats only the re-runs since the last.
+  let unsaved = 0;
+  for await (const page of pages(db, d, SWEPT_STATES, o.from?.after)) {
     for (const item of page) {
       const before = await d.loadItemRow(db, item);
-      if (!before) continue;
-      const r = await d.recheckItem(db, item, now);
-      report.checked++;
-      const wait = stateOf(r.next, before).wait;
-      if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
-        report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+      if (before) {
+        const r = await d.recheckItem(db, item, now);
+        report.checked++;
+        const wait = stateOf(r.next, before).wait;
+        if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
+          report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+        }
+      }
+      if (o.save && ++unsaved >= CURSOR_EVERY) {
+        unsaved = 0;
+        await o.save({ after: item, checked: report.checked, corrected: report.corrected });
       }
     }
   }
@@ -125,8 +142,8 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Pro
 const I1_CHUNK = 500;
 const I1_ROUNDS = 20;
 
-async function* pages(db: Db, d: SweepDeps, states: readonly State[]): AsyncGenerator<ItemKey[]> {
-  let after: ItemKey | undefined;
+async function* pages(db: Db, d: SweepDeps, states: readonly State[], from?: ItemKey): AsyncGenerator<ItemKey[]> {
+  let after: ItemKey | undefined = from;
   for (;;) {
     const page = await d.itemsInStates(db, states, { after, limit: PAGE });
     if (!page.length) return;
