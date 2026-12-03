@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   created_at TEXT NOT NULL, last_used_at TEXT, expires_at TEXT NOT NULL,
   can_run INTEGER NOT NULL DEFAULT 0, -- 1 exactly when kind = 'runner'; read by servers from before `kind`, written until it is dropped
   idle_claim_at INTEGER,              -- ms since epoch: the token's last claim that found nothing to take (src/remote/room.ts)
-  idle_tiers TEXT, idle_repos TEXT,   -- JSON: the tiers and repos (null: any) that empty claim asked for
+  idle_tiers TEXT, idle_repos TEXT,   -- JSON: the tiers that empty claim asked for; idle_repos is null (My repos decide a runner's repos)
   kind TEXT NOT NULL DEFAULT 'connector', -- connector | runner
   machine TEXT,                       -- runner: JSON { hostname, platform, arch } the runner sent at login
   can_agent INTEGER NOT NULL DEFAULT 0,
@@ -1222,7 +1222,8 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   disruptions INTEGER NOT NULL DEFAULT 0, -- stage pods the cluster took away (preemption, eviction) and that were recreated
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
   log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
-  image TEXT                          -- the AutoCraft image of every pod of the run, fixed when its first pod is created; null on runs of before it
+  image TEXT,                         -- the AutoCraft image of every pod of the run, fixed when its first pod is created; null on runs of before it
+  restarts INTEGER NOT NULL DEFAULT 0 -- times the run started again from its first stage on a new volume because its volume's node had no room for a later stage
 );
 
 -- What an operator set, or an OOM kill taught, for a repository's build step pods (src/build/sizing.ts); without a row
@@ -1701,7 +1702,10 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   failed_job TEXT,                    -- the name of that job
   run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
-  split_of INTEGER                    -- the red car this one is a split part of
+  split_of INTEGER,                   -- the red car this one is a split part of
+  fix_at TEXT,                        -- when the car's triage was asked (a ci-fix of the car); null: none
+  fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
+  car_fixes TEXT                      -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -1740,6 +1744,23 @@ CREATE TABLE IF NOT EXISTS merge_car_checks (
   url TEXT,                           -- its log or details
   PRIMARY KEY (batch_id, name)
 );
+-- A merge train car's repin (src/merge/train/repin.ts): the car built with its members merged (`from_sha`, its tip before the repin)
+-- moves each upstream it pins at more than one commit to one commit (`plan`, JSON: the targets and the members that moved the pins).
+-- `task_id`: the build task that rebuilds the lockfile; `commit_sha`: the repin commit on `from_sha` once it is written.
+-- state: pending | done | failed (`reason` says why). A rebuild of the same car finds its row by `from_sha`.
+CREATE TABLE IF NOT EXISTS merge_car_repins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  from_sha TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  task_id INTEGER,
+  state TEXT NOT NULL,
+  commit_sha TEXT,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merge_car_repins_from ON merge_car_repins(repo, from_sha);
 -- PRs the merge train ejected from a red car as its culprit (src/merge/train/failure.ts), for the repo's ejection share (the layer
 -- target) and the culprit sources' accuracy. outcome: null until the car rebuilt without it reports | held (the failure left with the
 -- PR: it went to its CI fix) | wrong (the failure stayed: the PR went back to the queue).
@@ -1750,7 +1771,7 @@ CREATE TABLE IF NOT EXISTS merge_ejections (
   head TEXT NOT NULL,
   batch_id INTEGER,                   -- the car it left (for a hold from before the train, its failed batch)
   at TEXT NOT NULL,
-  source TEXT NOT NULL,               -- trace | model | split
+  source TEXT NOT NULL,               -- trace | triage | model | split
   reason TEXT,                        -- one line, public-safe
   outcome TEXT
 );
@@ -3865,6 +3886,27 @@ CREATE TABLE IF NOT EXISTS resolutions (
 );
 CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
 CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
+-- A merge train car's CI fix: the commit on the car's tip that makes the car pass a job its PRs pass alone, kept for the PR the car
+-- ended with, at its head, onto the commit before that PR's merge in the car (`base`). The car builder merges it in that PR's place.
+-- The rows of a PR go once it merges or closes.
+CREATE TABLE IF NOT EXISTS car_fixes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  base TEXT NOT NULL,
+  tip TEXT NOT NULL,                  -- the car tip the fix was made on: the fix's diff is commit_sha against it
+  commit_sha TEXT NOT NULL,
+  jobs TEXT NOT NULL DEFAULT '[]',    -- JSON [job]: the failing jobs (checkFamily) the fix was made for
+  remote TEXT,
+  branch TEXT,
+  car INTEGER NOT NULL,
+  task_id INTEGER,
+  at TEXT NOT NULL,
+  retired_at TEXT                     -- a car rebuilt with the fix failed the same job: the car builder no longer merges it
+);
+CREATE INDEX IF NOT EXISTS car_fixes_repo ON car_fixes(repo, number);
+CREATE UNIQUE INDEX IF NOT EXISTS car_fixes_task ON car_fixes(task_id);
 
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.

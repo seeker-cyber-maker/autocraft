@@ -5,6 +5,9 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { ciCheckout, gateEnvOf, groupsOf, parsePrepared, parseSettings, stepPod, warmEnvHash, type Prepared } from "../src/build/pods.ts";
 import { decideWarm, WARM_COPY_CONTAINER, type WarmInputs } from "../src/build/warm-mount.ts";
+import { chooseWarm, workspaceEnvHash, type WarmChoice, type WorkspacePrepared } from "../src/build/workspace-layout.ts";
+import { workspacePodSpec } from "../src/build/workspace-pods.ts";
+import type { WarmNode } from "../src/build/warm-status.ts";
 import type { TaskStep } from "../web/src/api/types.ts";
 import { ownersOnly } from "./helpers/repos.ts";
 
@@ -69,4 +72,37 @@ test("the CI env hash of configured checkouts, and of a source report stored bef
     assert.deepEqual(stored.prepared.checkouts, configured.checkouts);
     assert.equal(warmEnvHash(stored.prepared), fixed(i18n));
   }
+});
+
+test("a workspace whose target cannot start warm still copies a node's CARGO_HOME, preferring a version of its own Cargo.lock", () => {
+  const lock = "a".repeat(64);
+  const prepared: WorkspacePrepared = { env: {}, checkouts: [], cacheVersion: "v1", cargoLock: lock };
+  const node = (name: string, o: Partial<WarmNode>): WarmNode => ({
+    node: name, fsUsedPct: 30, commit: "c".repeat(40), stored: 2, bytes: 5e9, image: "rust:1", envHash: workspaceEnvHash(prepared), synced: 1, cargoLock: lock, ...o,
+  });
+  const choice: WarmChoice = { target: "pvc", key: "deckcraft-0123", image: "rust:1", prepared, checkout: ciCheckout("deckcraft")!, nodes: [], load: new Map(), memoryLimitBytes: 16 * 1024 ** 3 };
+
+  const full = chooseWarm({ ...choice, nodes: [node("k3s-1", {})] });
+  assert.ok(full.use && !full.use.cargoOnly && full.why === null, "a matching version starts the target warm");
+
+  // Another CI env everywhere: the newer version on k3s-1 has another Cargo.lock, the older one on k3s-2 has the workspace's.
+  const other = { envHash: "other" };
+  const crates = chooseWarm({ ...choice, nodes: [node("k3s-1", { ...other, stored: 3, cargoLock: "b".repeat(64) }), node("k3s-2", other)] });
+  assert.ok(crates.use?.cargoOnly, "the target is cold but CARGO_HOME is copied");
+  assert.equal(crates.use.node, "k3s-2", "the version of the same Cargo.lock comes first");
+  assert.match(crates.why ?? "", /another CI env/);
+  assert.equal(crates.use.sameToolchain, true, "a matching Cargo.lock of the same toolchain may skip the fetch");
+  assert.equal(chooseWarm({ ...choice, nodes: [node("k3s-2", { ...other, image: "rust:0" })] }).use?.sameToolchain, false, "another toolchain's crates are copied, but the fetch still runs");
+  assert.equal(chooseWarm({ ...choice, nodes: [] }).use, null, "no node holds a version");
+
+  const s = parseSettings({ toolchainImages: { "rust-stable": "rust:1" } });
+  const pod = (use: typeof crates.use) => workspacePodSpec({
+    s, envId: "k", id: 7, appImage: "app:1", toolchainImage: "rust:1", toolchain: "rust-stable", limits: { deadlineSec: 3600 },
+    ci: { checkout: ciCheckout("deckcraft")!, prepared, copy: use },
+  }) as unknown as { spec: { initContainers: { name: string; env?: { name: string; value: string }[] }[]; volumes: { persistentVolumeClaim?: { claimName: string } }[] } };
+  const spec = pod(crates.use).spec;
+  const copy = spec.initContainers.find((c) => c.name === WARM_COPY_CONTAINER);
+  assert.equal(copy?.env?.find((e) => e.name === "AUTOCRAFT_WARM_PART")?.value, "cargo");
+  assert.ok(spec.volumes.some((v) => v.persistentVolumeClaim?.claimName === "craft-warm-k3s-2"), "the pod mounts, and so runs on, the node it copies from");
+  assert.equal(pod(full.use).spec.initContainers.find((c) => c.name === WARM_COPY_CONTAINER)?.env?.some((e) => e.name === "AUTOCRAFT_WARM_PART"), false);
 });

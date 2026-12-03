@@ -593,6 +593,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         effects.push({
           item: row.item, as: by.login, key: `close:${itemId(row.item)}:${by.login}:${by.at}`, kind: "close", reason,
           ...(c.reason?.as === "duplicate" ? { duplicateOf: c.reason.of } : {}),
+          ...(c.comment ? { comment: `${by.login}: ${c.comment}` } : {}),
         });
         clearWork();
         lines.push(c.reason?.as === "duplicate"
@@ -614,6 +615,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "weight":
         r.weight = Math.min(WEIGHT_MAX, Math.max(WEIGHT_MIN, Math.round(c.weight)));
         r.weightAuto = false;
+        r.weightGiven = true;
         lines.push(t("Weight {n}.", { n: r.weight }));
         break;
       case "take":

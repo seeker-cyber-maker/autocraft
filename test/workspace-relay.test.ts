@@ -10,7 +10,7 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
 import type { Req } from "../src/dash/types.ts";
@@ -171,6 +171,43 @@ describe("workspace relay", async () => {
     await submitCall(db, s.secret, { ok: false, error: "done", durationMs: 1 });
   });
 
+  test("a running call's result reaches the session through failed reads of its row", { timeout: 20_000 }, async (t) => {
+    const s = await session();
+    let release: () => void = () => {}, started: () => void = () => {};
+    const done = new Promise<void>((r) => { release = r; });
+    const running = new Promise<void>((r) => { started = r; });
+    const fake: ToolSession = {
+      call: async (_name, _args, row) => {
+        started();
+        await done;
+        const result = { text: "cargo fetch finished in 900 s through the crate mirror." };
+        await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(result), finished_at: new Date().toISOString() }).where("id", "=", row));
+        return result;
+      },
+    };
+    const waiting = awaitCall(db, s.id, { workspace: () => fake });
+    const fresh = db.fresh.bind(db);
+    let failures = 0;
+    t.mock.method(db, "fresh", (async <T>(fn: () => Promise<T>): Promise<T> => {
+      // The relay's reads of the row, once the job runs the call; the job's own reads go through.
+      if (failures < 2 && new Error().stack!.includes("relayPoll")) {
+        await running;
+        failures++;
+        if (failures === 2) release();
+        throw new Error("SQLITE_BUSY: database is locked");
+      }
+      return await fresh(fn);
+    }) as typeof db.fresh);
+    // The job's call ends either way, so a relay that gave up fails this test instead of leaving the job waiting.
+    const r = await relayWorkspaceCall(db, s, "fetch_dependencies", {}, { live: async () => true }).finally(() => release()).catch((e: unknown) => ({ text: String(e), isError: true }));
+    t.mock.restoreAll();
+    await submitCall(db, s.secret, ok);
+    await waiting;
+    assert.equal(failures, 2);
+    assert.equal(r.isError, undefined, r.text);
+    assert.match(r.text, /cargo fetch finished/, "the job's result, not the failed read");
+  });
+
   test("a tool call no job takes is refused after the queued limit, with no progress sent meanwhile", { timeout: 20_000 }, async (t) => {
     const s = await session();
     const now = Date.now.bind(Date);
@@ -240,6 +277,17 @@ describe("workspace relay", async () => {
     assert.equal(await workspaceStoppedFor(db, s.ws, s.id), null, "a call that ran after them");
     await submitCall(db, s.secret, ok);
     await waiting;
+  });
+
+  test("a model call's last fetch_dependencies call that AutoCraft's infrastructure failed names its layer", () => {
+    const row = (tool: string, result: object) => ({ tool, result: JSON.stringify(result) });
+    const mirror = row("fetch_dependencies", { text: "failed: the crate mirror did not accept connections", isError: true, infra: true, layer: "network" });
+    const cargo = row("fetch_dependencies", { text: "failed: cargo fetch exited 101", isError: true });
+    const read = row("read", { text: "[dependencies]" });
+    assert.deepEqual(dependencyFetchDown([read, mirror, read, row("shell", { text: "exited 0" })]), { layer: "network", text: "failed: the crate mirror did not accept connections" }, "later calls that worked leave it the last fetch");
+    assert.equal(dependencyFetchDown([mirror, row("fetch_dependencies", { text: "cargo fetch finished" })]), null, "a later fetch worked");
+    assert.equal(dependencyFetchDown([mirror, cargo]), null, "cargo refusing the change is the work's failure");
+    assert.equal(dependencyFetchDown([read]), null);
   });
 
   test("a tool call still queued when the remote call ends is refused", { timeout: 20_000 }, async () => {

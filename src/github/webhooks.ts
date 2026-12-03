@@ -198,18 +198,27 @@ export async function permissionsChanged(db: Db, event: string, payload: unknown
 const ABANDON_MS = 6 * 3600_000;
 
 /**
- * Re-reads the queued items from GitHub, oldest request first, with the writer the sync uses. A failed
- * read leaves the request for the next drain until it is old; the regular poll covers it either way.
- * Stops at the first rate-limit or transport failure.
+ * Re-reads the queued items from GitHub with the writer the sync uses, one at a time: requests someone waits for (an item opened
+ * or changed, a comment, a review, a read a person asked for) before CI events, oldest first within each (loadSyncRequests). The
+ * next row is picked after each read, so one queued during the drain goes before older CI rows. Reads until `limit` rows,
+ * `budgetMs` or an empty queue; with `only: "person"` CI rows are left for a later drain. A failed read leaves the request for the
+ * next drain until it is old; the regular poll covers it either way. Stops at the first rate-limit or transport failure.
  */
-export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
-  const now = opts.now ?? new Date();
-  const rows = await loadSyncRequests(db, opts.limit ?? 20);
+export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
+  const limit = opts.limit ?? 20;
+  const until = opts.budgetMs === undefined ? Infinity : Date.now() + opts.budgetMs;
+  // Each request is handled once a drain: one still queued at the same time after its turn is not picked again.
+  const handled = new Set<string>();
   let done = 0;
-  for (const r of rows) {
+  for (let n = 0; n < limit && Date.now() < until; n++) {
+    const [r] = await loadSyncRequests(db, 1, opts.only ? { only: opts.only } : {});
+    if (!r) break;
+    const key = `${r.repo}#${r.number}@${r.requested_at}`;
+    if (handled.has(key)) break;
+    handled.add(key);
     // Arrived after this row was read: left for the next drain.
     const gone = async (): Promise<void> => await removeSyncRequests(db, [{ repo: r.repo, number: r.number, requestedAt: r.requested_at }]);
-    if (now.getTime() - Date.parse(r.requested_at) > ABANDON_MS) { await gone(); continue; }
+    if ((opts.now ?? new Date()).getTime() - Date.parse(r.requested_at) > ABANDON_MS) { await gone(); continue; }
     // Never wait out a rate limit here; the poll has its own handling.
     if (client.remaining !== null && client.remaining < (opts.reserve ?? 1000)) break;
     try {

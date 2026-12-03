@@ -1,6 +1,6 @@
 /**
  * Cluster capacity for build pods: a pure model over what the cluster reports. Free room on a node is
- * its allocatable minus the requests of every pod that is not a build pod, minus our own runs'
+ * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own runs'
  * reservations there, minus a per-node reserve. Build pods are excluded because each run reserves its
  * largest stage's request for its whole life, so the pod itself would count twice.
  */
@@ -126,7 +126,7 @@ export function overQuota(room: Res, r: Res): QuotaKey[] {
 
 export type CapacityInput = {
   nodes: readonly CapNode[];
-  /** Every pod in the cluster; finished pods are ignored. */
+  /** The pods the runner can read (the build namespace's); finished pods are ignored. */
   pods: readonly CapPod[];
   /** Quota room (see quotaRoom), or null for none. */
   quota: Res | null;
@@ -206,7 +206,7 @@ export function computeCapacity(input: CapacityInput): Capacity {
 }
 
 /**
- * Fallback when the cluster pod list is forbidden: the quota is the only capacity figure, and claiming
+ * The scheduler's answer for the pods the runner cannot read: the quota is the only capacity figure, and claiming
  * stops while the last pod we created sits Unschedulable (the scheduler told us there is no room).
  */
 export type FeedbackCapacity = { quota: Res | null; stop: boolean; fit(request: Res): boolean };

@@ -182,7 +182,7 @@ type PoolCall = Pick<Cand, "prompt_id" | "repos" | "step" | "refs" | "tier" | "r
  * Whether runner `r` would claim the call now as a shared runner, its free room apart: the same checks as its claim
  * (src/remote/calls.ts claimOrder, mayTake, leaseOne). Its user's settings take the call as automatic work (not Manual only; role
  * rules, write permission, My repos, tasks and items); it offers the call's tier at the effort floor; its harness runs the call (a
- * workspace session only claude); its last empty claim covered the tier and the repos; it is claiming; the call's give-back wait
+ * workspace session only claude); its last empty claim covered the tier; it is claiming; the call's give-back wait
  * does not keep it away and its model did not decline the call; and its harness login has room for the call before its refresh.
  */
 function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: string, repo: string) => boolean): boolean {
@@ -190,7 +190,7 @@ function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: s
   if (r.manual || !r.tiers.has(c.tier) || r.tokenId === c.refusedToken || harness === null) return false;
   if (c.workspace && harness !== "claude") return false;
   if (!meetsEffort(HARNESS_EFFORT[harness], v.floors?.[c.tier], harness)) return false;
-  if (!row.idleTiers?.includes(c.tier) || (row.idleRepos !== null && c.repos.some((x) => !row.idleRepos!.includes(x)))) return false;
+  if (!row.idleTiers?.includes(c.tier)) return false;
   if (skipsRunner(releaseSkip(c, v.now), r)) return false;
   const renews = row.loginRenewsAt ?? null;
   if (renews !== null && renews > v.now && c.timeoutMs > renews - LOGIN_ROOM_SLACK_MS - v.now) return false;

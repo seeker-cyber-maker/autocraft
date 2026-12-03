@@ -2,6 +2,8 @@
 // Each layer with a health check has a probe here; the item step runs them and stores what they find
 // (src/runner/core-health.ts), and an infra wait reads the stored result, so every job sees the same health.
 import type { Db } from "../db/index.ts";
+import { KubeError, passingStatus } from "../build/kube-api.ts";
+import { isLockTimeout, isConflict } from "../db/errors.ts";
 import type { HealthLayer, InfraLayer } from "../task/contract.ts";
 
 /** An error raised by one of AutoCraft's layers, carrying that layer. Layers throw it; nothing parses messages. */
@@ -19,6 +21,11 @@ export function infraLayerOf(error: unknown): InfraLayer | null {
   if (error instanceof InfraError) return error.layer;
   // The workspace's pod or the exec connection to it failed (src/build/workspaces.ts WorkspaceInfraError, named so this module loads no layer).
   if (error instanceof Error && error.name === "WorkspaceInfraError") return "workspace";
+  // A cluster API call that failed for a moment (no connection, a timeout, a refused connection, a 5xx or 429): the cluster's;
+  // a refusal (403, 404, 422) is not.
+  if (error instanceof KubeError) return passingStatus(error.status) ? "cluster" : null;
+  // A lock timeout, serialization failure or deadlock that outlasted the write's own retries: contention a later try outlives.
+  if (isLockTimeout(error) || isConflict(error)) return "database";
   // A write GitHub's write budget held back (src/github/write.ts WritePacedError, named so this module loads no writer): the
   // github layer's, never a failed try of the work.
   if (error instanceof Error && error.name === "WritePacedError") return "github";

@@ -4,9 +4,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
-import { classOf, domainLockSql, domainLocks, domainsCover, JOBS_DOMAIN, RestartUnderWriter, WORKSPACE_SLOTS } from "./domains.ts";
+import { classOf, domainLockSql, domainLocks, domainsCover, JOBS_DOMAIN, lockId, RestartUnderWriter, WORKSPACE_SLOTS } from "./domains.ts";
 import { isConflict } from "./errors.ts";
-import { noteDomainRestart, noteDomainRetry, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
+import { noteDomainRestart, noteDomainRetry, noteRejoin, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import { SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
 import type { BatchResult, DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
@@ -41,8 +41,8 @@ export interface Tx {
   /** The write's call site (#transaction): the key of the domains its site joined, and of the undeclared-write log. */
   site?: Error;
   /**
-   * Set by #declaredWrite on an undeclared write: the domains to take as session locks before BEGIN, should the engine run
-   * it SERIALIZABLE (src/db/write-mode.ts, joins). Called once per try, at BEGIN.
+   * Set by #declaredWrite on an outermost write: the domains beyond its declared ones to take as session locks before BEGIN,
+   * should the engine run it SERIALIZABLE (src/db/write-mode.ts, joins). Called once per try, at BEGIN.
    */
   preLocks?: () => readonly string[];
   /** Set by the engine: the domains it took as session locks before BEGIN; it releases them after COMMIT or ROLLBACK. */
@@ -794,7 +794,8 @@ export class Handle implements QueryDb {
    * The mark also fails the transaction at its end if the code catches the throw.
    */
   #joinDomains(tx: Tx, keys: readonly string[]): void {
-    const missing = domainLocks(keys).filter((l) => l.cls !== "stream" && (tx.lockedClasses?.has(l.cls) ?? true) && !tx.sessionLocks?.includes(l.key));
+    const held = new Set(domainLocks(tx.sessionLocks ?? []).map(lockId));
+    const missing = domainLocks(keys).filter((l) => l.cls !== "stream" && (tx.lockedClasses?.has(l.cls) ?? true) && !held.has(lockId(l)));
     if (!missing.length) return;
     for (const l of missing) (tx.rejoin ??= new Set()).add(l.key);
     throw new RejoinDomains(missing.map((l) => l.key));
@@ -829,9 +830,10 @@ export class Handle implements QueryDb {
     let locks = opts.locks?.length ? [...new Set(opts.locks)] : undefined;
     // Refuses a key of no known class before anything opens.
     if (locks) domainLocks(locks);
-    // An undeclared write's domains to take first: those it joined on an earlier try, and those its call site joined before.
+    // Its domains to take first beyond those it declares: those it joined on an earlier try, and those its call site joined
+    // before. A write counts as undeclared when it declared no domains, not when it runs again without them (restart).
     let first: readonly string[] = [];
-    let counted = false;
+    let counted = !!locks;
     const preLocks = (t: Tx) => (): readonly string[] => {
       const site = t.site ? callSite(t.site) : "";
       if (!counted) {
@@ -844,12 +846,18 @@ export class Handle implements QueryDb {
     for (let attempt = 1; ; attempt++) {
       let tx: Tx | undefined;
       try {
-        return await this.#transaction("write", fn, { ...opts, locks }, (t) => { tx = t; if (!locks) t.preLocks = preLocks(t); });
+        return await this.#transaction("write", fn, { ...opts, locks }, (t) => { tx = t; t.preLocks = preLocks(t); });
       } catch (e) {
-        // A join it did not hold the domains of: again, with them and those it held taken first.
+        // A join it did not hold the domains of: again, with them and those it held taken first. A join of a lock it already
+        // takes first would run again the same way for ever: that is a fault, not a conflict.
         if (tx?.rejoin) {
-          first = [...new Set([...first, ...(tx.sessionLocks ?? []), ...tx.rejoin])];
-          rememberJoins(tx.site ? callSite(tx.site) : "", first);
+          const site = tx.site ? callSite(tx.site) : "";
+          const had = new Set(domainLocks([...first, ...(tx.sessionLocks ?? [])]).map(lockId));
+          const added = domainLocks([...tx.rejoin]).filter((l) => !had.has(lockId(l)));
+          if (!added.length) throw new Error(`db: a serializable write at ${site || "an unknown site"} joined the domains ${[...tx.rejoin].join(", ")}, which it already takes first`, { cause: e });
+          first = [...new Set([...first, ...(tx.sessionLocks ?? []), ...added.map((l) => l.key)])];
+          noteRejoin(added.every((l) => siteWide(l.key)));
+          rememberJoins(site, first);
           attempt = 0;
           continue;
         }

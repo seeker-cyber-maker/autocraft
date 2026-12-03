@@ -132,7 +132,7 @@ export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = real
   const seed = await d.defaultHead(db, repo);
   if (!seed) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
   if (parent.code !== 0 || parent.stdout.trim() !== seed) return { task };
-  const input: GateInput = { task, repo, base: task.headAtStart ?? seed, commit, diff: [], scopeSentence: "" };
+  const input: GateInput = { task, repo, base: seed, commit, diff: [], scopeSentence: "" };
   const nothing = (step: string, why: string): { end: RunEnd } => ({ end: { end: "outcome", outcome: "nothing-to-do", result: { summary: `Nothing was pushed: the gate refused the push at ${step}: ${why}.` } } });
   const late = await lease(db, input);
   if (late.length) return nothing("lease", late.map((p) => p.detail).join("; "));
@@ -255,9 +255,9 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
  * is goal merge with a full review, approved by the same person; `implement` is goal review, started by the issue's starter.
  * The issue's weight goes with it. Null when the issue holds no implement intent. Pure.
  */
-export function handOverCommands(issue: Pick<ItemRow, "kind" | "goal" | "started" | "approved" | "weight">): { by: By; commands: Command[] } | null {
+export function handOverCommands(issue: Pick<ItemRow, "kind" | "goal" | "started" | "approved" | "weight" | "weightGiven">): { by: By; commands: Command[] } | null {
   if (issue.kind !== "issue" || (issue.goal !== "implement" && issue.goal !== "merge")) return null;
-  const weight: Command[] = issue.weight !== WEIGHT_DEFAULT ? [{ word: "weight", weight: issue.weight }] : [];
+  const weight: Command[] = issue.weight !== WEIGHT_DEFAULT || issue.weightGiven ? [{ word: "weight", weight: issue.weight }] : [];
   if (issue.approved) return { by: issue.approved, commands: [{ word: "merge", fullReview: true }, ...weight] };
   if (issue.started) return { by: issue.started, commands: [{ word: "review" }, ...weight] };
   return null;

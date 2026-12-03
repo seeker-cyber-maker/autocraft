@@ -1,4 +1,4 @@
-// Leader election on Postgres (src/db/leader.ts): a leader rides out a dropped lease connection, a frozen leader is
+// Leader election on Postgres (src/db/leader.ts): a leader rides out a dropped lease connection and a stalled event loop, a frozen leader is
 // replaced once its lease expires and its writes are fenced, also those that take no writer lock, and a transaction left
 // idle by a client that stopped talking no longer holds the writer lock. Runs only against a server (AUTOCRAFT_TEST_PG_URL; scripts/pg-test.sh).
 import { test } from "node:test";
@@ -35,6 +35,30 @@ test("a leader whose lease connection drops renews on a new one and keeps leadin
     await a.release();
   } finally {
     setFence(null);
+    await t.close();
+  }
+});
+
+/** Holds this thread's event loop for `ms`, as a long synchronous piece of work does. */
+const block = (ms: number) => { const end = Date.now() + ms; while (Date.now() < end) { /* busy */ } };
+
+test("a leader whose event loop stalls past the loss time keeps its lease; one stalled past the stall limit gives it up", { skip: needsPg }, async () => {
+  const t = await testDatabase(SETTINGS);
+  try {
+    const db = await t.open();
+    const a = (await elect(db, "runner", { ...FAST, url: t.target, holder: "a", replicas: 2, stallMs: 6_000, killOnStall: false }))!;
+    await sleep(300);
+    block(3 * FAST.lossMs);
+    await sleep(500);
+    assert.ok(!a.lost.aborted, `renewed meanwhile: a standby could not have led (${String((a.lost.reason as Error | undefined)?.message)})`);
+    const lease = await db.prepare("SELECT holder, epoch FROM leader_leases WHERE role = 'runner'").get() as { holder: string; epoch: number };
+    assert.equal(lease.holder, "a");
+    assert.equal(Number(lease.epoch), a.epoch);
+    block(7_000);
+    await sleep(300);
+    assert.ok(a.lost.aborted, "a leader hung past the stall limit makes way");
+    await a.release();
+  } finally {
     await t.close();
   }
 });

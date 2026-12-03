@@ -504,8 +504,8 @@ export type CopyMark = { state: "copying" | "done" | "cold"; commit: string; tri
  * the checkout arrives after the copy, and the runner sets its mtimes then). A version that does not verify or match is a
  * cold start (exit 0); a missing setting fails the pod.
  *
- * PART `cargo` (a network step pod before the fetch): the same checks except the Cargo.lock, since the fetch adds what the
- * checkout's lock needs; copies only CARGO_HOME and records the version in CARGO_MARK_FILE, so the offline pod's copy of
+ * PART `cargo` (a pod before a dependency fetch): checks the version's signature, manifest and CARGO_HOME path only, since the
+ * crates do not depend on the toolchain, CI env or checkout and the fetch adds what the checkout's lock needs; copies only CARGO_HOME and records the version in CARGO_MARK_FILE, so the offline pod's copy of
  * the same version skips CARGO_HOME. It never touches the target, the copy mark or the mtimes, and a refusal leaves CARGO_HOME to the fetch.
  */
 export async function warmCopyPhase(work: string, env: NodeJS.ProcessEnv, log: Log): Promise<number> {
@@ -582,13 +582,17 @@ export async function warmCopyPhase(work: string, env: NodeJS.ProcessEnv, log: L
     return cold(`the node's version of ${key} cannot be read (${(e as Error).message})`);
   }
   if (header.commit !== commit || header.key !== key) return cold(`the manifest of ${at} names another version`);
-  if (header.checkout !== need("CHECKOUT") || header.targetDir !== target || header.cargoHome !== cargoHome) return cold(`${at} was built at other paths`);
-  const refused = toolchainRefusal({ image: header.image, rustc: header.rustc, toolchain: header.toolchain ?? null }, { image: need("IMAGE"), ...readToolchain(env.AUTOCRAFT_WARM_TOOLCHAIN_DIR) });
-  if (refused) return cold(`${at} ${refused}`);
-  if (header.envHash !== need("ENV_HASH")) return cold(`${at} was built with another CI env`);
-  if (env.AUTOCRAFT_WARM_SAME_LOCK === "1" && !cargoOnly) {
-    const lock = env.AUTOCRAFT_WARM_CARGO_LOCK || cargoLockOf(join(work, "src"));
-    if (!header.cargoLock || header.cargoLock !== lock) return cold(`${at} was built from another Cargo.lock`);
+  if (header.cargoHome !== cargoHome) return cold(`${at} was built at other paths`);
+  // Downloaded crates do not depend on the toolchain, the CI env or the checkout's paths: only a target copy checks them.
+  if (!cargoOnly) {
+    if (header.checkout !== need("CHECKOUT") || header.targetDir !== target) return cold(`${at} was built at other paths`);
+    const refused = toolchainRefusal({ image: header.image, rustc: header.rustc, toolchain: header.toolchain ?? null }, { image: need("IMAGE"), ...readToolchain(env.AUTOCRAFT_WARM_TOOLCHAIN_DIR) });
+    if (refused) return cold(`${at} ${refused}`);
+    if (header.envHash !== need("ENV_HASH")) return cold(`${at} was built with another CI env`);
+    if (env.AUTOCRAFT_WARM_SAME_LOCK === "1") {
+      const lock = env.AUTOCRAFT_WARM_CARGO_LOCK || cargoLockOf(join(work, "src"));
+      if (!header.cargoLock || header.cargoLock !== lock) return cold(`${at} was built from another Cargo.lock`);
+    }
   }
   // A commit can have several versions (a republish of the same head): the mark names the version by its manifest's sha256.
   let cargoDone = false;

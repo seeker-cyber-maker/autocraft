@@ -36,8 +36,9 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
     ...(o.head ? { head: o.head } : {}),
     ...(o.at ? { at: o.at } : {}),
   // A comment's reading runs while the comment queue waits, with the longer wait nobody is held by; a `do` waits on the item
-  // for the sender's runner.
-  }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, readWaitMs: READ_BACKGROUND_WAIT_MS, ...(o.now ? { now: o.now } : {}) });
+  // for the sender's runner. It runs inside the runner's webhook pass, which is what reads items from GitHub, so it never waits
+  // for a read: the comment queue holds the command until its item is read (src/github/commands.ts drainCommands).
+  }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, readWaitMs: READ_BACKGROUND_WAIT_MS, missingReadWaitMs: 0, ...(o.now ? { now: o.now } : {}) });
   switch (res.kind) {
     case "applied": return { ok: res.items.some((i) => i.ok), line: res.items.map((i) => i.line).join(" ") };
     case "ambiguous": return { ok: false, line: res.line };

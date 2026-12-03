@@ -17,7 +17,13 @@ import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/dat
 import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
-import { testDb } from "./test-db.ts";
+import { testDatabase, testDb } from "./test-db.ts";
+
+/** A database with the app schema, for tests that write real task rows. */
+async function migratedDb() {
+  const t = await testDatabase();
+  return Object.assign(await t.open({ app: true }), { close: () => t.close() });
+}
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -265,6 +271,32 @@ test("a goal set on an idle row is stored, and the automatic rule needs an opted
     assert.equal(applyCommands(row!, [{ word: "merge", fullReview: false }], person, o).row.weight, 5, "a person's merge lifts it to the person default");
     const low = applyCommands(row!, [{ word: "weight", weight: 2 }], person, o).row;
     assert.equal(applyCommands(low, [{ word: "merge", fullReview: false }], person, o).row.weight, 2, "a weight a person gave is kept");
+    assert.ok(!applyCommands(row!, [{ word: "merge", fullReview: false }], person, o).row.weightGiven, "the person default a command without a weight leaves is not a given weight");
+
+    // The person default a command without a weight word leaves is still lowered when the rule starts the item again.
+    const plain: ItemEvent = { item: key(3), at: at(3), key: "comment:p3", kind: "command", by: person, commands: [{ word: "merge", fullReview: false }], text: "merge" };
+    await reduceItem(db, plain, realDeps({ optedIn: true, runs }));
+    const lifted = await loadItemRow(db, key(3));
+    assert.equal(lifted?.weight, 5, "the person's command lifted the automatic weight to the person default");
+    assert.equal(lifted?.weightGiven, false);
+    await reduceItem(db, { item: key(3), at: at(3), key: "reopen:3", kind: "reopened" }, realDeps({ optedIn: true, runs }));
+    assert.equal((await loadItemRow(db, key(3)))?.goal, null, "the item is idle again");
+    await reduceItem(db, { item: key(3), at: at(4), key: "auto:2", kind: "auto-eligible" }, realDeps({ optedIn: true, runs }));
+    const again = await loadItemRow(db, key(3));
+    assert.equal(again?.goal, "merge", "the rule started the item again");
+    assert.ok(again!.weight < 5, "a default weight no person gave is lowered again");
+    assert.equal(again?.weightAuto, true);
+
+    // A weight a person gave that equals the person default is kept when the rule starts the item, too.
+    const personDefault = (await loadItemRow(db, key(1)))!.weight;
+    const given: ItemEvent = { item: key(4), at: at(1), key: "comment:w4", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "weight", weight: personDefault }], text: `weight ${personDefault}` };
+    await reduceItem(db, given, realDeps({ optedIn: true, runs }));
+    assert.notEqual((await reduceItem(db, auto(4), realDeps({ optedIn: true, runs }))).after, "idle");
+    const kept = await loadItemRow(db, key(4));
+    assert.equal(kept?.goal, "merge", "the rule started the item");
+    assert.equal(kept?.weight, personDefault, "the weight the person gave stays");
+    assert.ok(kept!.weight > row!.weight, "it ranks above the rule's own start");
+    assert.equal(kept?.weightAuto, false);
   } finally {
     await db.close();
   }
@@ -490,7 +522,7 @@ test("a do decision asked in plain text is a question, and structured options ar
 });
 
 test("work asked after an update starts only on a head that holds its merge, and is dropped with a reply when it will not", async () => {
-  const db = await testDb();
+  const db = await migratedDb();
   try {
     const by = { login: "mira", at: at(1), via: "github" as const };
     const fresh = (n: number) => {
@@ -574,7 +606,7 @@ test("work asked after an update starts only on a head that holds its merge, and
 });
 
 test("an approved PR does not merge without the work a person asked for: it asks, and a merge or the work sent again ends the hold", async () => {
-  const db = await testDb();
+  const db = await migratedDb();
   try {
     const by = { login: "mira", at: at(1), via: "github" as const };
     const applied = applyCommands(rowOf(1), [{ word: "merge", fullReview: false }, { word: "update" }, { word: "do", instructions: "rework the parser", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
@@ -764,4 +796,24 @@ test("a fix-up or a review and implement on an item whose review has ended acts 
   assert.ok(implement.parts.some((p) => p.source === "person" && p.state === "planned"), "the recommendation's instructions go with it");
   const other = applyCommands(issue, reviewFirst, by, ended({ text: "Ask the reporter.", commands: [{ word: "ask-author" }] })).row;
   assert.deepEqual([other.goal, other.afterReview], ["review", null], "any other recommendation comes back to the person");
+});
+
+test("a merge car's CI fix that cannot go on ends failed and asks nobody: the car goes on with no fix", () => {
+  const trigger: Task["trigger"] = { failingChecks: ["docs"], carFix: { car: 3, tip: "t1", base: "b1" } };
+  const task: Task = {
+    id: 7, item: key(1), kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: "h1",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
+  const row = rowOf(1, { state: "working", goal: "merge", acceptedHead: "h1" });
+  const block = { rule: "protected-file" as const, detail: ".github/workflows/ci.yml" };
+  const refused: RunEnd = { end: "outcome", outcome: "failed", why: "the gate refused", cannot: block };
+  const fromRetry = { applyCommands, retryRule: () => ({ type: "cannot" as const, block }) };
+  for (const it of [
+    applyIntent(row, ended, { facts: null, task, end: refused }),
+    applyIntent(row, ended, { facts: null, task, end: { end: "outcome", outcome: "failed", why: "lint" }, fns: fromRetry }),
+  ]) {
+    assert.equal(it.asks.length, 0, "nobody is asked");
+    assert.ok(it.moves.some((m) => m.id === 7 && m.patch.state === "done" && m.patch.outcome === "failed"), "the fix ends failed");
+  }
 });
