@@ -69,15 +69,15 @@ export async function loadLeaseSource(db: Db, id: number): Promise<LeaseSource |
 }
 
 /**
- * Records an idle helper's tiers and repos. A helper that has not reported a status yet gets its row here, with no status
+ * Records an idle helper's tiers. A helper that has not reported a status yet gets its row here, with no status
  * (`reported_at = 0`, as `addHelper` makes it).
  */
-export async function markHelperIdle(db: Db, caller: ClaimCaller, a: { now: number; tiers: string[]; repos: string[] | null }): Promise<void> {
+export async function markHelperIdle(db: Db, caller: ClaimCaller, a: { now: number; tiers: string[] }): Promise<void> {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.remote_helpers")
     .values({
       token_id: caller.tokenId, login: caller.login, readiness: "paused", harness: "claude", models: "{}", reserve: JSON.stringify(DEFAULT_RESERVE), reported_at: 0,
-      idle_claim_at: a.now, idle_tiers: JSON.stringify(a.tiers), idle_repos: a.repos ? JSON.stringify(a.repos) : null, login_renews_at: null,
+      idle_claim_at: a.now, idle_tiers: JSON.stringify(a.tiers), idle_repos: null, login_renews_at: null,
     })
     .onConflict((oc) => oc.column("token_id").doUpdateSet(excluded(["idle_claim_at", "idle_tiers", "idle_repos"]))));
   dropSnapshotCache(db);

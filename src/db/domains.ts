@@ -84,11 +84,14 @@ export function domainLocks(keys: readonly string[]): DomainLock[] {
     const cls = classOf(key) as DomainClass;
     const rank = DOMAIN_CLASSES.indexOf(cls);
     if (rank < 0 || !key) throw new Error(`db: unknown writer-lock domain "${key}" (classes: ${DOMAIN_CLASSES.join(", ")})`);
-    const k1 = DOMAIN_LOCKS + rank, k2 = hash32(key);
-    out.set(`${k1}:${k2}`, { key, cls, k1, k2 });
+    const lock = { key, cls, k1: DOMAIN_LOCKS + rank, k2: hash32(key) };
+    out.set(lockId(lock), lock);
   }
   return [...out.values()].sort((a, b) => a.k1 - b.k1 || a.k2 - b.k2);
 }
+
+/** The lock a domain takes: two keys whose hashes collide within one class share it, and holding one holds the other. */
+export const lockId = (l: DomainLock): string => `${l.k1}:${l.k2}`;
 
 /** The statements that take `locks`, for the BEGIN round trip. */
 export const domainLockSql = (locks: readonly DomainLock[]): string[] => locks.map((l) => `SELECT pg_advisory_xact_lock(${l.k1}, ${l.k2})`);

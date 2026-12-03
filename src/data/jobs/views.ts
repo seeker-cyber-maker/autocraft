@@ -292,13 +292,18 @@ export async function isRunning(db: Db, probes: { step: string; repo: string }[]
 }
 
 /** Open task runs, queued task jobs, running jobs and parked jobs, for the runner's scale reading. */
-export async function loadScaleCounts(db: Db): Promise<{ taskRuns: number; queuedTasks: number; runningJobs: number; parkedJobs: number }> {
+export async function loadScaleCounts(db: Db): Promise<{ taskRuns: number; queuedTasks: number; runningJobs: number; parkedJobs: number; tasksInFlight: number; tasksActive: number }> {
   const q = queryDb(db);
-  const [runs, queued, running, parked] = await db.together(() => Promise.all([
+  const [runs, queued, running, parked, tasks] = await db.together(() => Promise.all([
     q.get(q.k.selectFrom("task_runs").select((eb) => eb.fn.countAll<number>().as("n")).where("ended_at", "is", null)),
     q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("step", "=", "task")),
     q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "running")),
     q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "waiting")),
+    // In flight as task admission counts it (src/runner/admission.ts taskCounts): running, parked, or queued to resume.
+    q.all(q.k.selectFrom("jobs").select((eb) => ["state", eb.fn.countAll<number>().as("n")]).where("step", "=", "task")
+      .where((eb) => eb.or([eb("state", "in", ["running", "waiting"]), eb.and([eb("state", "=", "queued"), eb("resumes", ">", 0)])])).groupBy("state")),
   ]));
-  return { taskRuns: Number(runs?.n ?? 0), queuedTasks: Number(queued?.n ?? 0), runningJobs: Number(running?.n ?? 0), parkedJobs: Number(parked?.n ?? 0) };
+  const inState = (st: string): number => Number(tasks.find((r) => r.state === st)?.n ?? 0);
+  return { taskRuns: Number(runs?.n ?? 0), queuedTasks: Number(queued?.n ?? 0), runningJobs: Number(running?.n ?? 0), parkedJobs: Number(parked?.n ?? 0),
+    tasksInFlight: tasks.reduce((n, r) => n + Number(r.n), 0), tasksActive: inState("running") };
 }

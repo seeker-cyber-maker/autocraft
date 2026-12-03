@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { groupsOf, parseSettings, planCpu, quantity, stepCpu, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { groupsOf, parseSettings, planCpu, preferWorkers, quantity, stepCpu, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
 import { warmKeyOf } from "../src/build/tasks.ts";
@@ -37,7 +37,7 @@ test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs
   assert.equal(quantity(step.resources.limits.memory), last.memory.limitBytes);
   assert.ok(taskRequest(s, last.memory).memBytes >= quantity(step.resources.requests.memory), "the reservation covers the step pod");
   const unplaced = stepPod({ ...ctx, node: null }, "rust-stable:test", "autocraft:test", plan, groupsOf(plan)[0]!, prepared, false, "app") as { spec: Record<string, any> };
-  assert.equal(unplaced.spec.affinity, undefined);
+  assert.deepEqual(unplaced.spec.affinity, preferWorkers(), "an unplaced step pod is pinned to no node and only prefers workers");
   await db.close();
 });
 

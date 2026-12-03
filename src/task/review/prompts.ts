@@ -12,6 +12,8 @@ import { diffIndex, MAX_DIFF_CHARS, overReadLimit, type IndexEntry } from "./dif
 
 /** Where the delta of a delta review is placed: what the PR's own diff gained and lost since the accepted head. */
 export const DELTA_PATH = `${INPUT_DIR}/delta.diff`;
+/** A post-merge review's diff of AutoCraft's CI fix of the merge car that landed the PR (src/task/review/context.ts). */
+export const CAR_FIX_PATH = `${INPUT_DIR}/car-fix.diff`;
 
 export const BODY_CHARS = 8000;
 

@@ -190,7 +190,12 @@ export async function hello(db: Db, id: string, body: unknown): Promise<{ envId:
   return { envId: id, label: r.label, slots: r.slots };
 }
 
-export type EnvHealth = { state: "warn" | "fail"; text: string; since: string };
+export type EnvHealth = { state: "warn" | "fail"; text: string; since: string; headWait?: EnvHeadWait };
+/**
+ * Under cluster capacity, the head of the build queue that no node had room for (its CPU and memory request) and how many build
+ * pods of the environment's default size would fit beside it: the idle-while-waiting check (src/sched/idle.ts) reads it.
+ */
+export type EnvHeadWait = { cpuM: number; memBytes: number; fits: number };
 
 /**
  * The pod launcher's pass over a kubernetes environment: what its pods offer, its health (undefined keeps it), and, when

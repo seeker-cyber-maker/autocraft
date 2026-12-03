@@ -20,6 +20,7 @@ hardening-visibility.test.ts
 helper-supervision.test.ts
 helper-usage-reads.test.ts
 install-token.test.ts
+item-chat-rows.test.ts
 jev-cloudflare.test.ts
 kube-exec.test.ts
 lock.test.ts
@@ -45,6 +46,7 @@ reply-lint.test.ts
 repo-docs.test.ts
 runner-sec3.test.ts
 rustc-wrapper.test.ts
+sched-idle.test.ts
 search-github-url.test.ts
 sensitive.test.ts
 tarball-symlink.test.ts

@@ -135,16 +135,53 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
   const sent = new Set<string>();
   const at = deps.now().toISOString();
   const keep = new Set(kept.answers.keys());
-  /** Stores settled pairs, drops their kept Jev answers, and keeps the answers of `unsettled` (Jev unsure, Haiku still to ask). */
-  const save = async (rows: Verdicted[], unsettled: string[] = []): Promise<void> => {
-    const drop = rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)).filter((ref) => keep.has(ref));
-    await store(db, rows, at, { drop, keep: unsettled.map((ref) => ({ ref, hash: kept.hashOf.get(ref)!, answer: JSON.stringify(jevP.get(ref)), at })) });
-    for (const ref of drop) keep.delete(ref);
-    for (const ref of unsettled) keep.add(ref);
-    for (const r of rows) {
-      c.checked++;
-      c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1;
+  /** Saves not written yet, each with the settling of the promise its caller awaits. */
+  const queued: { rows: Verdicted[]; unsettled: string[]; resolve: () => void; reject: (e: unknown) => void }[] = [];
+  /** The loop writing `queued`, while one runs. */
+  let writing: Promise<void> | null = null;
+  /**
+   * Writes everything queued in one store at a time, so the job's units, running at once, never wait for the writer lock on
+   * more than one write: each waits on the job's one pool connection, and a queue of writes there outlasts any wait.
+   */
+  const writeQueued = async (): Promise<void> => {
+    /** Writes `group` in one store and resolves its callers. When the store fails, a lone entry's caller is rejected; a larger group is left for the caller to retry. */
+    const writeGroup = async (group: typeof queued): Promise<boolean> => {
+      const rows = group.flatMap((b) => b.rows);
+      const settled = new Set(rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)));
+      const unsettled = [...new Set(group.flatMap((b) => b.unsettled))].filter((ref) => !settled.has(ref));
+      const drop = [...settled].filter((ref) => keep.has(ref));
+      try {
+        await store(db, rows, at, { drop, keep: unsettled.map((ref) => ({ ref, hash: kept.hashOf.get(ref)!, answer: JSON.stringify(jevP.get(ref)), at })) });
+      } catch (e) {
+        if (group.length === 1) group[0]!.reject(e);
+        return false;
+      }
+      for (const ref of drop) keep.delete(ref);
+      for (const ref of unsettled) keep.add(ref);
+      for (const r of rows) {
+        c.checked++;
+        c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1;
+      }
+      for (const b of group) b.resolve();
+      return true;
+    };
+    while (queued.length) {
+      const batch = queued.splice(0);
+      // A failed batch is written again one entry at a time, so one bad row rejects only its own caller.
+      if (!await writeGroup(batch)) for (const b of batch.length > 1 ? batch : []) await writeGroup([b]);
     }
+    writing = null;
+  };
+  /**
+   * Stores settled pairs, drops their kept Jev answers, and keeps the answers of `unsettled` (Jev unsure, Haiku still to ask):
+   * with the other saves queued by then, once the write before has ended. Resolves once they are committed.
+   */
+  const save = (rows: Verdicted[], unsettled: string[] = []): Promise<void> => {
+    if (!rows.length && !unsettled.length) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      queued.push({ rows, unsettled, resolve, reject });
+      writing ??= writeQueued();
+    });
   };
   const row = (ref: string, haiku: PairVerdict | null, verdict: PairVerdict): Verdicted => ({ key: pairs.get(ref)!.k, jev: jevP.get(ref) ?? null, haiku, verdict });
   const jevVerdict = (ref: string): PairVerdict | null => alone.has(ref) ? null : settlePair(jevP.get(ref) ?? null, null);
@@ -159,8 +196,8 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
     }
     await save(first, unsettled);
   };
-  // One request per item; the candidates whose answer is kept are not asked again. Each request's answers are stored as soon as
-  // they come, so a job interrupted later (a restart while it waits for a Task Runner) does not ask Jev for them again.
+  // One request per item; the candidates whose answer is kept are not asked again. Each request's answers are stored by the next
+  // write, so a job interrupted later (a restart while it waits for a Task Runner) does not ask Jev for them again.
   await pool(asks.map((full) => async () => {
     const ask = { ...full, candidates: full.candidates.filter((c) => !kept.answers.has(c.ref)) };
     if (!ask.candidates.length) return;

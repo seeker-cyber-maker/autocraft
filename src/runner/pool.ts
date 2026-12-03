@@ -12,13 +12,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, openSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
+import { niceChild } from "./nice.ts";
 import { fileURLToPath } from "node:url";
 import type { Db } from "../db/index.ts";
 import { dbEnv } from "../db/open.ts";
 import { EXCLUSIVE_AT_ONCE, POOL_MAX } from "../db/postgres.ts";
 import { forwardListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
 import { envVar } from "../env.ts";
-import { BEAT_MS, isPoolMessage, POOL_KIND, type FromWorker, type ToWorker } from "./worker-main.ts";
+import { BEAT_MS, isPoolMessage, POOL_KIND, WORKER_LAG_MAX_MS, type FromWorker, type ToWorker } from "./worker-main.ts";
 
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 
@@ -58,8 +59,7 @@ export const workerJobs = (): number => Number(envVar("RUNNER_WORKER_JOBS")) || 
 export const workerMaxMb = (): number => Number(envVar("RUNNER_WORKER_MB")) || 3072;
 /** Jobs a worker gets before the next worker starts: below it jobs share a worker's memory, above it they spread over the workers. */
 export const WORKER_PACK = 8;
-/** A worker whose event-loop delay (p99 over a beat) is above this takes no new job: its jobs already wait for each other. */
-export const WORKER_LAG_MAX_MS = 500;
+export { WORKER_LAG_MAX_MS };
 /** A worker with no beat for this long is restarted: a job blocks its event loop (or it never got ready). */
 export const WORKER_HUNG_MS = 60_000;
 /** Worker crashes a job may be in before it runs in a process of its own. */
@@ -85,6 +85,10 @@ type Worker = {
   beatAt: number;
   rssMb: number;
   lagMs: number;
+  /** Workspaces whose tool calls it hosts (src/build/workspace-host.ts), as of its last beat. */
+  hosts: number;
+  /** The `fewest` last sent to it (ToWorker hosts); undefined before the first. */
+  fewest: number | null | undefined;
   exited: Promise<void>;
 };
 
@@ -126,6 +130,33 @@ export class WorkerPool {
 
   #takes(w: Worker): boolean {
     return !w.retiring && w.killAt === null && w.jobs.size < workerJobs() && w.rssMb < workerMaxMb() && w.lagMs < WORKER_LAG_MAX_MS;
+  }
+
+  /**
+   * Keeps a worker that takes workspaces running while the workers host workspace tool calls (setting workspace_tool_host
+   * `pool`), so the runner itself never serves them, whether or not jobs run in the pool: starts one when none runs, and
+   * another, up to the pool's size, when every running one lags (it takes no new workspace).
+   */
+  host(): void {
+    if (this.#closing) return;
+    const live = [...this.#workers.values()].filter((w) => !w.retiring && w.killAt === null);
+    if (live.some((w) => !w.ready || w.lagMs < WORKER_LAG_MAX_MS)) return;
+    if (live.length && live.length >= this.size) return;
+    const w = this.#spawn();
+    if (live.length) this.#o.log(`runner: every worker lags (event-loop delay p99 ${Math.min(...live.map((x) => x.lagMs))} ms or more); worker ${w.n} starts to host workspaces`);
+  }
+
+  /** Tells each worker the fewest workspaces another worker that takes them hosts, so a free workspace goes to the one hosting fewest. */
+  #spread(): void {
+    const ws = [...this.#workers.values()].filter((w) => w.ready && !w.retiring && w.killAt === null);
+    const taking = ws.filter((w) => w.lagMs < WORKER_LAG_MAX_MS);
+    for (const w of ws) {
+      const others = taking.filter((x) => x !== w).map((x) => x.hosts);
+      const fewest = others.length ? Math.min(...others) : null;
+      if (fewest === w.fewest) continue;
+      w.fewest = fewest;
+      this.#send(w, { k: POOL_KIND, op: "hosts", fewest });
+    }
   }
 
   /**
@@ -228,9 +259,10 @@ export class WorkerPool {
     } finally {
       closeSync(fd);
     }
+    niceChild(child, this.#o.log);
     if (this.#o.forward) forwardListens(this.#o.db, child);
     let spawnError: string | null = null;
-    const w: Worker = { n, child, ready: false, queue: [], jobs: new Map(), retiring: false, killAt: null, beatAt: Date.now(), rssMb: 0, lagMs: 0, exited: Promise.resolve() };
+    const w: Worker = { n, child, ready: false, queue: [], jobs: new Map(), retiring: false, killAt: null, beatAt: Date.now(), rssMb: 0, lagMs: 0, hosts: 0, fewest: undefined, exited: Promise.resolve() };
     child.on("error", (e) => (spawnError = e.message));
     child.on("message", (m: unknown) => {
       if (isPoolMessage(m)) this.#onMessage(w, m as FromWorker);
@@ -238,6 +270,7 @@ export class WorkerPool {
     w.exited = new Promise<void>((resolve) => {
       child.on("close", (code, signal) => {
         if (this.#workers.get(n) === w) this.#workers.delete(n);
+        this.#spread();
         const ordered = w.killAt !== null || w.retiring || this.#closing;
         const how = spawnError ?? (signal ? `ended on ${signal}` : `exited with code ${code}`);
         if (w.jobs.size) this.#o.log(`runner: worker ${n} (pid ${child.pid}) ${how} with ${w.jobs.size} jobs${ordered ? "" : "; they resume"}`);
@@ -263,6 +296,8 @@ export class WorkerPool {
       w.beatAt = Date.now();
       w.rssMb = m.rssMb;
       w.lagMs = m.lagMs;
+      w.hosts = m.hosts;
+      this.#spread();
     } else if (m.op === "ended") {
       const e = w.jobs.get(m.id);
       if (!e) return;

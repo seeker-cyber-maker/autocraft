@@ -486,6 +486,7 @@ export const STEPS: StepDef[] = [
     description: "Runs the item core's reducer for every item whose wait ends by time: a failure backoff, a limit until its time, and an unhealthy layer once an hour. Events re-check items as they happen; this is the one re-check made by the clock. Calls no model and writes nothing to GitHub.",
     stage: CORE_STAGE,
     requires: "operator",
+    priority: 1,
     models: [],
     params: [],
     run: async (ctx) => {
@@ -558,14 +559,15 @@ export const STEPS: StepDef[] = [
   {
     name: "sweep",
     title: "Sweep the item core",
-    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. Calls no model and writes nothing to GitHub.",
+    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. A sweep that a runner restart interrupted goes on where it stopped. Calls no model and writes nothing to GitHub.",
     stage: CORE_STAGE,
     requires: "operator",
+    priority: 1,
     models: [],
     params: [],
     run: async (ctx) => {
       const { sweepStep } = await import("./core-steps.ts");
-      const r = await sweepStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log });
+      const r = await sweepStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
       ctx.acted(r.did);
       return r.note ?? `${r.did} items corrected`;
     },

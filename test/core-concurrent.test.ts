@@ -233,6 +233,41 @@ test("a serializable write that joins a declared write runs again with its domai
   }
 });
 
+test("a serializable write runs again once per join it did not take first: a declared one of a class left out, and one joining two keys of one lock", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const a = await t.open();
+    await a.prepare("INSERT INTO r (id, v) VALUES (1, 0)").run();
+    let tries = 0;
+    const once = async (write: () => Promise<unknown>): Promise<number> => {
+      tries = 0;
+      await write();
+      return tries;
+    };
+    const step = async () => {
+      if (++tries > 4) throw new Error("the write keeps running again");
+      await a.prepare("UPDATE r SET v = v + 1 WHERE id = 1").run();
+    };
+    // `item` is not enabled, so the declared write runs SERIALIZABLE and takes the job queue's domain first once it joined it.
+    await setDomains(a, "jobs");
+    assert.equal(await once(() => a.write(async () => {
+      await step();
+      await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('jobs')").run(), { locks: [JOBS_DOMAIN] });
+    }, { locks: [A] })), 2);
+    // Two item keys whose hashes collide take one lock: holding it covers a join of either.
+    const [c1, c2] = ["item:org/app#21748", "item:org/app#312006"];
+    assert.equal(domainLocks([c1, c2]).length, 1, "the keys share a lock");
+    await setDomains(a, "item");
+    assert.equal(await once(() => a.write(async () => {
+      await step();
+      await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('c1')").run(), { locks: [c1] });
+      await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('c2')").run(), { locks: [c2] });
+    })), 2);
+  } finally {
+    await t.close();
+  }
+});
+
 test("a serializable write that took a domain first and committed by a batch releases it: a declared write of that domain runs next", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
   const t = await testDatabase(SCHEMA);
   try {

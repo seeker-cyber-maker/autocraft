@@ -172,7 +172,9 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
   } catch (e) {
     if (e instanceof BadArgs) return { text: e.message, isError: true };
     console.error(`task tool ${server}/${name}: ${(e as Error).stack ?? e}`);
-    return { text: "the tool failed; the error is logged", isError: true };
+    // The session and the transcript get the error itself, so a failure is never a mystery to whoever reads them.
+    const said = String((e as Error)?.message ?? e).replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
+    return { text: `failed: AutoCraft could not serve the tool (${said}); this is AutoCraft's fault, not the change's`, isError: true };
   }
 }
 

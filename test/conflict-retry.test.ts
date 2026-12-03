@@ -26,3 +26,15 @@ test("a push error is read by its cause: a workflow-file refusal, a moved branch
   assert.equal(infraOf(new KubeError(404, "exec in ws-28: pods \"ws-28\" not found")), null);
   assert.equal(infraOf(new Error("the stream closed without an exit status (1006)")), null);
 });
+
+test("a cluster API call that fails for a moment and a database lock timeout are infra failures of their layer; a refusal is not", async () => {
+  const { infraLayerOf } = await import("../src/effects/infra.ts");
+  const pods = "GET /api/v1/namespaces/craft-builds/pods";
+  for (const e of [
+    new KubeError(0, `${pods}: timed out`),
+    new KubeError(503, `${pods}: HTTP 503 apiserver not ready`),
+    new KubeError(0, `${pods}: connect ECONNREFUSED 10.43.0.1:443`),
+  ]) assert.equal(infraLayerOf(e), "cluster");
+  assert.equal(infraLayerOf(Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" })), "database");
+  assert.equal(infraLayerOf(new KubeError(403, `${pods}: HTTP 403 forbidden`)), null);
+});

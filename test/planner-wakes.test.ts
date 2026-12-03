@@ -135,8 +135,8 @@ describe("an idle system's bookkeeping does not make the planner due", async () 
   });
 
   test("a caller's poll", async () => {
-    await markHelperIdle(db, { tokenId: 1, login: "mia" } as never, { now: Date.now(), tiers: [], repos: null });
-    assert.equal(await wakes(db, () => markHelperIdle(db, { tokenId: 1, login: "mia" } as never, { now: Date.now() + 1000, tiers: [], repos: null })), false);
+    await markHelperIdle(db, { tokenId: 1, login: "mia" } as never, { now: Date.now(), tiers: [] });
+    assert.equal(await wakes(db, () => markHelperIdle(db, { tokenId: 1, login: "mia" } as never, { now: Date.now() + 1000, tiers: [] })), false);
   });
 
   test("a sync that changes nothing", async () => {

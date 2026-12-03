@@ -8,6 +8,8 @@ import { JOBS_DOMAIN } from "../../db/domains.ts";
 import { domainWrite } from "../../db/domain-write.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
 import { LIVE_JOB_STATES } from "./fragments.ts";
+import { onMergePath, type Goal, type ItemKind } from "../../item/contract.ts";
+import type { TaskKind, TaskScope } from "../../task/contract.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
@@ -227,21 +229,30 @@ export async function claimCliJob(db: Db, o: { step: string; params: Record<stri
 }
 
 /**
- * For queued `task` jobs (`jobs`: id with the item its params name), whether the item is a person's work (started or approved by
- * someone other than the automatic merge rule, `person`) and its weight; jobs whose item has no row are left out.
+ * For queued `task` jobs (`jobs`: id with the item and the task its params name), whether the item is a person's work (started or
+ * approved by someone other than the automatic merge rule, `person`), its weight, and whether the task is on the merge path
+ * (src/item/contract.ts onMergePath); jobs whose item has no row are left out.
  */
-export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number }>> {
-  const out = new Map<number, { person: boolean; weight: number }>();
+export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number; task: number | null }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number; mergePath: boolean }>> {
+  const out = new Map<number, { person: boolean; weight: number; mergePath: boolean }>();
   if (!jobs.length) return out;
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.started_by", "s.approved_by", "s.weight"])
-    .where(kx.refIn(db, "s", jobs.map((j) => [j.repo, j.number] as const))), { label: "jobs.taskJobItems" });
+  const taskIds = jobs.flatMap((j) => (j.task === null ? [] : [j.task]));
+  const [rows, tasks] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.kind", "s.goal", "s.started_by", "s.approved_by", "s.weight"])
+      .where(kx.refIn(db, "s", jobs.map((j) => [j.repo, j.number] as const))), { label: "jobs.taskJobItems" }),
+    taskIds.length ? q.all(q.k.selectFrom("main.tasks").select(["id", "kind", "scope", "pushes"]).where("id", "in", taskIds), { label: "jobs.taskJobKinds" }) : Promise.resolve([]),
+  ]));
   const byItem = new Map(rows.map((r) => [`${r.repo}#${Number(r.number)}`, r]));
+  const byTask = new Map(tasks.map((t) => [Number(t.id), t]));
   for (const j of jobs) {
     const r = byItem.get(`${j.repo}#${j.number}`);
     if (!r) continue;
     const person = [r.started_by, r.approved_by].some((b) => !!b && b !== autoRule);
-    out.set(j.id, { person, weight: Number(r.weight ?? 0) });
+    const t = j.task === null ? undefined : byTask.get(j.task);
+    const row = { kind: r.kind as ItemKind, goal: r.goal as Goal | null, approved: r.approved_by ? { login: r.approved_by } : null };
+    const mergePath = !!t && onMergePath({ kind: t.kind as TaskKind, scope: t.scope as TaskScope | null, pushes: !!t.pushes }, row);
+    out.set(j.id, { person, weight: Number(r.weight ?? 0), mergePath });
   }
   return out;
 }

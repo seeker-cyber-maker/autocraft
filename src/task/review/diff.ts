@@ -16,7 +16,10 @@ export function diffCacheDir(): string {
   return envVar("DIFF_CACHE") ?? join(homedir(), ".cache/autocraft/diffs");
 }
 
-/** `at`: on a diff GitHub does not serve (`tooLarge`), the PR's head and base commits it would have compared, for git to diff instead. */
+/**
+ * `at`: on a diff GitHub does not serve after it read the pull request at the wanted head (over its size limit, `tooLarge`, or a
+ * failed compare), the PR's head and base commits it would have compared, for git to diff instead.
+ */
 export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: { head: string; base: string } };
 /** `head`: the commit the diff must be of; the fetch fails when the PR is no longer at it. */
 export type DiffFetcher = (repo: string, number: number, head?: string) => Promise<DiffResult>;
@@ -25,7 +28,7 @@ export type DiffFetcher = (repo: string, number: number, head?: string) => Promi
 export const ghDiff: DiffFetcher = async (repo, number, head) => {
   const slug = slugOf(repo);
   const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.sha, .base.ref, .changed_files, .additions, .deletions] | join(" ")']);
-  if (view.code !== 0) return { ok: false, tooLarge: false, error: view.err.trim().slice(0, 300) };
+  if (view.code !== 0) return { ok: false, tooLarge: false, error: `the pull request: ${view.err.trim()}`.slice(0, 300) };
   const [liveHead, baseSha, baseRef, changedFiles, additions, deletions] = view.out.trim().split(" ");
   if (!liveHead || !baseSha || !baseRef) return { ok: false, tooLarge: false, error: "the pull request could not be read" };
   if (head && liveHead !== head) return { ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}` };

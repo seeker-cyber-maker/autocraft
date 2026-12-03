@@ -22,7 +22,10 @@ const CALL_TIMEOUT_MS = 30_000;
 /** Short, so a slow or unreachable registry does not hold a repo's read and use up the poll's BUDGET_MS. */
 const IMAGE_TIMEOUT_MS = 5_000;
 const CONCURRENCY = 4;
-/** A repo last read longer ago than this (it was untracked, or reads failed) starts a new baseline instead of recording the gap as one spike. */
+/**
+ * A repo last read longer ago than this (it was untracked, or reads failed) starts a new baseline instead of recording the gap as one spike;
+ * so does an image whose registry read failed for longer than this, even while the repo's GitHub assets were read.
+ */
 export const STALE_MS = 6 * 3600_000;
 
 export interface GhAsset { id: number; name: string; download_count: number }
@@ -75,7 +78,9 @@ export const imageAssetId = (repo: string, registry: string): number => -(parseI
 
 /**
  * Stores one repo's reading. A repo never read before, or last read more than STALE_MS ago, gets a baseline: counts are kept,
- * no increase is recorded. An asset GitHub stops listing is marked gone (history stays) and picks up where it was if it returns.
+ * no increase is recorded. A container image gets a baseline on its own too, when it has no stored row or its last good read is more than
+ * STALE_MS old (a registry outage), even if the repo itself was read meanwhile.
+ * An asset GitHub stops listing is marked gone (history stays) and picks up where it was if it returns.
  * `state` is the stored state of at least this repo (`pollReleases` loads it once for all repos).
  */
 export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: number, state?: ReleaseState): Promise<void> {
@@ -101,7 +106,8 @@ export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: 
   const byDate = (a: GhRelease, b: GhRelease): number => Date.parse(b.published_at ?? b.created_at ?? "") - Date.parse(a.published_at ?? a.created_at ?? "");
   const newest = counted.filter((r) => !r.prerelease).sort(byDate)[0];
   // Image pulls are counted as Linux Flatpak downloads of the newest full release (the newest nightly when there is none). A new image
-  // starts at its count without an increase, so the all-time pulls before tracking do not land in one hour.
+  // starts at its count without an increase, so the all-time pulls before tracking do not land in one hour; so does an image whose last good
+  // read is older than STALE_MS (its stored row is only written when a read succeeds), so the pulls of a long registry outage do not either.
   // shortcut: an image's pulls carry no version, so its recorded increases follow it to each newer release; split per tag if versions matter.
   const host = newest ?? [...counted].sort(byDate)[0];
   const images = new Set<number>();
@@ -109,10 +115,11 @@ export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: 
     const id = imageAssetId(repo, img.registry);
     images.add(id);
     if (img.pulls === null) continue;
-    const prev = known.assets.get(id)?.downloads;
+    const stored = known.assets.get(id);
+    const stale = stored === undefined || now - Date.parse(stored.updatedAt) > STALE_MS;
     assets.push({
       asset_id: id, repo, release_id: host!.id, tag: host!.tag_name, release_name: host!.name, published_at: host!.published_at ?? host!.created_at ?? null, prerelease: host!.prerelease ? 1 : 0,
-      name: img.image, platform: "linux", processor: "unknown", format: "flatpak", downloads: img.pulls, delta: baseline || prev === undefined ? 0 : img.pulls - prev,
+      name: img.image, platform: "linux", processor: "unknown", format: "flatpak", downloads: img.pulls, delta: baseline || stale ? 0 : img.pulls - stored.downloads,
     });
   }
   await mirror.saveReleaseReadings(db, [{

@@ -2,7 +2,9 @@
 // shapes the parser reads from the equivalent words (commandsOf in request.ts), and the text the item's history records for it.
 // Instructions are passed on as given; nothing here reads them for command words.
 import { t } from "../i18n/index.ts";
-import { availableEntries, entryNamed, type RegistryEntry } from "../skills/registry.ts";
+import type { Facts } from "../item/contract.ts";
+import { availableEntries, entryNamed, type RegistryEntry, type Take } from "../skills/registry.ts";
+import { applicable } from "./apply.ts";
 import type { Command } from "./contract.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type WeightWord } from "./parsed.ts";
 import { readClose } from "./parse.ts";
@@ -21,7 +23,7 @@ export const runnableSkillNames = (): string[] => availableEntries().map((e) => 
 export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCommands {
   const no = (line: string): SkillCommands => ({ ok: false, line });
   const e = entryNamed(name);
-  if (!e) return no(t("{name} is not a skill. Skills: {names}.", { name, names: runnableSkillNames().join(", ") }));
+  if (!e) return no(t("{name} is not a skill. Skills: {names}. run_skill with only the item (autocraft skill <item>) lists the skills that fit it now.", { name, names: runnableSkillNames().join(", ") }));
   if (!e.available) return no(t("{name} is not available yet.", { name: e.name }));
   const words = a.instructions?.trim() || undefined;
   if (words && words.length > COMMAND_TEXT_MAX) return no(t("The instructions are longer than {n} characters.", { n: COMMAND_TEXT_MAX }));
@@ -103,4 +105,86 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
   if (!out.length) return no(t("{name} runs nothing here.", { name: e.name }));
   const text = `${e.name}${merge && !e.approvesMerge ? " and merge" : ""}${parts ? ` ${parts.join(", ")}` : ""}${words ? `: ${words}` : ""}`;
   return { ok: true, entry: e, commands: out, text };
+}
+
+/** A skill that fits an item as it is now: its run_skill arguments (required ones marked) and one example of them. */
+export type SkillFit = { entry: RegistryEntry; args: string[]; example: SkillArgs };
+
+/** What a run_skill argument holds for each thing an entry takes. */
+const TAKE_ARG: Record<Take, () => string> = {
+  instructions: () => "instructions",
+  parts: () => "parts",
+  item: () => t("instructions (the pull request)"),
+  reason: () => t("instructions (the close reason)"),
+  words: () => t("instructions (words for the author)"),
+  weight: () => t("instructions (the weight)"),
+};
+
+/**
+ * The runnable skills that fit the item as it is now, in registry order: those of its kind whose commands, with arguments drawn
+ * from the item (an open part, a pull request it waits on, words), the item takes (applicable). On a merged or closed item that
+ * leaves ask. A skill listed here can still be refused when sent, for example when no Task Runner can take it.
+ */
+export function skillsFor(f: Facts): SkillFit[] {
+  const row = f.row;
+  const open = row.parts.filter((p) => p.state === "planned" || p.state === "listed").map((p) => p.n);
+  const linked = (f.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
+  const offDefault = f.links?.offDefault ?? [];
+  const pin = offDefault[0];
+  const waited = linked[0] ? `${linked[0].item.repo}#${linked[0].item.number}` : pin ? `${pin.upstream}@${pin.commit.slice(0, 12)}` : null;
+  const branches = f.kind === "pr" ? { base: f.github.base, defaultBranch: f.github.defaultBranch } : null;
+  const repo = f.item.repo;
+  const out: SkillFit[] = [];
+  for (const e of availableEntries()) {
+    if (!e.applies.kinds.includes(f.kind)) continue;
+    if (e.applies.needs === "parts" && !open.length) continue;
+    const sample: SkillArgs = e.name === "drop" ? { parts: [open[0]!] }
+      : e.name === "ignore" ? (waited ? { instructions: waited } : {})
+      : e.name === "weight" ? { instructions: "high" }
+      : e.name === "ask" || e.name === "do" ? { instructions: t("<your words>") }
+      : {};
+    const got = skillCommands(e.name, sample, repo);
+    if (!got.ok || !applicable(row, got.commands, linked, branches, offDefault).ok) continue;
+    const required = !skillCommands(e.name, {}, repo).ok;
+    const args = e.takes.map((k, i) => `${TAKE_ARG[k]()}${required && i === 0 ? ` ${t("(required)")}` : ""}`);
+    if (MERGEABLE.has(e.name) && !e.approvesMerge) args.push("approveMerge");
+    out.push({ entry: e, args: [...new Set(args)], example: exampleOf(e, sample, open, repo) });
+  }
+  return out;
+}
+
+/**
+ * One example of an entry's arguments: the sample, with the registry example's words when it has them and they are valid. An entry
+ * that takes an item or a close reason gets no registry words: they name an item (#12, photocraft#812) that is unrelated to this one.
+ */
+function exampleOf(e: RegistryEntry, sample: SkillArgs, open: readonly number[], repo: string): SkillArgs {
+  const withParts: SkillArgs = e.takes.includes("parts") && open.length && !sample.parts ? { ...sample, parts: [open[0]!] } : sample;
+  if (!e.takes.some((k) => k !== "parts") || e.takes.includes("item") || e.takes.includes("reason")) return withParts;
+  const ex = e.example.trim();
+  const rest = ex.toLowerCase().startsWith(e.name) ? ex.slice(e.name.length).replace(/^[:\s]+/, "") : "";
+  if (!rest || /^and\b/i.test(rest)) return withParts;
+  const words = { ...withParts, instructions: rest };
+  return skillCommands(e.name, words, repo).ok ? words : withParts;
+}
+
+/** The registry entry a command runs as, for naming its steps; null for a yes or an answer, which run the open question. */
+export function entryOfCommand(c: Command): RegistryEntry | null {
+  switch (c.word) {
+    case "yes": case "answer": return null;
+    case "merge": return entryNamed(c.fullReview ? "review and merge" : "merge");
+    case "implement": return entryNamed(c.reviewFirst ? "review and implement" : c.thenMerge ? "implement and merge" : "implement");
+    case "plan": return entryNamed(c.thenMerge ? "review and plan and merge" : c.reviewFirst ? "review and plan" : "plan");
+    case "fix": return entryNamed(c.parts ? "fix" : "fix-up");
+    case "do": return entryNamed(c.form === "push" ? "do" : "ask");
+    default: return entryNamed(c.word);
+  }
+}
+
+/**
+ * An entry's tasks in order, as the confirmations name them: optional tasks marked, and the task after which the work comes back
+ * to the person, unless the merge is approved (`merging`). An entry with no task only changes the item's state.
+ */
+export function stepsText(e: RegistryEntry, merging: boolean): string {
+  if (!e.steps.length) return t("no task: it changes the item's state");
+  return e.steps.map((s) => `${s.task}${s.optional ? ` ${t("(if needed)")}` : ""}${s.back && !merging ? ` ${t("(comes back to you here)")}` : ""}`).join(", ");
 }

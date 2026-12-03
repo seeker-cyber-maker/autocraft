@@ -111,6 +111,31 @@ describe("workspace tool host", async () => {
     }
   });
 
+  test("a free workspace goes to the host holding fewer: one holding more waits before it takes one", { timeout: 30_000 }, async () => {
+    const mine = new Set<number>();
+    const count = (h: WorkspaceHost | undefined) => (h?.held ?? []).filter((id) => mine.has(id)).length;
+    let a: WorkspaceHost | undefined, b: WorkspaceHost | undefined;
+    // As a pool worker yields (src/runner/worker-main.ts): per workspace held beyond the fewest the other host holds.
+    const yieldOf = (self: () => WorkspaceHost | undefined, other: () => WorkspaceHost | undefined) => () => Math.max(0, count(self()) - count(other())) * 300;
+    const ac = new AbortController();
+    a = startWorkspaceHost(db, ac.signal, { holder: `${hostname()}:${process.pid}-sa`, sessionOf: () => recording([], "a"), accepting: () => true, yieldMs: yieldOf(() => a, () => b) });
+    // b is the slower to take: without the wait a would take every workspace.
+    const slow = async () => { await new Promise((r) => setTimeout(r, 100)); return true; };
+    b = startWorkspaceHost(db, ac.signal, { holder: `${hostname()}:${process.pid}-sb`, sessionOf: () => recording([], "b"), accepting: slow, yieldMs: yieldOf(() => b, () => a) });
+    try {
+      for (let i = 0; i < 4; i++) {
+        const s = await session();
+        mine.add(s.ws);
+        assert.equal((await relayWorkspaceCall(db, s, "read", {}, { live })).isError, undefined);
+        // The model call ends; its workspace stays held until idle, so it still counts.
+        await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+      }
+      assert.deepEqual([count(a), count(b)], [2, 2], "the four workspaces spread over both hosts");
+    } finally {
+      ac.abort();
+    }
+  });
+
   test("a lease whose holder ran out or exited is taken over: shells re-attach, other running calls fail, queued ones run", { timeout: 30_000 }, async () => {
     const s = await session();
     const ran: { row: number; tool: string; by: string }[] = [];

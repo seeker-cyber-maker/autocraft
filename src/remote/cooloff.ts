@@ -1,5 +1,5 @@
-// Cool-off of the user-local mode, per Task Runner credential: a runner that keeps losing leases (no heartbeat, past a time limit) or
-// keeps failing calls (`ok: false` replies in a row) gets no calls for a while, so a broken runner stops holding and failing calls
+// Cool-off of the user-local mode, per Task Runner credential: a runner that keeps losing leases (no heartbeat, past a time limit),
+// keeps giving its bound calls back (offline, not ready: src/runner/core-route.ts giveBackCheck) or keeps failing calls (`ok: false` replies in a row) gets no calls for a while, so a broken runner stops holding and failing calls
 // other runners could run, while the same person's other runners keep claiming. It binds that credential, so a new credential starts
 // without one; an operator ends it (`autocraft-server remote cooloff clear`). The rules live in the runners module (noteDrops, noteFailure); this file names them for feature code.
 import type { Db } from "../db/index.ts";

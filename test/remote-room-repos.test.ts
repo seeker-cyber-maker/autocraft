@@ -27,7 +27,7 @@ test("room is counted per repo: runners with disjoint repos, a call nobody may t
     await db.run(db.k.insertInto("access").values({ login, role }));
     const id = (await createToken(db, login, "helper", { kind: "runner" })).row.id;
     await storeStatus(db, id, login, parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
-    await markHelperIdle(db, { tokenId: id, login, role: role as Role }, { now: Date.now(), tiers: ["top"], repos: null });
+    await markHelperIdle(db, { tokenId: id, login, role: role as Role }, { now: Date.now(), tiers: ["top"] });
     return id;
   };
   const perm = async (login: string, repo: string, permission: string) =>
@@ -88,7 +88,7 @@ test("room and takers count only the runners whose users take the call's task (M
   await db.run(db.k.insertInto("access").values({ login: "olga", role: "operator" }));
   const id = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, id, "olga", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
-  await markHelperIdle(db, { tokenId: id, login: "olga", role: "operator" }, { now: Date.now(), tiers: ["top"], repos: null });
+  await markHelperIdle(db, { tokenId: id, login: "olga", role: "operator" }, { now: Date.now(), tiers: ["top"] });
   await setUserTasks(db, "olga", TASK_CHOICES.map((t) => t.id).filter((t) => t !== "dupes"));
   const room = async (repos: string[] | undefined, step: string) => await remoteRoom(db, 0, Date.now(), repos, step);
   assert.ok(await room(["deckcraft"], "fixissue") > 0);

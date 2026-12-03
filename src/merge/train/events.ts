@@ -27,9 +27,9 @@ export type MergeEvent =
   /**
    * The landing was refused. `canClear`: it can clear by itself (wait github); otherwise only a person can satisfy it. `retryAt`: it
    * is tried again then. `main`: the default branch head the refusal was read at; it counts only while main stays there. `batch`:
-   * the car whose landing was refused.
+   * the car whose landing was refused. `repin`: the car's repin failed again (src/merge/train/repin.ts); the core asks repin-failed.
    */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; retryAt?: string; main?: string; batch?: number }
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; retryAt?: string; main?: string; batch?: number; repin?: true }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-car"; item: ItemKey; head: string; car: number; place: CarPlace & { in: "car" } }
   /** Left car `car` without landing: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue. */
@@ -38,6 +38,14 @@ export type MergeEvent =
   | { kind: "ejected"; item: ItemKey; head: string; car: number; source: EjectSource; reason: string; failing: FailingTest[] }
   /** The PR does not merge onto `base` and has no resolution there: the core starts a conflict task onto that base. */
   | { kind: "needs-resolution"; item: ItemKey; head: string; base: string }
+  /**
+   * Car `car`, of the PRs `prs` in order, fails `failing` and its log traces to no PR. The PR is the car's last, at `head`: the core
+   * starts the triage of the car's `tip` (a ci-fix of the car), whose clear fix is kept for the PR onto `base` (the commit before its
+   * merge in the car), which the car builder merges in its place. Nothing is pushed to its branch.
+   */
+  | { kind: "needs-car-fix"; item: ItemKey; head: string; car: number; tip: string; base: string; prs: number[]; failing: FailingTest[] }
+  /** Car `car` stopped waiting for its triage (`reason`): the core cancels the task if it still runs, and the ask ends. */
+  | { kind: "car-fix-ended"; item: ItemKey; head: string; car: number; reason: string }
   /** The PR's place changed (queue wait, or car n of m and minutes left); the core's wait and status read it. */
   | { kind: "car-place"; item: ItemKey; head: string; place: CarPlace }
   /** The repo's queue runs dry (merge_dry_run): what the pass would have done with the item at `head`; nothing reached GitHub. */

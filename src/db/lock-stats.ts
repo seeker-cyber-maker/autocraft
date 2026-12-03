@@ -45,17 +45,21 @@ export type LockTimes = { writes: number; waitP50: number; waitP99: number; wait
  * What this process's writes took since `since`: its role and the times per lock kind (null: none of that kind); with
  * domains, how many declared transactions ran again after a deadlock or serialization failure (`domainRetries`) and how
  * many ran again under the writer lock exclusive because they reached state outside their domains (`domainRestarts`);
- * in serializable mode, how many tries of a write failed on a conflict and ran again (`serialRetries`) and how many writes
- * gave up after their last try (`serialFailures`).
+ * in serializable mode, how many tries of a write failed on a conflict and ran again (`serialRetries`), how many writes
+ * gave up after their last try (`serialFailures`), and how many tries ran again because they joined a declared write
+ * whose domains they had not taken first (`rejoins`), of them `itemRejoins` for a domain of one item, workspace, call or job
+ * (the site-wide ones, the job queue, the workspace slots and GitHub write budgets, are also logged per call site).
  */
 export type LockWindow = {
   role: DbRole; since: string; writer: LockTimes | null; shared?: LockTimes | null; named: LockTimes | null; rows: LockTimes | null;
   serializable?: LockTimes | null; domainRetries?: number; domainRestarts?: number; serialRetries?: number; serialFailures?: number;
+  rejoins?: number; itemRejoins?: number;
 };
 
 const fresh = () => ({ wait: new Hist(), hold: new Hist() });
 const freshWindow = () => ({
   since: new Date().toISOString(), writer: fresh(), shared: fresh(), named: fresh(), rows: fresh(), serializable: fresh(), retries: 0, restarts: 0, serialRetries: 0, serialFailures: 0,
+  rejoins: 0, itemRejoins: 0,
 });
 let window = freshWindow();
 
@@ -101,6 +105,12 @@ export function noteSerialFailure(): void {
   window.serialFailures++;
 }
 
+/** Counts a serializable try that runs again with the domains it joined taken first; `siteWide` when they are all site-wide. */
+export function noteRejoin(siteWide: boolean): void {
+  window.rejoins++;
+  if (!siteWide) window.itemRejoins++;
+}
+
 const r1 = (ms: number) => Math.round(ms * 10) / 10;
 const timesOf = (h: { wait: Hist; hold: Hist }): LockTimes | null => h.wait.n === 0 ? null : {
   writes: h.wait.n,
@@ -115,5 +125,6 @@ export function takeWriteLockTimes(): LockWindow {
   return {
     role: dbRole(), since: w.since, writer: timesOf(w.writer), shared: timesOf(w.shared), named: timesOf(w.named), rows: timesOf(w.rows),
     serializable: timesOf(w.serializable), domainRetries: w.retries, domainRestarts: w.restarts, serialRetries: w.serialRetries, serialFailures: w.serialFailures,
+    rejoins: w.rejoins, itemRejoins: w.itemRejoins,
   };
 }

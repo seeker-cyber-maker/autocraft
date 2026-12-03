@@ -39,8 +39,7 @@ export const CALLER_STALE_MS = 2 * SEEN_EVERY_MS + scaled(15_000);
  *
  * Write permission is the cached one (repo_permissions, roomCanWrite): only a non-write permission confirmed within
  * PERM_READ_TTL leaves a user out. A user with no fresh row for a repo counts for it, so a repo nobody's claim has looked at
- * lately still gets calls; the claim then checks the permission itself. The helper's repos are those of its last idle claim
- * (`idle_repos`) narrowed by the user's current My repos.
+ * lately still gets calls; the claim then checks the permission itself. The helper's repos are its user's current My repos.
  */
 export async function remoteRoom(db: Db, cls: number, nowMs: number = Date.now(), repos?: readonly string[], step?: string): Promise<number> {
   return roomOf(await roomState(db, nowMs), cls, repos, step);
@@ -95,7 +94,7 @@ function takersOf(st: RoomState): NonNullable<RoomState["takers"]> {
     canWrite: canWriteOf(s),
     list: st.ready.map((h) => {
       const set = settingsOf(s, h.login);
-      return { h, active: isActive(h, st.v.now), r: { login: h.login, role: h.role ?? "", repos: claimReposOf(set.repos, h.idleRepos ?? undefined), skip: skipsIn(set.skipTasks), items: itemFilterIn(s, h.login) } };
+      return { h, active: isActive(h, st.v.now), r: { login: h.login, role: h.role ?? "", repos: claimReposOf(set.repos), skip: skipsIn(set.skipTasks), items: itemFilterIn(s, h.login) } };
     }),
   };
 }
@@ -168,13 +167,15 @@ export type JobCalls = { repos?: readonly string[]; step?: string; refs?: readon
  * fewest such users first, the people whose started work a call is first (started.ts), else the user with the most slots left; a
  * call no user with a free slot takes reduces nobody's room. A job has room when the users who would take its calls (roomOf's
  * takers, its started work's owners first) have a slot left; `take` holds one of them for a job started, or one still preparing its call.
+ * `skipStep`: the queued calls of this step hold no room (task admission `inflight`, src/runner/admission.ts: task calls wait in
+ * their own claim order and leave the other steps' jobs the room).
  */
 export type JobRoom = {
   room(cls: number, c: JobCalls): number;
   take(cls: number, c: JobCalls): void;
 };
 
-export function jobRoom(st: RoomState): JobRoom {
+export function jobRoom(st: RoomState, o: { skipStep?: string } = {}): JobRoom {
   const nowMs = st.v.now, t = takersOf(st), sw = startedOf(st.v);
   // Free slots by lowercase login before any queued call, over every fresh, ready, active runner (Manual only ones serve started
   // work), each runner's within its own Max calls at once.
@@ -217,7 +218,7 @@ export function jobRoom(st: RoomState): JobRoom {
     const ahead: { all: string[]; owners: ReadonlySet<string> }[] = [];
     for (const r of st.queue.all) {
       // A call in a conversation's own slot holds none of the user's slots (calls.ts claimOrder); one bound to a user goes to them alone.
-      if (r.seen_at < nowMs - CALLER_STALE_MS || claimClass(r, nowMs) < cls || r.boundSlot) continue;
+      if (r.seen_at < nowMs - CALLER_STALE_MS || claimClass(r, nowMs) < cls || r.boundSlot || r.step === o.skipStep) continue;
       if (r.forLogin) ahead.push({ all: [r.forLogin.toLowerCase()], owners: new Set() });
       else ahead.push(takers({ prompt_id: r.prompt_id, repos: r.repos, step: r.step, refs: r.refs }));
     }

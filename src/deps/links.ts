@@ -5,6 +5,7 @@
 // reducer only reads what is stored. A manifest link is made only to an open PR, and kept while the head still pins that
 // commit or branch, whatever the other PR's state since: next() repins it once that PR merged, or asks once it closed.
 import type { Db } from "../db/index.ts";
+import { nextTurn } from "../loop-sections.ts";
 import { failPrDeps, findCycle, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openPrsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
 import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
@@ -147,13 +148,42 @@ export async function relinkPinners(db: Db, commits: readonly { repo: string; oi
  */
 export async function relinkNamers(db: Db, seen: readonly ItemKey[], at: string): Promise<void> {
   if (!seen.length) return;
-  const forms = seen.flatMap((k) => [`${k.repo}#${k.number}`, `/${k.repo}/pull/${k.number}`].map((f) => f.toLowerCase()));
-  const namers = (await openPrsNaming(db)).filter((x) => namesDependency(x.body) && forms.some((f) => {
-    const body = x.body.toLowerCase();
-    for (let i = body.indexOf(f); i >= 0; i = body.indexOf(f, i + 1)) if (!/\d/.test(body[i + f.length] ?? "")) return true;
-    return false;
-  }));
-  await relink(db, namers.map((x) => x.item), at, `named:${at}`);
+  const repos = new Map<string, string[]>();
+  for (const k of seen) repos.set(String(k.number), [...(repos.get(String(k.number)) ?? []), k.repo.toLowerCase()]);
+  // The open PRs' text runs to tens of megabytes: the read leaves out the texts without a seen number, and each text left is
+  // scanned once, in chunks that let the event loop turn.
+  const open = await openPrsNaming(db, seen.length <= NAMERS_NUMBERS_MAX ? seen.map((k) => k.number) : undefined), namers: ItemKey[] = [];
+  for (let i = 0; i < open.length; i++) {
+    if (i > 0 && i % NAMERS_PER_TURN === 0) await nextTurn();
+    const x = open[i]!;
+    if (namesDependency(x.body) && namesSeen(x.body.toLowerCase(), repos)) namers.push(x.item);
+  }
+  await relink(db, namers, at, `named:${at}`);
+}
+
+/** Open PR texts read between two turns of the event loop. */
+const NAMERS_PER_TURN = 500;
+/** Up to this many seen PRs, the read asks only for the texts that have one of their numbers. */
+const NAMERS_NUMBERS_MAX = 100;
+
+/**
+ * Whether `body` (lower case) names one of the seen PRs as `repo#n` or `/repo/pull/n` with no digit after `n`; `repos` lists
+ * each number's repos (lower case). One pass over each `#` and `/pull/` of the text, whatever the number of seen PRs.
+ */
+function namesSeen(body: string, repos: ReadonlyMap<string, readonly string[]>): boolean {
+  for (const [mark, lead] of [["#", ""], ["/pull/", "/"]] as const) {
+    for (let p = body.indexOf(mark); p >= 0; p = body.indexOf(mark, p + 1)) {
+      const from = p + mark.length;
+      let end = from;
+      while (end < body.length && body.charCodeAt(end) >= 48 && body.charCodeAt(end) <= 57) end++;
+      if (end === from) continue;
+      for (const r of repos.get(body.slice(from, end)) ?? []) {
+        const start = p - r.length - lead.length;
+        if (start >= 0 && body.startsWith(lead + r, start)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** These PRs closed without a merge: the items with a manifest link to one find theirs again, which may move to another PR. */

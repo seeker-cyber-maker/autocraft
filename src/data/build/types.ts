@@ -134,14 +134,14 @@ export type EnvRecord = Omit<BuildEnv, "settings"> & {
   keyHash: string; settings: unknown; health: EnvHealth | null; confidentialOnlineAt: string | null; operatorSlots: number; reportedSlots: number | null;
   confidentialSince: string | null; updatedBy: string | null; updatedAt: string | null; createdAt: string;
 };
-export type EnvHealth = { state: string; text: string; since: string };
+export type EnvHealth = { state: string; text: string; since: string; /** src/build/envs.ts EnvHeadWait. */ headWait?: { cpuM: number; memBytes: number; fits: number } };
 export type HealthPatch = { state: string; text: string };
 export type EnvPatch = { id: string; label?: string; kind?: string; enabled?: boolean; confidential?: boolean; settings?: unknown; keyHash?: string; slots?: number };
 export type ClaimPick = { id: number; head?: string; base?: string; plan?: TaskStep[] };
 export type ClaimFit = (task: TaskRecord) => boolean;
 export type ClaimInputs = {
   env: EnvRecord | null; running: number; candidates: TaskRecord[]; otherEnvs: EnvRecord[]; sizings: Map<string, RepoSizing>; warm: Map<string, WarmFacts>;
-  startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; tracked: Map<string, TrackedRepo>;
+  startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
 };
 export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
@@ -183,9 +183,12 @@ export type WorkspaceSource = { ids: number[] } | { env: string; states: Workspa
 /** `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod was created, with the bookkeeping of `result.acct`. */
 export type CallActivity = {
   running: { id: number; tool: string; deadlineAt: string }[];
-  background: { id: number; tool: string; startedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
+  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
 };
-export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased"> };
+/** `queuedSince`: per workspace whose bound calls are all queued, when the latest of them went into the queue (ms). */
+export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased">; queuedSince: Map<number, number> };
+/** A call bound to a workspace while it is queued or leased; `queuedSince` (ms) while it is queued. */
+export type BoundCall = { id: number; state: "queued" | "leased"; alone: boolean; queuedSince: number | null };
 /** `agent_login`, `progress` and `parent_id` are set only by the MCP Connector's workspace tools. */
 export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id" | "agent_login" | "progress" | "parent_id" | "held_by"> & { agent_login?: string | null; progress?: string | null; parent_id?: number | null; held_by?: string | null };
 export type ToolCallQuery = { tool?: string; n?: number; id?: number; ids?: number[] };
