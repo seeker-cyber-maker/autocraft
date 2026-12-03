@@ -4,8 +4,13 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
-import type { DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
+import { classOf, domainLockSql, domainLocks, domainsCover, JOBS_DOMAIN, lockId, RestartUnderWriter, WORKSPACE_SLOTS } from "./domains.ts";
+import { isConflict } from "./errors.ts";
+import { noteDomainRestart, noteDomainRetry, noteRejoin, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
+import { SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
+import type { BatchResult, DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
+import { refuseEnded } from "../runner/job-scope.ts";
 
 export type Op = "get" | "all" | "run";
 export type Args = readonly (Param | NamedParams)[];
@@ -17,6 +22,42 @@ export interface Tx {
   lockTimeoutMs?: number;
   /** The named lock the transaction takes in place of the writer lock (WriteOptions.lock). */
   lock?: string;
+  /** The transaction takes no writer lock (WriteOptions.rows). */
+  rows?: boolean;
+  /** The writer-lock domains the transaction declared (WriteOptions.locks), deduplicated. */
+  locks?: readonly string[];
+  /** Set by the engine at BEGIN: the transaction holds the writer lock shared with its domains' locks (Postgres, domains enabled). */
+  shared?: boolean;
+  /** A truly global write (WriteOptions.global). */
+  global?: boolean;
+  /** Set by the engine at BEGIN: the transaction runs SERIALIZABLE (Postgres, `pg_write_mode` serializable). */
+  serializable?: boolean;
+  /**
+   * Set by the engine at BEGIN with `shared`: a declared write in `pg_write_mode` serializable whose classes are all enabled,
+   * which holds its domains' locks and no writer lock. One that reaches state outside its domains runs again as a
+   * serializable write that takes them first.
+   */
+  noWriter?: boolean;
+  /** The write's call site (#transaction): the key of the domains its site joined, and of the undeclared-write log. */
+  site?: Error;
+  /**
+   * Set by #declaredWrite on an outermost write: the domains beyond its declared ones to take as session locks before BEGIN,
+   * should the engine run it SERIALIZABLE (src/db/write-mode.ts, joins). Called once per try, at BEGIN.
+   */
+  preLocks?: () => readonly string[];
+  /** Set by the engine: the domains it took as session locks before BEGIN; it releases them after COMMIT or ROLLBACK. */
+  sessionLocks?: readonly string[];
+  /**
+   * Set by the engine at BEGIN on a serializable write: the domain classes whose declared writes run under their locks
+   * (`writer_lock_domains`). A join needs only the domains of these classes.
+   */
+  lockedClasses?: ReadonlySet<string>;
+  /** Set by a join the session locks do not cover: the domains it needs; the transaction runs again with them taken first. */
+  rejoin?: Set<string>;
+  /** Set by Db.requireWriter: the state outside the domains that the transaction reached; it runs again under the writer lock exclusive. */
+  restart?: string;
+  /** Set by the engine: the first deadlock or serialization failure of a statement in the transaction, caught or not. */
+  conflict?: unknown;
   /** The connection the transaction runs on, recorded by the engine's driver at BEGIN. */
   conn?: DatabaseConnection;
   /** The transaction's Kysely (a Transaction<DB> typed as its base class, assigned through `unknown`: checking the subclass against the base over the full DB type is too large for the checker). */
@@ -25,6 +66,12 @@ export interface Tx {
   savepoints?: number;
   /** What `afterCommit` queued, run once the transaction committed. */
   afterCommit?: (() => void | Promise<void>)[];
+  /** Set by an engine that times its write BEGIN: ms from sending it until its locks were granted. */
+  lockWaitMs?: number;
+  /** Set by an engine that sends a whole transaction in one round trip (Engine.batch): ms its locks were held, as the server measured. */
+  holdMs?: number;
+  /** Set by Engine.batch once it sent the transaction's COMMIT with its last statements: nothing more runs in it. */
+  committed?: boolean;
 }
 
 /** What a handle gives its engine. */
@@ -64,6 +111,12 @@ export interface Engine {
   scope(): Promise<Engine>;
   /** The transaction settings for `mode` (the driver turns them into its BEGIN). */
   configure(b: TransactionBuilder<DB>, mode: Tx["mode"]): TransactionBuilder<DB>;
+  /**
+   * Sends `statements` in one round trip: inside `tx` when it is open (and its COMMIT after them with `commit`), or, while `tx`
+   * is opening, as a write transaction of their own under `tx`'s locks, which the engine opens and commits in the same round
+   * trip and times (Tx.lockWaitMs, Tx.holdMs). Absent where a statement costs no round trip (SQLite), which runs them in turn.
+   */
+  batch?(statements: readonly CompiledQuery[], tx: Tx, o: { commit: boolean }): Promise<BatchResult[]>;
   /** A new listener on a connection of its own; absent where the backend has no notifications (SQLite). */
   listener?(): Listener;
   /**
@@ -72,6 +125,8 @@ export interface Engine {
    * in this process.
    */
   exclusiveLock?(name: string, waitMs: number): Promise<{ release: () => Promise<void>; held: () => boolean }>;
+  /** Whether a write statement outside a transaction takes no writer lock now, so a `rows` write of one statement may run alone (WriteOptions.lone). */
+  loneRowWrite?(): boolean;
   close(): Promise<void>;
 }
 
@@ -81,24 +136,46 @@ export interface Listener {
   close(): Promise<void>;
 }
 
-/** Write transactions holding the lock longer than this log their site. */
+const lockName = (o: { lock?: string; rows?: boolean; locks?: readonly string[]; serializable?: boolean; global?: boolean }): string =>
+  (o.lock ? `the lock "${o.lock}"` : o.rows ? "row locks only" : o.global ? "the writer lock as a global write" : o.serializable ? "serializable isolation"
+    : o.locks?.length ? `the domains ${o.locks.join(", ")}` : "the writer lock");
+
+/** Tries more of a declared transaction (WriteOptions.locks) after a deadlock or serialization failure. */
+const DOMAIN_RETRIES = 3;
+/** Pause before the next try of a declared transaction: a growing wait with jitter, so the two that collided spread out. */
+const domainBackoffMs = (attempt: number): number => 20 * attempt + Math.floor(Math.random() * 30);
+
+/** Write transactions holding the lock, or waiting for it, longer than this log their site. */
 const SLOW_HOLD_MS = 1000;
+const SLOW_WAIT_MS = 1000;
 
 /** Most sites `slowWriteHolds` keeps. */
 const SLOW_HOLD_SITES = 200;
-const slowHolds = new Map<string, { count: number; maxMs: number }>();
+type SlowSite = { count: number; maxMs: number; waits: number; maxWaitMs: number };
+const slowHolds = new Map<string, SlowSite>();
 
-/** Write transactions of this process that held their lock over a second, per site, for the health checks. */
-export function slowWriteHolds(): ReadonlyMap<string, { readonly count: number; readonly maxMs: number }> {
+/**
+ * Write transactions of this process that held their lock (`count`, `maxMs`) or waited for it (`waits`, `maxWaitMs`) over a
+ * second, per site.
+ */
+export function slowWriteHolds(): ReadonlyMap<string, Readonly<SlowSite>> {
   return slowHolds;
 }
 
-function noteSlowHold(site: string, ms: number): void {
-  const s = slowHolds.get(site);
-  if (s) {
+function noteSlowWrite(site: string, holdMs: number, waitMs: number): void {
+  let s = slowHolds.get(site);
+  if (!s) {
+    if (slowHolds.size >= SLOW_HOLD_SITES) return;
+    slowHolds.set(site, s = { count: 0, maxMs: 0, waits: 0, maxWaitMs: 0 });
+  }
+  if (holdMs > SLOW_HOLD_MS) {
     s.count++;
-    s.maxMs = Math.max(s.maxMs, ms);
-  } else if (slowHolds.size < SLOW_HOLD_SITES) slowHolds.set(site, { count: 1, maxMs: ms });
+    s.maxMs = Math.max(s.maxMs, holdMs);
+  }
+  if (waitMs > SLOW_WAIT_MS) {
+    s.waits++;
+    s.maxWaitMs = Math.max(s.maxWaitMs, waitMs);
+  }
 }
 
 /** An Error whose stack reaches past the layers of Kysely and this module. The stack text is formatted only when read. */
@@ -110,11 +187,54 @@ export function siteError(): Error {
   return e;
 }
 
-/** The first stack frame outside src/db/, Kysely and node internals: the code that made the call. */
+/** A serializable transaction joined a declared write under domains it does not hold: it runs again with them taken first. */
+class RejoinDomains extends Error {
+  constructor(keys: readonly string[]) {
+    super(`db: a serializable write joined a write under ${keys.join(", ")}: it runs again with those domains taken first`);
+  }
+}
+
+/** Most call sites the join cache and the undeclared-write counts keep. */
+const SITES = 500;
+/** Most domains the join cache keeps for one call site. */
+const SITE_KEYS = 8;
+/** The domains each call site's serializable writes joined (src/db/write-mode.ts, joins): its later writes take them first. */
+const joinedAt = new Map<string, readonly string[]>();
+/** Undeclared serializable writes per call site in this process. */
+const undeclaredAt = new Map<string, number>();
+
+/**
+ * A domain that is the same on every call of a site, so the site's later writes may take it up front: the job queue, the
+ * workspace slots, a GitHub write budget (few, one per identity and owner). A key of one item, workspace, call or job is
+ * taken only by the write that joined it.
+ */
+const siteWide = (key: string): boolean => key === JOBS_DOMAIN || key === WORKSPACE_SLOTS || classOf(key) === "gh-pace";
+
+function rememberJoins(site: string, keys: readonly string[]): void {
+  const before = joinedAt.get(site);
+  const all = [...new Set([...(before ?? []), ...keys.filter(siteWide)])].slice(0, SITE_KEYS);
+  if (all.length === (before?.length ?? 0)) return;
+  if (!before && joinedAt.size >= SITES) return;
+  joinedAt.set(site, all);
+  console.warn(`db: serializable write at ${site || "an unknown site"} runs again with the domains ${all.join(", ")} taken first`);
+}
+
+/** Counts an undeclared serializable write of `site`, and logs the count at the 1st, 10th, 100th, ... of the site. */
+function noteUndeclared(site: string): void {
+  const n = (undeclaredAt.get(site) ?? 0) + 1;
+  if (n === 1 && undeclaredAt.size >= SITES) return;
+  undeclaredAt.set(site, n);
+  if (10 ** Math.round(Math.log10(n)) === n) console.warn(`db: undeclared serializable write at ${site || "an unknown site"} (${n} in this process)`);
+}
+
+/** Helpers that only wrap a write of their caller's, whose frames callSite skips. */
+const WRITE_HELPERS = /^at (async )?(jobsWrite|jobsBatch|callsWrite|paceWrite) /;
+
+/** The first stack frame outside src/db/, the write helpers, Kysely and node internals: the code that made the call. */
 export function callSite(e: Error): string {
   for (const line of (e.stack ?? "").split("\n").slice(1)) {
     const f = line.trim();
-    if (/\/src\/db\/|node_modules|\(node:|at node:/.test(f)) continue;
+    if (/\/src\/db\/|node_modules|\(node:|at node:/.test(f) || WRITE_HELPERS.test(f)) continue;
     return f.replace(/^at (async )?/, "");
   }
   return "";
@@ -299,6 +419,7 @@ export class Handle implements QueryDb {
   }
 
   async all<O>(q: Compilable<O>, o?: QueryOpts): Promise<O[]> {
+    refuseEnded();
     const c = q.compile();
     this.#refuseInRead(!WRITE_NODE.test(c.query.kind));
     const shared = this.#sharedReads();
@@ -463,6 +584,7 @@ export class Handle implements QueryDb {
    * Inside `together` it first sends the reads issued before it on the same connection or transaction.
    */
   async #forgetting<T>(write: () => Promise<T>): Promise<T> {
+    refuseEnded();
     if (this.#together.getStore()) await this.#flush(this.#current()?.trx ?? this.#engine.kysely);
     this.#sharedReads()?.clear();
     try {
@@ -584,6 +706,7 @@ export class Handle implements QueryDb {
 
   prepare(text: string): Statement {
     const exec = async (op: Op, args: Args) => {
+      refuseEnded();
       if (op === "run") this.#refuseInRead(SELECT_TEXT.test(text));
       const m = this.#meters.getStore();
       if (m) m.statements++;
@@ -648,25 +771,152 @@ export class Handle implements QueryDb {
   }
 
   async read<T>(fn: () => Promise<T>): Promise<T> {
+    refuseEnded();
     // On SQLite in memory a wave waiting outside would wait for the snapshot's connection, which `fn` may be waiting on.
     if (this.#together.getStore()) await this.#flush(this.#current()?.trx ?? this.#engine.kysely);
     return await this.#transaction("read", fn, {});
   }
 
   write<T>(fn: () => Promise<T>, opts: WriteOptions = {}): Promise<T> {
-    return this.#forgetting(() => this.#transaction("write", fn, opts));
+    return this.#forgetting(() => this.#declaredWrite(fn, opts));
   }
 
-  async #transaction<T>(mode: Tx["mode"], fn: () => Promise<T>, opts: WriteOptions): Promise<T> {
+  requireWriter(why: string, keys?: readonly string[]): void {
+    const tx = this.#als.getStore();
+    if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared || (keys && domainsCover(tx.locks!, keys))) return;
+    tx.restart ??= why;
+    throw new RestartUnderWriter(`db: a transaction under the domains ${tx.locks!.join(", ")} reached ${why}: it runs again ${tx.noWriter ? "as a serializable write" : "under the writer lock"}`);
+  }
+
+  /**
+   * A serializable transaction joining a declared write under `keys`: the domains it does not hold as session locks are
+   * marked on it (Tx.rejoin), and it throws, to run again with them taken before its snapshot (src/db/write-mode.ts, joins).
+   * The mark also fails the transaction at its end if the code catches the throw.
+   */
+  #joinDomains(tx: Tx, keys: readonly string[]): void {
+    const held = new Set(domainLocks(tx.sessionLocks ?? []).map(lockId));
+    const missing = domainLocks(keys).filter((l) => l.cls !== "stream" && (tx.lockedClasses?.has(l.cls) ?? true) && !held.has(lockId(l)));
+    if (!missing.length) return;
+    for (const l of missing) (tx.rejoin ??= new Set()).add(l.key);
+    throw new RejoinDomains(missing.map((l) => l.key));
+  }
+
+  async lockStreams(keys: readonly string[]): Promise<void> {
+    const locks = domainLocks(keys);
+    const other = locks.find((l) => l.cls !== "stream");
+    if (other) throw new Error(`db.lockStreams: "${other.key}" is not a stream (stream:<table>:<key>)`);
+    if (this.dialect !== "postgres" || !locks.length) return;
+    const tx = this.#current();
+    if (tx?.mode !== "write") throw new Error(`db.lockStreams(${keys.join(", ")}) outside a write transaction`);
+    const missing = tx.shared ? locks.filter((l) => !tx.locks!.includes(l.key)) : locks;
+    if (!missing.length) return;
+    const m = this.#meters.getStore();
+    if (m) m.statements++;
+    await this.#engine.script(domainLockSql(missing).join("; "), tx);
+  }
+
+  /**
+   * An outermost write that may run again: one with domains (WriteOptions.locks) after a deadlock or serialization failure
+   * while it held the writer lock shared (also one a callee caught: Tx.conflict), and once more without its domains when it
+   * reached state outside them (requireWriter): under the writer lock exclusive, or in `pg_write_mode` serializable as a
+   * serializable write; a serializable one (any but a row, named or global write, in that mode) after a conflict, up to
+   * SERIAL_TRIES tries in all. Anything else, or a nested write, goes straight to #transaction.
+   */
+  async #declaredWrite<T>(fn: () => Promise<T>, opts: WriteOptions): Promise<T> {
+    if (opts.lock && opts.global) throw new Error("db.write: `global` goes with no `lock`");
+    if (this.#current()) return await this.#transaction("write", fn, opts);
+    if (opts.locks?.length && (opts.lock || opts.rows || opts.global)) throw new Error("db.write: `locks` goes with neither `lock`, `rows` nor `global`");
+    if (opts.rows || opts.lock || this.dialect !== "postgres") return await this.#transaction("write", fn, opts);
+    let locks = opts.locks?.length ? [...new Set(opts.locks)] : undefined;
+    // Refuses a key of no known class before anything opens.
+    if (locks) domainLocks(locks);
+    // Its domains to take first beyond those it declares: those it joined on an earlier try, and those its call site joined
+    // before. A write counts as undeclared when it declared no domains, not when it runs again without them (restart).
+    let first: readonly string[] = [];
+    let counted = !!locks;
+    const preLocks = (t: Tx) => (): readonly string[] => {
+      const site = t.site ? callSite(t.site) : "";
+      if (!counted) {
+        counted = true;
+        noteUndeclared(site);
+      }
+      const known = joinedAt.get(site);
+      return known ? [...new Set([...first, ...known])] : first;
+    };
+    for (let attempt = 1; ; attempt++) {
+      let tx: Tx | undefined;
+      try {
+        return await this.#transaction("write", fn, { ...opts, locks }, (t) => { tx = t; t.preLocks = preLocks(t); });
+      } catch (e) {
+        // A join it did not hold the domains of: again, with them and those it held taken first. A join of a lock it already
+        // takes first would run again the same way for ever: that is a fault, not a conflict.
+        if (tx?.rejoin) {
+          const site = tx.site ? callSite(tx.site) : "";
+          const had = new Set(domainLocks([...first, ...(tx.sessionLocks ?? [])]).map(lockId));
+          const added = domainLocks([...tx.rejoin]).filter((l) => !had.has(lockId(l)));
+          if (!added.length) throw new Error(`db: a serializable write at ${site || "an unknown site"} joined the domains ${[...tx.rejoin].join(", ")}, which it already takes first`, { cause: e });
+          first = [...new Set([...first, ...(tx.sessionLocks ?? []), ...added.map((l) => l.key)])];
+          noteRejoin(added.every((l) => siteWide(l.key)));
+          rememberJoins(site, first);
+          attempt = 0;
+          continue;
+        }
+        // The run without domains starts its tries afresh: a serializable one runs again on a conflict like any other, and
+        // takes the domains it declared first, so the declared writes of those domains still wait for it.
+        if (tx?.restart !== undefined) {
+          noteDomainRestart();
+          first = [...new Set([...first, ...(locks ?? []).filter((k) => classOf(k) !== "stream")])];
+          locks = undefined;
+          attempt = 0;
+          continue;
+        }
+        // A conflict a callee caught leaves the transaction aborted, so a later statement fails with 25P02 instead.
+        const conflict = isConflict(e) || tx?.conflict !== undefined;
+        if (tx?.serializable && conflict) {
+          if (attempt >= SERIAL_TRIES) {
+            noteSerialFailure();
+            throw new SerializationGaveUp(attempt, tx.conflict ?? e, callSite(siteError()));
+          }
+          noteSerialRetry(callSite(siteError()));
+          await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
+          continue;
+        }
+        // Only a transaction that held the writer lock shared runs alongside others; under it exclusive nothing changes.
+        if (!tx?.shared || attempt > DOMAIN_RETRIES || !conflict) throw e;
+        noteDomainRetry();
+        await new Promise((r) => setTimeout(r, domainBackoffMs(attempt)));
+      }
+    }
+  }
+
+  async #transaction<T>(mode: Tx["mode"], fn: () => Promise<T>, opts: WriteOptions, opened?: (tx: Tx) => void): Promise<T> {
     const cur = this.#current();
     if (cur) {
       if (mode === "write" && cur.mode === "read") throw new Error("db.write inside db.read: a read snapshot cannot write");
-      // Taking a second lock inside a transaction could deadlock, and running under the outer lock alone would not exclude the inner one's other holders.
-      if (mode === "write" && cur.lock !== opts.lock) throw new Error(`db.write under ${opts.lock ? `the lock "${opts.lock}"` : "the writer lock"} inside a transaction under ${cur.lock ? `the lock "${cur.lock}"` : "the writer lock"}`);
+      if (opts.joinAny && !cur.serializable) opts = { ...opts, locks: undefined };
+      // Taking a second lock inside a transaction could deadlock, and running under the outer lock alone would not exclude
+      // the inner one's other holders. A `rows` write needs no lock but its row locks, so it joins any write transaction;
+      // one with domains joins a transaction under the writer lock exclusive (declared or not), or a shared one whose domains
+      // cover its own; one without domains joins any but a named or rows one (code that reaches state outside the domains
+      // calls requireWriter).
+      if (mode === "write" && !opts.rows && (cur.lock !== opts.lock || cur.rows)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
+      // A global write needs every other write to stand still, which only the writer lock held exclusive gives.
+      if (mode === "write" && opts.global && (cur.serializable || cur.shared)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
+      if (mode === "write" && opts.locks?.length && cur.shared && !domainsCover(cur.locks!, opts.locks)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
+      // A serializable transaction needs the domains of a declared write it joins: the declared writes run READ COMMITTED
+      // under their locks, and Postgres checks only serializable transactions against each other.
+      if (mode === "write" && opts.locks?.length && cur.serializable) this.#joinDomains(cur, opts.locks);
       return fn();
     }
+    if (mode === "write" && opts.rows && opts.lone && this.#engine.loneRowWrite?.()) return fn();
     const site = mode === "write" ? siteError() : undefined;
-    const tx: Tx = { mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock };
+    const tx: Tx = {
+      mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock,
+      ...(mode === "write" && opts.locks?.length ? { locks: opts.locks } : {}), ...(mode === "write" && opts.global ? { global: true } : {}),
+      ...(site ? { site } : {}),
+    };
+    opened?.(tx);
+    const openedAt = performance.now();
     let lockedAt: number | undefined;
     let value: T;
     let failure: unknown;
@@ -677,7 +927,13 @@ export class Handle implements QueryDb {
           tx.state = "open";
           lockedAt = performance.now();
           try {
-            return await fn();
+            const v = await fn();
+            // A requireWriter throw that the code caught on the way still rolls the transaction back, and a conflict a callee
+            // caught (the transaction is aborted: its COMMIT would only roll back) fails it, to run again.
+            if (tx.restart !== undefined) throw new RestartUnderWriter(`db: the transaction reached ${tx.restart}: it runs again under the writer lock`);
+            if (tx.rejoin) throw new RejoinDomains([...tx.rejoin]);
+            if ((tx.shared || tx.serializable) && tx.conflict !== undefined) throw tx.conflict;
+            return v;
           } catch (e) {
             failure = e;
             throw e;
@@ -693,19 +949,90 @@ export class Handle implements QueryDb {
     } finally {
       tx.state = "closed";
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
-      if (site && lockedAt !== undefined) {
-        const holdMs = performance.now() - lockedAt;
-        if (holdMs > SLOW_HOLD_MS) {
-          const where = callSite(site);
-          noteSlowHold(where, holdMs);
-          console.warn(`db: ${tx.lock ? `lock "${tx.lock}"` : "write lock"} held ${Math.round(holdMs)} ms by ${where}`);
-        }
-        if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, site: this.#siteObservers ? callSite(site) : "" });
-      }
+      // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
+      if (site && lockedAt !== undefined) this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, performance.now() - lockedAt);
     }
     // Committed: outside the transaction and its lock now.
     for (const fn of tx.afterCommit ?? []) await runAfterCommit(fn);
     return value;
+  }
+
+  /** Counts a write transaction's lock wait and hold, logs a slow one with its site, and tells the observers. */
+  #noteLock(tx: Tx, site: Error, waitMs: number, holdMs: number): void {
+    const kind: LockKind = tx.lock ? "named" : tx.rows ? "rows" : tx.serializable ? "serializable" : tx.shared ? "shared" : "writer";
+    noteWriteLock(kind, waitMs, holdMs);
+    if (holdMs > SLOW_HOLD_MS || waitMs > SLOW_WAIT_MS) {
+      const where = callSite(site);
+      noteSlowWrite(where, holdMs, waitMs);
+      const what = tx.lock ? `lock "${tx.lock}"` : tx.rows ? "row write" : tx.serializable ? "serializable write" : tx.shared ? `shared write lock (${tx.locks!.join(", ")})` : "write lock";
+      console.warn(`db: ${what} waited ${Math.round(waitMs)} ms, held ${Math.round(holdMs)} ms by ${where}`);
+    }
+    if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, waitMs, site: this.#siteObservers ? callSite(site) : "", lock: kind });
+  }
+
+  async batch(qs: readonly Compilable<unknown>[], opts: WriteOptions & { commit?: boolean } = {}): Promise<BatchResult[]> {
+    refuseEnded();
+    const compiled = qs.map((q) => q.compile());
+    if (!compiled.length) return [];
+    const m = this.#meters.getStore();
+    if (m) m.statements += compiled.length;
+    const send = this.#engine.batch?.bind(this.#engine);
+    const settings = compiled.find((c) => SETTINGS_WRITE.test(c.sql))?.sql ?? "";
+    return await this.#forgetting(() => this.#settingsWrite(settings, async () => {
+      const cur = this.#current();
+      // Inside an open transaction: #transaction checks that the locks fit, as for a nested write, and the statements join it.
+      // A transaction that will roll back to run again (requireWriter, a caught conflict, a join of domains it does not hold)
+      // is not committed here: #transaction ends it.
+      if (cur) {
+        const commit = !!opts.commit && cur.restart === undefined && cur.conflict === undefined && cur.rejoin === undefined;
+        return await this.#transaction("write", async () => (send ? await send(compiled, cur, { commit }) : await this.#inTurn(compiled)), opts);
+      }
+      if (!send) return await this.write(() => this.#inTurn(compiled), opts);
+      return await this.#sendBatch(send, compiled, opts);
+    }));
+  }
+
+  /** A batch's statements one after another, in the open transaction (SQLite). */
+  async #inTurn(compiled: readonly CompiledQuery[]): Promise<BatchResult[]> {
+    const out: BatchResult[] = [];
+    for (const c of compiled) {
+      const r = await this.k.executeQuery(c);
+      out.push({ rows: [...r.rows] as Row[], changes: Number(r.numAffectedRows ?? 0n) });
+    }
+    return out;
+  }
+
+  /** A batch as a write transaction of its own, sent in one round trip; under domains or serializable, run again after a conflict (as #declaredWrite). */
+  async #sendBatch(send: NonNullable<Engine["batch"]>, compiled: readonly CompiledQuery[], opts: WriteOptions): Promise<BatchResult[]> {
+    const locks = opts.locks?.length ? [...new Set(opts.locks)] : undefined;
+    if (locks && (opts.lock || opts.rows || opts.global)) throw new Error("db.batch: `locks` goes with neither `lock`, `rows` nor `global`");
+    // Refuses a key of no known class before anything is sent.
+    if (locks) domainLocks(locks);
+    const site = siteError();
+    for (let attempt = 1; ; attempt++) {
+      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
+      try {
+        const out = await whileBusy(this, () => this.#als.run(tx, () => send(compiled, tx, { commit: true })));
+        this.#noteLock(tx, site, tx.lockWaitMs ?? 0, tx.holdMs ?? 0);
+        return out;
+      } catch (e) {
+        const conflict = isConflict(e) || tx.conflict !== undefined;
+        if (tx.serializable && conflict) {
+          if (attempt >= SERIAL_TRIES) {
+            noteSerialFailure();
+            throw new SerializationGaveUp(attempt, e, callSite(siteError()));
+          }
+          noteSerialRetry(callSite(siteError()));
+          await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
+          continue;
+        }
+        if (!tx.shared || attempt > DOMAIN_RETRIES || !conflict) throw e;
+        noteDomainRetry();
+        await new Promise((r) => setTimeout(r, domainBackoffMs(attempt)));
+      } finally {
+        tx.state = "closed";
+      }
+    }
   }
 
   observe(fn: (e: DbEvent) => void, o?: ObserveOpts): () => void {

@@ -241,11 +241,12 @@ export async function runRoleGrants(db: Db, keys: DiscordKeys, rest: RoleRest, l
     const open = await listOpenRoleGrants(db, GRANT_PAGE);
     for (const g of open) {
       const { result, user } = await grantOne(keys, rest, log, cfg, g);
-      await db.write(async () => {
-        if (!await finishRoleGrant(db, g.id, result, new Date(now()).toISOString())) return;
-        n++;
+      const finished = await db.write(async () => {
+        if (!await finishRoleGrant(db, g.id, result, new Date(now()).toISOString())) return false;
         await audit(db, g.login, "discord-role-verify", g.login, { result, ...(user && { user }), from: "web" });
+        return true;
       });
+      if (finished) n++;
     }
     if (open.length < GRANT_PAGE) return n;
   }

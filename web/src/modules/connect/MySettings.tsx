@@ -35,7 +35,6 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
   const [problem, setProblem] = useState<string | null>(null);
   const [picks, setPicks] = useState<string[]>([]);
   const [tasks, setTasks] = useState<string[]>([]);
-  const [maxCalls, setMaxCalls] = useState("");
   const [slots, setSlots] = useState("");
   const [manual, setManual] = useState(false);
   const [priv, setPriv] = useState(false);
@@ -75,7 +74,6 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
     repoSaves.current.confirmed = data.repos;
     setTasks(data.tasks);
     taskSaves.current.confirmed = data.tasks;
-    setMaxCalls(String(data.maxCalls));
     setSlots(String(data.interactiveSlots));
   }, [data]);
   if (!data || !vals) return error ? <ErrorLine error={error.message} className="mt-4" /> : null;
@@ -120,17 +118,6 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
     const body = { reserve: { fiveHour: Number(next.fiveHour), weekly: Number(next.weekly) } };
     if (body.reserve.fiveHour === data.reserve.fiveHour && body.reserve.weekly === data.reserve.weekly) return;
     saveRun("settings", () => api.me.settings.put(body));
-  };
-  const validMax = (v: string) => /^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 64;
-  const saveMax = (v: string) => {
-    if (!validMax(v)) {
-      setProblem("Enter a whole number from 1 to 64.");
-      return;
-    }
-    setProblem(null);
-    const next = Number(v);
-    if (next === data.maxCalls) return;
-    saveRun("max-calls", () => api.me.settings.put({ maxCalls: next }));
   };
   const validSlots = (v: string) => /^\d$/.test(v.trim()) && Number(v) <= 4;
   const saveSlots = (v: string) => {
@@ -290,7 +277,6 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
         </section>
         <section aria-label={t("Limits")} className={sec}>
           <h2 className={h}>{t("Limits")}</h2>
-          {num(t("Calls at once"), maxCalls, setMaxCalls, saveMax, validMax(maxCalls), 1, 64)}
           {num(t("Keep of 5-hour quota (%)"), vals.fiveHour, (v) => setVals({ ...vals, fiveHour: v }), (v) => save({ ...vals, fiveHour: v }), valid(vals.fiveHour), 0, 90)}
           {num(t("Keep of weekly quota (%)"), vals.weekly, (v) => setVals({ ...vals, weekly: v }), (v) => save({ ...vals, weekly: v }), valid(vals.weekly), 0, 90)}
         </section>
@@ -336,28 +322,6 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
             {field("weekly", "week", "Keep free: weekly")}
           </span>
         </div>
-        <label className={item}>
-          <span className="text-ink/80">Max calls at once</span>
-          <Input
-            type="number"
-            inputMode="numeric"
-            min={1}
-            max={64}
-            step={1}
-            value={maxCalls}
-            invalid={!validMax(maxCalls)}
-            onChange={(e) => {
-              setMaxCalls(e.target.value);
-              edited();
-            }}
-            onBlur={() => saveMax(maxCalls)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") saveMax(maxCalls);
-            }}
-            aria-label="Max calls at once"
-            className="w-20 text-right"
-          />
-        </label>
         <label className={item}>
           <span className="text-ink/80">Interactive slots</span>
           <Input

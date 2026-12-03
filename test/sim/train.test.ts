@@ -8,7 +8,9 @@ import { testDatabase } from "../test-db.ts";
 import { coreSimDeps } from "../core-sim.ts";
 import { runScenario } from "./run.ts";
 import { sim, simWorld, SIM_APP, SIM_MENTION, type Sim } from "./world.ts";
-import type { TrainMerge, TrainPassRunner } from "./merge-real.ts";
+import { runTrainPass, type TrainMerge, type TrainPassRunner } from "./merge-real.ts";
+import type { Db } from "../../src/db/index.ts";
+import { queryDb } from "../../src/db/query-db.ts";
 import type { ItemKey } from "../../src/item/contract.ts";
 import { queueOf } from "../../src/merge/adapter.ts";
 import { BatchGit } from "../../src/merge/batch-git.ts";
@@ -16,11 +18,12 @@ import { buildBurst } from "../../src/merge/train/build.ts";
 import { land, planLanding } from "../../src/merge/train/land.ts";
 import { handleOutside, isOutsidePush } from "../../src/merge/train/outside.ts";
 import { loadParams } from "../../src/merge/train/params.ts";
-import type { PassCtx, Waiting } from "../../src/merge/train/types.ts";
-import { loadTrain, openBurst, recordEjections, releaseEjection, updateCars } from "../../src/data/merge/train.ts";
+import type { Car, PassCtx, Waiting } from "../../src/merge/train/types.ts";
+import { TIP_MISSING } from "../../src/merge/train/ci.ts";
+import { loadCars, loadTrain, openBurst, recordEjections, releaseEjection, updateCars } from "../../src/data/merge/train.ts";
 import { saveSettings, SETTINGS } from "../../src/data/control/index.ts";
 import { computeChecks } from "../../src/health-checks.ts";
-import { UNREPORTED_NOTE } from "../../src/merge/train/pass.ts";
+import { PUBLISH_FAILED_NOTE, UNREPORTED_NOTE } from "../../src/merge/train/pass.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const MIN = 60_000;
@@ -73,11 +76,12 @@ function testPass(bad: { release: boolean } | null): TrainPassRunner {
   };
 }
 
-async function run(bad: { release: boolean } | null, act: (w: Sim, prs: ItemKey[]) => Promise<void>): Promise<{ w: Sim; prs: ItemKey[]; real: TrainMerge; core: string[] }> {
+/** `o.pass` replaces the test pass; `o.after` reads the database once the scenario ended. */
+async function run(bad: { release: boolean } | null, act: (w: Sim, prs: ItemKey[]) => Promise<void>, o: { pass?: TrainPassRunner; after?: (db: Db) => Promise<void> } = {}): Promise<{ w: Sim; prs: ItemKey[]; real: TrainMerge; core: string[] }> {
   const t = await testDatabase("", "sqlite");
   const db = await t.open({ app: true });
   const w = simWorld(db, START);
-  const real = (await coreSimDeps(w, { train: true, trainPass: testPass(bad) })) as TrainMerge;
+  const real = (await coreSimDeps(w, { train: true, trainPass: o.pass ?? testPass(bad) })) as TrainMerge;
   const prs: ItemKey[] = [];
   await runScenario(w, {
     name: "train fakes", repos: [REPO], maintainers: ["mira"], settleMs: 2 * 60 * MIN,
@@ -91,6 +95,7 @@ async function run(bad: { release: boolean } | null, act: (w: Sim, prs: ItemKey[
     ],
   });
   const rows = await w.state.q.all(w.state.q.k.selectFrom("main.item_state").select(["number", "state"]).where("repo", "=", REPO).where("number", "in", prs.map((k) => k.number)));
+  if (o.after) await o.after(db);
   await t.close();
   return { w, prs, real, core: rows.map((x) => x.state) };
 }
@@ -117,6 +122,39 @@ test("a car lands by the push with a lease after an outside push rebuilt it, and
   assert.ok(runs.length > 0, "main moved to a commit with a run on it");
 });
 
+test("a car whose tip is not in the git cache is rebuilt on its base at once, without a start try, and its PRs land", async () => {
+  // The first car's start finds its tip gone from the cache (as after the cache was wiped), however often it is asked.
+  let lost: Car | null = null;
+  const started: Car[] = [];
+  const pass: TrainPassRunner = (p) => {
+    const ci = p.deps.ci!;
+    return runTrainPass({ ...p, deps: { ...p.deps, ci: { ...ci, start: async (car) => {
+      started.push(car);
+      lost ??= car;
+      return car.id === lost.id ? { ok: false, error: TIP_MISSING } : ci.start(car);
+    } } } });
+  };
+  let summaries: (string | null)[] = [];
+  let after: Car | undefined;
+  const { real, core } = await run(null, async () => {}, { pass, after: async (db) => {
+    const q = queryDb(db);
+    summaries = (await q.all(q.k.selectFrom("merge_batches").select("summary").where("repo", "=", REPO))).map((r) => r.summary);
+    after = (await loadCars(db, [lost!.id])).get(lost!.id);
+  } });
+  assert.deepEqual([...real.unknown.keys()], []);
+  assert.ok(lost, "a car was built");
+  const old: Car = lost;
+  assert.ok(started.filter((c) => c.id === old.id).length <= 2, "the next pass rebuilds the car instead of trying its start again");
+  assert.equal(after?.state, "superseded");
+  assert.equal(after?.summary, TIP_MISSING);
+  const rebuilt = started.find((c) => c.parentId === old.id);
+  assert.ok(rebuilt, "the car was rebuilt");
+  assert.deepEqual([rebuilt.base, rebuilt.tip], [old.base, old.tip], "the same base gives the same tip");
+  assert.deepEqual(rebuilt.members.map((m) => [m.number, m.head]), old.members.map((m) => [m.number, m.head]));
+  assert.ok(!summaries.some((s) => s !== null && (/start try/.test(s) || s.startsWith(PUBLISH_FAILED_NOTE))), `no start try counted: ${summaries.join(" | ")}`);
+  assert.deepEqual(core, ["merged", "merged"]);
+});
+
 test("the fake push catches a landing on a red run and an ejected head reaching the default branch", async () => {
   const checks = async (release: boolean) => (await run({ release }, async (s, prs) => { s.github.pair(prs[0]!, prs[1]!, "semantic"); })).w.state.trainFindings.map((f) => f.check).sort();
   assert.deepEqual(await checks(false), ["a", "b"]);
@@ -131,7 +169,7 @@ test("a car held by a required check that never reports shows as a health warnin
   const [car] = await openBurst(db, [{ repo: REPO, base: "a".repeat(40), tip: "b".repeat(40), below: null, root: "a".repeat(40), members: [{ number: 1, head: "c".repeat(40), resolved: false }] }], at, "test");
   const warned = async () => (await computeChecks(db, Date.parse(at))).filter((c) => c.id.startsWith("train-check:"));
   assert.deepEqual(await warned(), []);
-  await updateCars(db, [{ id: car!.id, at, set: { summary: `${UNREPORTED_NOTE}: ci / build` } }]);
+  await updateCars(db, REPO, [{ id: car!.id, at, set: { summary: `${UNREPORTED_NOTE}: ci / build` } }]);
   const [w] = await warned();
   assert.equal(w?.repo, REPO);
   assert.equal(w?.state, "warn");

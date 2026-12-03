@@ -365,6 +365,8 @@ export function sqliteEngine(k: typeof K, sync: DatabaseSync, ctx: EngineContext
       return engine;
     },
     configure: (b, mode) => (mode === "read" ? b.setAccessMode("read only") : b),
+    // A write statement takes the one writer itself.
+    loneRowWrite: () => true,
     close: async () => {
       await kysely.destroy();
       adapter.close();

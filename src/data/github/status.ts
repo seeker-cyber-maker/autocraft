@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import type { RefKey, StatusRow } from "./types.ts";
 
 const T = "main.pr_status_comments";
@@ -13,16 +14,17 @@ export async function loadStatusRow(db: Db, repo: string, number: number): Promi
   return (await q.get(q.k.selectFrom("main.pr_status_comments as c").select(kx.cols(T, "c")).where("c.repo", "=", repo).where("c.number", "=", number)) as StatusRow | undefined) ?? null;
 }
 
-/** Batched upsert of whole rows, one per item (the last given wins). */
+/** Batched upsert of whole rows, one per item (the last given wins). Takes only its row locks: the rows are computed beforehand. */
 export async function saveStatusComments(db: Db, rows: StatusRow[]): Promise<void> {
   const unique = [...new Map(rows.map((r) => [`${r.repo}#${r.number}`, r])).values()];
   if (!unique.length) return;
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches(unique)) {
+  const parts = kx.batches(unique);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) {
       await q.run(q.k.insertInto(T).values(part).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["comment_id", "author", "line", "steps", "final", "failures", "retry_at", "updated_at", "pinged", "ping_failures"]))));
     }
-  });
+  }));
 }
 
 /**

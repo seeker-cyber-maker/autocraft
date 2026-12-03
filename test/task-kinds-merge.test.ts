@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { EMPTY_TREE, exec, Git } from "../src/github/git.ts";
-import type { GateDeps } from "../src/task/gate.ts";
+import { gate, type GateDeps } from "../src/task/gate.ts";
 import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
@@ -21,7 +21,7 @@ import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts"
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
 import { endsWithoutProgress, insertTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
-import { resolutionAt } from "../src/data/landing/index.ts";
+import { carFixesAt, resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -351,6 +351,54 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
     const ruleset = async () => ({ ok: false as const, denied: true as const, detail: "GitHub refused the push of autocraft/resolved-7" });
     const ownRefused = await runConflict(db, forBatch(r.conflicting), run, { session, gate: gateSeams(checked, pushed, r.git), resolutionPush: ruleset, identity: async () => who, source: async () => r.side(r.conflicting) });
     assert.ok(ownRefused.end === "outcome" && ownRefused.outcome === "failed" && !ownRefused.cannot && !ownRefused.own);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps: the session's gate never pushes to the PR's branch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    const tipTree = await r.git.withFiles(`${r.main}^{tree}`, [{ path: "b.txt", mode: "100644", content: "y\n" }], join(root, `index-${Math.random()}`));
+    // The car: the PR's head merged onto the default branch, the PR the car's last.
+    const tip = await r.git.commitMerge(tipTree, [r.main, r.clean], "Merge pull request #7\n", who);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await leased(db, "ci-fix", r.clean);
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+      async placeInputs() {},
+      async readChange(_db, _ws, base) {
+        const tree = await r.git.withFiles(`${base}^{tree}`, [{ path: "gen.txt", mode: "100644", content: "both\n" }], join(root, `index-${Math.random()}`));
+        return { commit: await r.git.commit(tree, base, "fix\n", who), diff: [{ path: "gen.txt", status: "added", patch: "diff --git a/gen.txt b/gen.txt\n" }] };
+      },
+      async releaseWorkspace() {},
+    };
+    const checked: GateInput[] = [], pushed: GateInput[] = [], kept: GateInput[] = [];
+    const seams = gateSeams(checked, pushed, r.git);
+    // As src/runner/core-steps.ts runs a kind: the session's gate is the whole gate, whose push goes to the PR's branch.
+    const session: SessionDeps = {
+      async turn() { return { callId: "1", report: { outcome: "pushed", summary: "Regenerate gen.txt" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running", workspace, recordGate: async () => {},
+      gate: (d, input) => gate(d, input, seams),
+      inputs: {
+        item: async () => ({ title: "t", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    const carFixPush = async (_db: unknown, i: GateInput) => { kept.push(i); return { ok: true as const, head: i.commit, remote: "acme/demo", branch: "autocraft/car-fix-7" }; };
+    const fixTask: Task = { ...task("ci-fix", r.clean), trigger: { failingChecks: ["docs"], failingTests: ["check:docs"], ciAt: tip, carFix: { car: 3, tip, base: r.main } } };
+    const end = await runCiFix(db, fixTask, run, { session, gate: seams, carFixPush, source: async () => r.side(r.clean) });
+    assert.equal(pushed.length, 0, "nothing is pushed to the PR's branch");
+    assert.equal(kept.length, 1, "the fix goes to AutoCraft's own branch");
+    assert.ok(end.end === "outcome" && end.outcome === "pushed" && !end.pushedHead && end.result.carFix?.branch === "autocraft/car-fix-7", "no pushed head of the PR");
+    const fix = end.end === "outcome" && end.outcome === "pushed" ? end.result.carFix!.commit : "";
+    assert.equal((await r.git.must(["rev-parse", `${fix}^1`])).trim(), tip, "the fix is a commit on the car's tip");
+    assert.equal((await carFixesAt(db, item, r.clean))[0]?.commit, fix, "the car builder finds the fix for the PR's head");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

@@ -31,8 +31,11 @@ export async function releaseLeases(db: Db, o: { keys: string[]; jobId: number }
     return (await q.run(q.k.deleteFrom("work_leases").where("job_id", "=", o.jobId).where(kx.inList(db, "key", o.keys)))).changes;
   }
   if (!o.jobIds.length) return 0;
-  return (await q.run(q.k.deleteFrom("work_leases").where(kx.inList(db, "job_id", o.jobIds, "bigint")))).changes;
+  return (await q.run(releaseJobLeases(db, o.jobIds))).changes;
 }
+
+/** The statement that releases every lease of the jobs `jobIds` (not empty). */
+export const releaseJobLeases = (db: Db, jobIds: number[]) => queryDb(db).k.deleteFrom("work_leases").where(kx.inList(db, "job_id", jobIds, "bigint"));
 
 /** `recover` clears every lease. */
 export async function clearLeases(db: Db): Promise<number> {

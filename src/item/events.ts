@@ -142,6 +142,7 @@ export function closeWords(kind: CloseWaitKind): string {
     case "pace": return "the pace between cars";
     case "value": return "enough PRs to be worth a car";
     case "slots": return "a running car to finish";
+    case "repin": return "the repin of the car ahead";
   }
 }
 
@@ -189,11 +190,13 @@ function what(event: ItemEvent): string {
         case "refused": return `Merge refused: ${m.reason}`;
         case "merge-started": return `Merge started at ${short(m.head)}`;
         case "dry-run": return `Dry run: ${m.would}`;
-        case "joined-car": return `Joined merge car ${m.car} (car ${m.place.index} of ${m.place.of})`;
-        case "left-car": return `Left merge car ${m.car}: ${m.reason}`;
-        case "ejected": return `Ejected from merge car ${m.car}: ${m.reason}`;
+        case "joined-car": return `Joined car ${m.place.index} of the merge train`;
+        case "left-car": return `Left its merge car: ${m.reason}`;
+        case "ejected": return `Ejected from its merge car: ${m.reason}`;
         case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
-        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} of ${m.place.of} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
+        case "car-fix-ended": return `Its merge car no longer waits for the triage of its failure: ${m.reason}`;
+        case "needs-car-fix": return `Its merge car failed with no pull request named in the log: a model triages the failure on the car and fixes it where the fix is clear, kept with this pull request`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }

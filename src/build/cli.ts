@@ -7,7 +7,7 @@ import { closeSync, openSync, unlinkSync, writeFileSync, writeSync } from "node:
 import type { CacheReport, EnvKind, KubeSettings } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
 import { addWorkspaceCalls, claimSession, loadCheckpoint, loadRepoToolchains, loadSessions, loadToolCalls, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces, patchSessions } from "../data/build/index.ts";
-import { loadTrackedRepos } from "../data/control/index.ts";
+import { loadTrackedRepos, readConfig, saveSettings, SETTINGS } from "../data/control/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import { loadCallReply } from "../data/runners/index.ts";
 import { warmLineText } from "./warm-status.ts";
@@ -69,7 +69,9 @@ const USAGE = `usage: autocraft-server envs list
          --out writes the result's image to FILE, or to stdout with -, the text then going to stderr)
        autocraft-server workspace try <repo> <sha> --item N --prompt TEXT [--workspace ID] [--env ID] --for LOGIN [--keep] [--deadline-sec N]
          (queues a test session job; its log has the result)
-       autocraft-server workspace end <id>`;
+       autocraft-server workspace end <id>
+       autocraft-server workspace park-waits [on|off] [--grace-sec N] [--when pool|pool-or-long]
+         (park an item session's workspace while its run waits on a gate build task or a queued model call)`;
 
 function die(msg: string): never {
   console.error(msg);
@@ -505,7 +507,7 @@ async function workspace(args: string[]): Promise<void> {
     console.log(`checkpoint ${size != null ? `${size} bytes at ${w.checkpoint_at}` : "none"}`);
     if (w.layout === LAYOUT_CI) {
       const warm = warmOf(w);
-      console.log(`layout 2 (CI paths)  warm target ${warm?.target ?? "-"}  volume ${warm ? `${(warm.storageBytes / 1024 ** 3).toFixed(0)} GiB` : "-"}  ${warm?.note ? safe(warm.note) : warm?.use ? `copying ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : warm?.why ? `cold: ${safe(warm.why)}` : w.prepared ? "" : "reading the CI gate"}`);
+      console.log(`layout 2 (CI paths)  warm target ${warm?.target ?? "-"}  volume ${warm ? `${(warm.storageBytes / 1024 ** 3).toFixed(0)} GiB` : "-"}  ${warm?.note ? safe(warm.note) : warm?.use ? `copying ${warm.use.cargoOnly ? "CARGO_HOME of " : ""}${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : warm?.why ? `cold: ${safe(warm.why)}` : w.prepared ? "" : "reading the CI gate"}`);
     }
     if (w.error) console.log(`error: ${safe(w.error)}`);
     const sessions = ((await loadSessions(db, { workspaceIds: [w.id] })).get(w.id) ?? []).filter((x) => x.kind === "try" && x.remote_call_id !== null).reverse();
@@ -593,14 +595,35 @@ async function workspace(args: string[]): Promise<void> {
       if (!(e instanceof JobError)) throw e;
       die(`session ${session} not queued: ${why}`);
     }
+  } else if (sub === "park-waits") {
+    await parkWaits(db, rest);
   } else if (sub === "end") {
     const id = idOf(rest[0]);
     console.log(await endWorkspace(db, id) ? `workspace ${id} ended; the launcher deletes its pod and volume` : `workspace ${id} is not live`);
   } else die(USAGE);
 }
 
+/** `workspace park-waits [on|off] [--grace-sec N] [--when pool|pool-or-long]`: the workspace_wait_park settings (src/build/workspace-launch.ts waitParks). */
+async function parkWaits(db: Db, args: string[]): Promise<void> {
+  const { pos, opt } = options(args);
+  const [to, ...more] = pos;
+  if (more.length || (to !== undefined && to !== "on" && to !== "off")) die(USAGE);
+  const grace = opt.get("grace-sec"), when = opt.get("when");
+  if (grace !== undefined && !(/^\d+$/.test(grace) && Number(grace) <= 3600)) die("--grace-sec takes 0 to 3600");
+  if (when !== undefined && when !== "pool" && when !== "pool-or-long") die("--when takes pool or pool-or-long");
+  const S = SETTINGS;
+  const rows = [
+    ...(to !== undefined ? [{ key: S.workspaceWaitPark.name, value: to === "on" ? "1" : null }] : []),
+    ...(grace !== undefined ? [{ key: S.workspaceWaitParkGraceSec.name, value: grace }] : []),
+    ...(when !== undefined ? [{ key: S.workspaceWaitParkWhen.name, value: when }] : []),
+  ];
+  if (rows.length) await saveSettings(db, rows, "cli", { action: "workspace-park-waits", target: S.workspaceWaitPark.name, details: { ...(to && { park: to }), ...(grace && { graceSec: Number(grace) }), ...(when && { when }) } });
+  const c = await readConfig(db, [S.workspaceWaitPark.name, S.workspaceWaitParkGraceSec.name, S.workspaceWaitParkWhen.name]);
+  console.log(`workspace_wait_park is ${c.workspaceWaitPark ? "on" : "off"}; grace ${c.workspaceWaitParkGraceSec} s; when ${c.workspaceWaitParkWhen}`);
+}
+
 export const commands = {
   envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto", run: async (args: string[]) => await envs(args) },
   tasks: { summary: "build tasks: list | show <id> | cancel <id> | mem | sizes list|set|clear | enqueue-test", run: async (args: string[]) => await tasks(args) },
-  workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id>", run: async (args: string[]) => await workspace(args) },
+  workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id> | park-waits [on|off]", run: async (args: string[]) => await workspace(args) },
 };

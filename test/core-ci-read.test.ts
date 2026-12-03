@@ -18,6 +18,7 @@ import { CI_READ_MS } from "../src/runner/core-schedule.ts";
 import { ciReadIsDue, readPlan } from "../src/item/ci-poll.ts";
 import { CHECKS_PER_QUERY } from "../src/github/pr-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { createEnv } from "../src/build/envs.ts";
 
 const HEAD = "sha1";
 
@@ -55,11 +56,14 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
     .run(now, now, HEAD, HEAD, `head:${HEAD}`, now, JSON.stringify({ head: HEAD, running: 0, total: 0 }), now);
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
 
+  // Item sessions run in the one Kubernetes environment.
+  await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
+
   // maint, a maintainer, has a Task Runner online that takes only what maint asks for.
   await w.db.prepare("INSERT INTO access (login, role) VALUES ('maint', 'maintainer')").run();
   const tok = await q.get(q.k.insertInto("main.mcp_tokens").values({ login: "maint", token_hash: "t-maint", label: "test", created_at: now, expires_at: new Date(Date.now() + 86_400_000).toISOString(), kind: "runner", can_run: 1, can_agent: 1 }).returning("id"));
   await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: Number(tok!.id), login: "maint", readiness: "ready", reason: null, harness: "claude", models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: Date.now(), slots: 4, busy: 0, idle_claim_at: Date.now() }));
-  await saveUserSettings(db, "maint", { repos: [], manualOnly: true, maxCalls: 4 }, "maint");
+  await saveUserSettings(db, "maint", { repos: [], manualOnly: true }, "maint");
   const ask = await insertTask(db, {
     item: { repo: "app", number: 1 }, kind: "do", scope: "read-only", pushes: false, instruction: "what does check.sh test?", trigger: {},
     requestedBy: { login: "maint", at: now, via: "github" }, headAtStart: HEAD,

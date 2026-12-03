@@ -8,7 +8,7 @@
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
 import { cancelTasks } from "../../data/build/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarChecks, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
+import { loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarChecks, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { cloneTask, createTask, getTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
@@ -22,12 +22,13 @@ import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, pushOwnBranch,
 import { ciReportBoundMs, MERGE_CHECK_NAME, type FailingTest } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
+import { optionalMatcher } from "../../core/optional-checks.ts";
 import { slugOf } from "../../owners.ts";
 import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts";
 import { hasKnownBuild } from "../../task/build-check.ts";
 import { BatchGit } from "../batch-git.ts";
 import { getBatch, MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
-import { approveBatchRuns, markReread } from "../ci-approval.ts";
+import { approveBatchRuns, markReread, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
 import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailure, TipGreen, TrainDeps } from "./types.ts";
 
@@ -39,6 +40,12 @@ export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or tur
 export const CAR_ENDED = "the car ended while its PR was opened";
 /** start() refuses with this when a member is no longer in the merge queue at its car head, or the repo's writes are refused. */
 export const NOT_GRANTED = "not every PR in the car is in the merge queue at its car head";
+/** start() refuses with this when the car's tip is not in the git cache: the car is rebuilt (the same tip), not retried. */
+export const TIP_MISSING = "the car's tip is not in the git cache";
+/** The summary start of a red car whose failure went to the triage session (src/merge/train/failure.ts case 5); the queue view reads it. */
+export const CAR_FIX_NOTE = "its CI failed and the log traces to no PR; a model session triages it in a workspace";
+/** The summary start of a car whose CI was cancelled while a car below it is red (failure.ts pauseAbove); it is rebuilt after. */
+export const PAUSED_NOTE = "its CI was cancelled while a car below it is red";
 /** The summary of a car a required check never reports on: the repository's checks, not a PR, hold it. */
 export const UNREPORTED_NOTE = "a required check never reports on merge cars; the car waits for the repository's checks";
 /** The job a no-CI repo's tip build fails as (FirstFailure.job, prefix). */
@@ -58,8 +65,11 @@ export type TipRun = { id: number; name: string; key: string; status: string; co
 /** A job of a workflow run (its newest attempt). */
 export type TipJob = { name: string; status: string; conclusion: string | null; at: string | null };
 export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[]; runs: TipRun[]; jobs: ReadonlyMap<number, TipJob[]> };
-/** `optional`: the repo's optional checks; `required`: checks the default branch's rules require (null: the rules could not be read). */
-export type TipRules = { optional: ReadonlySet<string>; required: ReadonlySet<string> | null };
+/**
+ * `optional`: whether a check is on the repo's optional list (optionalMatcher: exact names and `*` prefixes); `required`: checks the
+ * default branch's rules require (null: the rules could not be read).
+ */
+export type TipRules = { optional: (name: string) => boolean; required: ReadonlySet<string> | null };
 /**
  * The tip as judged: its state, its first failed job, and why it is not green (null when it is). `ended`: everything that counts has
  * ended (no check, status or run still going, none waiting for approval, every required check reported); a failed tip may not have.
@@ -68,6 +78,8 @@ export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why:
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 const PASSED = new Set(["success", "skipped", "neutral"]);
+/** Results of an ended check that failed (a cancelled one did not fail: it was stopped). */
+const FAILED_RESULTS = new Set(["failure", "timed_out", "startup_failure"]);
 const APPROVAL = "action_required";
 const awaitsApproval = (r: { status: string; conclusion: string | null }): boolean => r.status === APPROVAL || r.conclusion === APPROVAL;
 
@@ -90,7 +102,7 @@ export function latestRuns(runs: readonly TipRun[]): TipRun[] {
  */
 export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgement {
   const optional = rules.optional;
-  const required = new Set([...(rules.required ?? [])].filter((n) => !optional.has(n) && n !== MERGE_CHECK_NAME));
+  const required = new Set([...(rules.required ?? [])].filter((n) => !optional(n) && n !== MERGE_CHECK_NAME));
   const runs = latestRuns(f.runs);
   const current = new Set(runs.map((r) => r.id));
   const replaced = new Set(f.runs.filter((r) => !current.has(r.id)).map((r) => r.id));
@@ -103,7 +115,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   };
   let succeeded = false;
   for (const c of checks) {
-    if (optional.has(c.name)) continue;
+    if (optional(c.name)) continue;
     if (c.status !== "completed") { pending.push(`${c.name}: ${c.status || "not started"}`); continue; }
     const result = c.conclusion ?? "";
     if (result === "success") succeeded = true;
@@ -111,7 +123,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     else if (!PASSED.has(result)) fail(c.runId ?? 0, c.name, c.at);
   }
   for (const s of f.statuses) {
-    if (optional.has(s.context) || s.context === MERGE_CHECK_NAME) continue;
+    if (optional(s.context) || s.context === MERGE_CHECK_NAME) continue;
     if (s.state === "success") succeeded = true;
     else if (s.state === "pending") pending.push(`${s.context}: pending`);
     else fail(0, s.context, s.at);
@@ -120,11 +132,11 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     if (awaitsApproval(r)) { approval.push(r.name); continue; }
     const jobs = f.jobs.get(r.id);
     const badJobs = (jobs ?? []).filter((j) => j.status === "completed" && !PASSED.has(j.conclusion ?? ""));
-    for (const j of badJobs) if (!optional.has(j.name)) fail(r.id, j.name, j.at);
+    for (const j of badJobs) if (!optional(j.name)) fail(r.id, j.name, j.at);
     if (r.status !== "completed") {
       // A run that goes on only for optional jobs does not hold the tip.
       const open = (jobs ?? []).filter((j) => j.status !== "completed");
-      const onlyOptional = !!jobs && jobs.length > 0 && open.every((j) => optional.has(j.name));
+      const onlyOptional = !!jobs && jobs.length > 0 && open.every((j) => optional(j.name));
       if (!onlyOptional) pending.push(`${r.name}: ${r.status || "not started"}`);
       continue;
     }
@@ -132,7 +144,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     if (PASSED.has(result)) continue;
     // A failed run whose failed jobs are all optional does not fail the tip; one with no failed job read (a startup failure, a
     // cancel before any job ended) fails as the run.
-    if (badJobs.length && badJobs.every((j) => optional.has(j.name))) continue;
+    if (badJobs.length && badJobs.every((j) => optional(j.name))) continue;
     if (!badJobs.length) fail(r.id, `${r.name}: ${result || "no result"}`, r.completedAt);
   }
   const any = checks.length > 0 || f.statuses.length > 0 || f.runs.length > 0;
@@ -158,7 +170,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
 /** The checks and statuses of a tip as the car's stored rows: required ones by the rules, optional ones by the repo's setting. Pure. */
 export function carChecksOf(f: TipFacts, rules: TipRules): CarCheck[] {
   const runIds = new Set(latestRuns(f.runs).map((r) => r.id));
-  const roleOf = (name: string): CarCheck["role"] => (rules.optional.has(name) ? "optional" : rules.required?.has(name) ? "required" : "other");
+  const roleOf = (name: string): CarCheck["role"] => (rules.optional(name) ? "optional" : rules.required?.has(name) ? "required" : "other");
   const out = new Map<string, CarCheck>();
   for (const c of f.checks) {
     // A check of a run a newer run replaced is not the tip's current check.
@@ -303,7 +315,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   async function judgeAt(repo: string, sha: string): Promise<{ facts: TipFacts; judged: TipJudgement; rules: TipRules }> {
     const facts = await factsAt(repo, sha);
     const [optional, required] = await Promise.all([optionalChecks(db, repo), requiredOf(repo)]);
-    const rules = { optional: new Set(optional), required };
+    const rules = { optional: optionalMatcher(optional), required };
     return { facts, judged: judgeTip(facts, rules, at()), rules };
   }
 
@@ -343,7 +355,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     }
     const tc = await repoToolchain(db, car.repo);
     if (!task && !await hasKnownBuild(git, car.tip, tc.toolchain)) {
-      await updateBatch(db, car.id, at(), { build_state: "skipped" });
+      await updateBatch(db, car.repo, car.id, at(), { build_state: "skipped" });
       return reading("green");
     }
     const queue = async (again: number | null): Promise<CarCiReading> => {
@@ -352,7 +364,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
           step: "merge-batch", repo: car.repo, headSha: car.tip, baseSha: car.root, requires: { os: "linux", toolchains: [tc.toolchain] },
           plan: buildTestPlanOf(tc), warm: { key: warmKeyOf(car.repo), role: "use" },
         });
-        await updateBatch(db, car.id, at(), { task_id: id, build_state: "pending", build_tries: again !== null ? tries + 1 : 1 });
+        await updateBatch(db, car.repo, car.id, at(), { task_id: id, build_state: "pending", build_tries: again !== null ? tries + 1 : 1 });
         log(`  ${car.branch}: the repo has no CI; building and testing the car's tip in task #${id}`);
       } catch (e) {
         log(`  ${car.branch}: the build of the car's tip could not be queued: ${oneLine(String((e as Error).message ?? e), 120)}; waits`);
@@ -367,13 +379,13 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     }
     const out = outcomeOf(task);
     if (out.kind === "pass") {
-      await updateBatch(db, car.id, at(), { build_state: "passed" });
+      await updateBatch(db, car.repo, car.id, at(), { build_state: "passed" });
       return reading("green");
     }
     const failed = async (step: string): Promise<CarCiReading> => {
       const first = { runId: task.id, job: `${TIP_BUILD_JOB}: ${step}`, at: task.endedAt ?? at() };
-      await updateBatch(db, car.id, at(), { build_state: "failed" });
-      await updateCars(db, [{ id: car.id, at: at(), set: { firstFailedAt: car.firstFailedAt ?? first.at, failedJob: first.job } }]);
+      await updateBatch(db, car.repo, car.id, at(), { build_state: "failed" });
+      await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { firstFailedAt: car.firstFailedAt ?? first.at, failedJob: first.job } }]);
       return reading("failed", first);
     };
     if (out.kind === "fail") return failed(out.step);
@@ -384,15 +396,19 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return queue(task.id);
   }
 
-  /** Approves the fork runs GitHub holds on the car's PR (its members were reviewed at their car heads), unless GitHub refused the identity. */
-  async function approveRuns(car: Car): Promise<void> {
-    if (!car.pr) return;
+  /**
+   * Approves the fork runs GitHub holds on the car's PR (its members were reviewed at their car heads), unless GitHub refused the
+   * identity. Returns what approveBatchRuns did, or null when it was not called.
+   */
+  async function approveRuns(car: Car): Promise<string | null> {
+    if (!car.pr) return null;
     const stored = (await loadRunApprovals(db, [{ repo: car.repo, number: car.pr.number }])).get(`${car.repo}#${car.pr.number}@${car.tip}`);
-    if (stored && RUNS_DENIED in stored.failed) return;
+    if (stored && RUNS_DENIED in stored.failed) return null;
     await markReread(db, car.repo, car.pr.number, car.tip, at());
     const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { repo: car.repo, number: car.pr.number, head: car.tip },
       car.members.map((m) => ({ number: m.number, head: m.head })));
     log(`  ${car.branch}: fork runs: ${did}`);
+    return did;
   }
 
   async function cancel(car: Car): Promise<void> {
@@ -412,6 +428,14 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     async start(car) {
       const repo = car.repo;
       const run = runId(repo);
+      // The push runs git in the cache: a cache that lost the tip (or was removed) can never push it, so nothing reaches GitHub.
+      const git = new BatchGit(deps.exec, deps.root, repo);
+      try {
+        await git.init();
+        if (!await git.hasCommit(car.tip)) return { ok: false, error: TIP_MISSING };
+      } catch (e) {
+        return { ok: false, error: oneLine(String((e as Error).message ?? e)) };
+      }
       // Time passes between building and pushing: the members must still be open at their car heads.
       const checks = await refreshChecks(db, deps.querier, repo, car.members.map((m) => m.number));
       const live = car.members.filter((m) => checks.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head));
@@ -421,10 +445,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       try {
         const who = await pipelineActor(db, repo, deps.exec, deps.bot);
         const fork = await forkOf(w, g, deps.exec, who.login, repo, { run });
-        const git = new BatchGit(deps.exec, deps.root, repo);
         const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
         if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
-        await updateCars(db, [{ id: car.id, at: at(), set: { fork } }]);
+        await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
         const base = await branchOf(db, repo);
         const below = car.below !== null ? (await loadCars(db, [car.below])).get(car.below) ?? null : null;
         const on = below ? `Builds on ${below.pr ? `[${repo}#${below.pr.number}](${below.pr.url})` : `\`${below.branch}\``}; lands after it.\n\n` : "";
@@ -442,12 +465,12 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         if (pr.code !== 0 || !m) return { ok: false, error: `the car's PR was not opened: ${oneLine(pr.stderr || pr.stdout)}` };
         const opened = { number: Number(m[1]), url };
         const prAt = at();
-        const changed = await updateCars(db, [{ id: car.id, at: prAt, set: { state: "open", pr: opened, prAt }, onlyIf: ["checking"] }]);
+        const changed = await updateCars(db, car.repo, [{ id: car.id, at: prAt, set: { state: "open", pr: opened, prAt }, onlyIf: ["checking"] }]);
         if (!changed.length) {
           // Ended while the PR was being opened: close it again; one that stays open is kept on the row so the sweep closes it.
           const c = await closeOwnGrant(repo);
           const closed = c ? await ghClosePr(w, c, deps.exec, { repo, number: opened.number }, { by: "fixed" }, `Closing: ${CAR_ENDED}.`, { run, batch: car.branch }) : null;
-          if (closed?.code !== 0) await updateCars(db, [{ id: car.id, at: at(), set: { pr: opened } }]);
+          if (closed?.code !== 0) await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { pr: opened } }]);
           return { ok: false, error: CAR_ENDED };
         }
         log(`  ${car.branch}: opened ${url}`);
@@ -460,7 +483,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     async read(car) {
       const { facts, judged, rules } = await judgeAt(car.repo, car.tip);
       if (judged.state === "none" && await repoHasNoCi(db, car.repo)) return tipBuild(car);
-      if (judged.state === "approval") await approveRuns(car);
+      const approved = judged.state === "approval" ? await approveRuns(car) : null;
       const runs: CarRun[] = facts.runs.map((r) => ({
         runId: r.id, workflow: r.name, createdAt: r.createdAt, startedAt: r.startedAt, completedAt: r.completedAt,
         conclusion: r.status === "completed" ? r.conclusion : null, cancelled: r.conclusion === "cancelled",
@@ -473,7 +496,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (judged.first && car.firstFailedAt === null) { set.firstFailedAt = judged.first.at; set.failedJob = judged.first.job; }
       // A note about a check that did not report is true until one does: the first check that reports takes it off.
       if (judged.state !== "none" && !judged.unreported && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
-      if (Object.keys(set).length) await updateCars(db, [{ id: car.id, at: at(), set }]);
+      // Runs GitHub keeps at action_required after it stopped accepting their approval: a person acts, and the note says so until
+      // the tip leaves `approval`.
+      if (approved === STALE_RUNS_NOTE) { if (car.summary !== STALE_RUNS_NOTE) set.summary = STALE_RUNS_NOTE; }
+      else if (judged.state !== "approval" && car.summary?.startsWith(STALE_RUNS_NOTE)) set.summary = null;
+      if (Object.keys(set).length) await updateCars(db, car.repo, [{ id: car.id, at: at(), set }]);
       return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}) };
     },
 
@@ -482,7 +509,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       const stored = await loadPrHeadFailures(db, car.repo, car.tip);
       // A read made before the last rerun describes the jobs the rerun replaced.
       const current = !car.ciRerunAt || (stored !== null && stored.readAt >= car.ciRerunAt);
-      if (stored?.state === "read" && current) return failingOf(stored.keys);
+      // The read is made at the first failed job: a check that failed after it ends the read's turn, once.
+      const later = stored?.state === "read" && (await loadCarChecks(db, [car.id])).get(car.id)?.some((c) =>
+        c.role !== "optional" && FAILED_RESULTS.has(c.conclusion ?? "") && !(c.name in stored.keys) && c.completedAt !== null && Date.parse(c.completedAt) > Date.parse(stored.readAt));
+      if (stored?.state === "read" && current && !later) return failingOf(stored.keys);
       const r = await read(db, car.repo, car.tip);
       const stamp = at();
       if (r.kind === "failure") {
@@ -490,6 +520,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         await savePrHeadFailures(db, { repo: car.repo, headSha: car.tip, state: "read", keys, reason: null, readAt: stamp });
         return failingOf(keys);
       }
+      if (stored?.state === "read" && current) return failingOf(stored.keys);
       // Only optional checks failed: nothing that counts. Any other skip (a status or a held run failed it) names no test to compare.
       if (r.kind === "skip") return /gate checks passed/.test(r.why) ? [] : [uncomparable(car.failedJob ?? "unknown")];
       const names = r.failure.checks.map((c) => c.name);
@@ -507,11 +538,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (!runIds.length) return false;
       const stamp = at();
       // Recorded before the calls: one rerun per tip, also when this process dies in the middle of them.
-      await updateCars(db, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, firstFailedAt: null, failedJob: null } }]);
+      await updateCars(db, car.repo, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, firstFailedAt: null, failedJob: null } }]);
       if (car.buildState === "failed" && car.taskId !== null) {
         try {
           const id = await cloneTask(db, car.taskId);
-          await updateBatch(db, car.id, at(), { task_id: id, build_state: "pending", build_tries: 1 });
+          await updateBatch(db, car.repo, car.id, at(), { task_id: id, build_state: "pending", build_tries: 1 });
           log(`  ${car.branch}: the tip build failed; queued it again in task #${id}`);
           return true;
         } catch (e) {

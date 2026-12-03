@@ -53,7 +53,7 @@ function fakes(): { deps: TrainDeps; closed: { car: number; reason: string }[] }
 /** A car the batch-era queue opened (no burst): open, with its PR, holding PR 1 at its queued head. */
 async function oldCar(w: World): Promise<number> {
   const { id } = await openBatch(w.db, { repo: "app", baseSha: "main0", commitSha: "tip0", parentId: null, taskId: null, members: [{ number: 1, head_oid: "sha1" }], at: T0, build: null, runId: "old", prs: [1] });
-  await updateBatches(w.db, [{ id, at: T0, set: { state: "open", pr_number: 70, pr_url: "https://github.com/o/app/pull/70" } }]);
+  await updateBatches(w.db, "app", [{ id, at: T0, set: { state: "open", pr_number: 70, pr_url: "https://github.com/o/app/pull/70" } }]);
   return id;
 }
 

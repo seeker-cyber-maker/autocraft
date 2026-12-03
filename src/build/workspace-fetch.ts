@@ -17,6 +17,7 @@
 // (adoptSeedFetches), which finds its fetch pod again when that still runs.
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
+import { holderId, mayTakeOver } from "./holder.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
 import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadToolCalls, markCalls } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
@@ -30,6 +31,7 @@ import {
 import { CALL_GRACE_MS, cleanOutput, execInWorkspace, getWorkspace, MAX_CALL_OUTPUT, type WorkspaceRow } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
 import { isFenced } from "../db/fence.ts";
+import type { InfraLayer } from "../task/contract.ts";
 
 /** How long the call may take in all: the pod's start, its deadline and the diff, as the call row's deadline. */
 export const FETCH_CALL_MS = FETCH_START_MS + FETCH_DEADLINE_SEC * 1000 + 60_000;
@@ -41,7 +43,11 @@ const POLL_MS = 2000;
 /** cargo's output a successful fetch returns, from its end. */
 const OK_LOG_BYTES = 4 * 1024;
 
-export type FetchResult = { text: string; isError?: boolean };
+/**
+ * A fetch's outcome. `infra`: it failed in AutoCraft's own systems (the crate mirror, the fetch pod, the cluster, the workspace),
+ * not on the change's account, with the layer that failed.
+ */
+export type FetchResult = { text: string; isError?: boolean; infra?: { layer: InfraLayer } };
 /**
  * `stable`: a name suffix the pod has instead of its call row's, one pod per workspace: a pod with that suffix from an earlier
  * call (a job that restarted, an earlier pod of the workspace) is deleted, and gone, before the new one starts.
@@ -51,6 +57,8 @@ export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?:
 
 const refused = (text: string): FetchResult => ({ text: `refused: ${text}`, isError: true });
 const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isError: true });
+/** A failure of AutoCraft's layer `layer`, not of the change. */
+const infraFailed = (layer: InfraLayer, text: string): FetchResult => ({ ...failed(text), infra: { layer } });
 
 /** The pod's terminated container named `name`, init containers included. */
 const terminated = (p: KPod, name: string) =>
@@ -65,7 +73,7 @@ export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: numbe
   if (w && isNodeToolchain(w.toolchain)) return await nodeDependencies(db, api, w, row, dir, o);
   const r = await runMirrorPod(db, api, workspaceId, row, fetchCommand(dir), o);
   if ("text" in r) return r;
-  if (r.pod.status?.phase !== "Succeeded") return failed(failure(r.pod, r.log, r.ms));
+  if (r.pod.status?.phase !== "Succeeded") return failure(r.pod, r.log, r.ms);
   return await lockDiff(db, api, r.w, r.log, r.ms);
 }
 
@@ -81,7 +89,7 @@ async function nodeDependencies(db: Db, api: KubeApi, w: WorkspaceRow, row: numb
   if (typeof resolve === "string") return failed(`whether package.json changed could not be read: ${resolve}`);
   const r = await runMirrorPod(db, api, w.id, row, nodeFetchCommand(dir, resolve), { ...o, network: "fetch" });
   if ("text" in r) return r;
-  if (r.pod.status?.phase !== "Succeeded") return failed(nodeFetchFailure(r.pod, r.log, r.ms, resolve));
+  if (r.pod.status?.phase !== "Succeeded") return nodeFetchFailure(r.pod, r.log, r.ms, resolve);
   const head = resolve
     ? `package.json differs from the base commit: pnpm install --lockfile-only resolved pnpm-lock.yaml again (written to the tree), then pnpm fetch finished, in ${seconds(r.ms)}.`
     : `pnpm fetch finished in ${seconds(r.ms)}.`;
@@ -91,7 +99,7 @@ async function nodeDependencies(db: Db, api: KubeApi, w: WorkspaceRow, row: numb
   try {
     x = await execInWorkspace(db, api, r.w.id, install, { maxOut: 256 * 1024, timeoutMs: (NODE_INSTALL_LIMIT_SEC + 30) * 1000 });
   } catch (e) {
-    return failed(`${head} The offline install could not run: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
+    return infraFailed("workspace", `${head} The offline install could not run: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
   }
   const out = cleanOutput(Buffer.concat([x.stdout, x.stderr]).subarray(-OK_LOG_BYTES));
   if (x.exitCode === 124) return failed(`${head} pnpm install --offline did not finish within ${NODE_INSTALL_LIMIT_SEC / 60} min\n${out}`);
@@ -127,17 +135,25 @@ const LOCKFILE_HINT = "pnpm-lock.yaml does not match package.json or is missing"
 /** Why the lockfile still does not match when package.json is unchanged: the base commit's own lockfile is out of date. */
 const BASE_LOCKFILE = "package.json is unchanged since the base commit, so the base's pnpm-lock.yaml is out of date and CI fails the same way";
 
-/** What a failed Node fetch pod says: the time limit, or pnpm's error. */
-function nodeFetchFailure(p: KPod, log: string, ms: number, resolved: boolean): string {
+/**
+ * What a failed Node fetch pod says: the time limit or the pod failing (AutoCraft's network or pod layer), or pnpm's error and
+ * the refusals (the change's).
+ */
+function nodeFetchFailure(p: KPod, log: string, ms: number, resolved: boolean): FetchResult {
   const t = terminated(p, FETCH_CONTAINER);
-  if (t?.exitCode === 124) return `pnpm fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`;
-  if (p.status?.reason === "DeadlineExceeded") return `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`;
-  if (!t) return `the fetch pod failed before pnpm ran${p.status?.message ? `: ${cleanOutput(Buffer.from(p.status.message)).slice(0, 300)}` : ""}`;
-  if (t.exitCode === NODE_COPY_EXIT) return `the tree could not be copied into the fetch pod, so nothing was fetched\n${log}`;
-  if (t.exitCode === LOCK_SOURCE_EXIT) return `the fetch was refused before pnpm reached the network: a package.json, pnpm-workspace.yaml or pnpm-lock.yaml names a package source outside the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and the repository, or a pnpm-workspace.yaml sets a registry, proxy, TLS setting or another lockfile; change the change's own sources, or, when the base commit already has them, report blocked with them named\n${log}`;
-  if (t.exitCode === 3 && resolved) return `pnpm-lock.yaml was resolved but could not be written back to the tree\n${log}`;
+  if (t?.exitCode === 124) return infraFailed("network", `pnpm fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`);
+  if (p.status?.reason === "DeadlineExceeded") return infraFailed("network", `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`);
+  if (!t) return infraFailed("pod", `the fetch pod failed before pnpm ran${p.status?.message ? `: ${cleanOutput(Buffer.from(p.status.message)).slice(0, 300)}` : ""}`);
+  return failed(nodeExitFailure(t.exitCode, log, ms, resolved));
+}
+
+/** What pnpm's exit `code` in the fetch pod says, all on the change's account. */
+function nodeExitFailure(code: number, log: string, ms: number, resolved: boolean): string {
+  if (code === NODE_COPY_EXIT) return `the tree could not be copied into the fetch pod, so nothing was fetched\n${log}`;
+  if (code === LOCK_SOURCE_EXIT) return `the fetch was refused before pnpm reached the network: a package.json, pnpm-workspace.yaml or pnpm-lock.yaml names a package source outside the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and the repository, or a pnpm-workspace.yaml sets a registry, proxy, TLS setting or another lockfile; change the change's own sources, or, when the base commit already has them, report blocked with them named\n${log}`;
+  if (code === 3 && resolved) return `pnpm-lock.yaml was resolved but could not be written back to the tree\n${log}`;
   const hint = LOCKFILE_REFUSAL.test(log) ? ` (${LOCKFILE_HINT}${resolved ? "" : `; ${BASE_LOCKFILE}`})` : "";
-  return `${resolved ? "pnpm install --lockfile-only or pnpm fetch" : "pnpm fetch"} exited ${t.exitCode} after ${seconds(ms)}${hint}\n${log || "(no output)"}`;
+  return `${resolved ? "pnpm install --lockfile-only or pnpm fetch" : "pnpm fetch"} exited ${code} after ${seconds(ms)}${hint}\n${log || "(no output)"}`;
 }
 
 /** An ended mirror pod: the pod, the end of its main container's output, how long it took, and the workspace it ran on. */
@@ -169,7 +185,7 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
     const prior = o.stable ? undefined : pods.find((p) => p.metadata.name === name && !p.metadata.deletionTimestamp);
     if (o.stable) {
       const gone = await removePods(api, ns, w.id, pods.filter((p) => p.metadata.name.endsWith(`-fetch-${o.stable}`)).map((p) => p.metadata.name), o.pollMs ?? POLL_MS, now);
-      if (gone) return failed(gone);
+      if (gone) return infraFailed("pod", gone);
     }
     if (!prior) {
       const ci = ciLayoutOf(w) ?? undefined;
@@ -179,11 +195,11 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
   } catch (e) {
     if (isFenced(e)) throw e;
     await api.deletePod(ns, name).catch(() => {});
-    return failed(`the fetch pod could not be started: ${cleanOutput(Buffer.from((e as Error).message ?? String(e))).slice(0, 300)}`);
+    return infraFailed("pod", `the fetch pod could not be started: ${cleanOutput(Buffer.from((e as Error).message ?? String(e))).slice(0, 300)}`);
   }
   try {
     const pod = await finished(db, api, w, ns, name, started, o.pollMs ?? POLL_MS, now);
-    if (typeof pod === "string") return failed(pod);
+    if (!("metadata" in pod)) return pod;
     const log = cleanOutput(Buffer.from(await api.podLog(ns, name, FETCH_CONTAINER, FETCH_LOG_TAIL + 1024).catch(() => "")));
     return { pod, log, ms: now() - started, w };
   } finally {
@@ -213,8 +229,8 @@ export const mirrorDown = (p: KPod): boolean => {
   return !!wait && wait.exitCode !== 0;
 };
 
-/** Waits until the fetch pod has ended; a string says why it will not. */
-async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name: string, started: number, pollMs: number, now: () => number): Promise<KPod | string> {
+/** Waits until the fetch pod has ended; a failure says why it will not, all of them AutoCraft's layers. */
+async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name: string, started: number, pollMs: number, now: () => number): Promise<KPod | FetchResult> {
   const pause = () => new Promise((r) => setTimeout(r, pollMs));
   for (;;) {
     let pods: KPod[];
@@ -222,37 +238,37 @@ async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name:
     try {
       pods = await api.listPods(ns, fetchSelector(w.id));
     } catch (e) {
-      if (now() - started > FETCH_CALL_MS) return `the fetch pod could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`;
+      if (now() - started > FETCH_CALL_MS) return infraFailed("cluster", `the fetch pod could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
       await pause();
       continue;
     }
     const p = pods.find((x) => x.metadata.name === name);
-    if (!p) return "the fetch pod is gone (the workspace was parked or ended, or the pod was deleted); call fetch_dependencies again";
+    if (!p) return infraFailed("workspace", "the fetch pod is gone (the workspace was parked or ended, or the pod was deleted); call fetch_dependencies again");
     const phase = p.status?.phase;
     if (phase === "Succeeded" || phase === "Failed") return p;
     const at = now();
     const statuses = [...(p.status?.initContainerStatuses ?? []), ...(p.status?.containerStatuses ?? [])];
     const pull = statuses.find((x) => PULL_REASONS.has(x.state?.waiting?.reason ?? ""));
-    if (pull && at - started > FETCH_START_MS) return `the fetch pod's container ${pull.name} could not start: ${pull.state!.waiting!.reason}`;
+    if (pull && at - started > FETCH_START_MS) return infraFailed("pod", `the fetch pod's container ${pull.name} could not start: ${pull.state!.waiting!.reason}`);
     if (!p.status?.startTime && at - started > FETCH_START_MS) {
       const sched = p.status?.conditions?.find((c) => c.type === "PodScheduled" && c.status === "False");
-      return `the fetch pod did not start within ${FETCH_START_MS / 60_000} min${sched ? `: ${cleanOutput(Buffer.from(sched.message ?? sched.reason ?? "")).slice(0, 300)}` : ""}`;
+      return infraFailed("pod", `the fetch pod did not start within ${FETCH_START_MS / 60_000} min${sched ? `: ${cleanOutput(Buffer.from(sched.message ?? sched.reason ?? "")).slice(0, 300)}` : ""}`);
     }
-    if (at - started > FETCH_CALL_MS) return `the fetch did not end within ${Math.round(FETCH_CALL_MS / 60_000)} min`;
+    if (at - started > FETCH_CALL_MS) return infraFailed("network", `the fetch did not end within ${Math.round(FETCH_CALL_MS / 60_000)} min`);
     const cur = await getWorkspace(db, w.id).catch(() => w);
-    if (cur?.state !== "ready" || cur.pod !== w.pod) return `the workspace was ${cur?.state ?? "removed"} during the fetch`;
+    if (cur?.state !== "ready" || cur.pod !== w.pod) return infraFailed("workspace", `the workspace was ${cur?.state ?? "removed"} during the fetch`);
     await pause();
   }
 }
 
-/** What a failed fetch pod says: the mirror down, the time limit, or cargo's error. */
-function failure(p: KPod, log: string, ms: number): string {
-  if (mirrorDown(p)) return "the crate mirror did not accept connections within 30 s (it may be down), so nothing was fetched; try again later, or report blocked with \"needs dependencies\"";
+/** What a failed fetch pod says: the mirror down, the time limit or the pod failing (AutoCraft's layers), or cargo's error (the change's). */
+function failure(p: KPod, log: string, ms: number): FetchResult {
+  if (mirrorDown(p)) return infraFailed("network", "the crate mirror did not accept connections within 30 s (it may be down), so nothing was fetched; try again later, or report blocked with \"needs dependencies\"");
   const t = terminated(p, FETCH_CONTAINER);
-  if (t?.exitCode === 124) return `cargo fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`;
-  if (p.status?.reason === "DeadlineExceeded") return `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`;
-  if (!t) return `the fetch pod failed before cargo ran${p.status?.message ? `: ${cleanOutput(Buffer.from(p.status.message)).slice(0, 300)}` : ""}`;
-  return `cargo fetch exited ${t.exitCode} after ${seconds(ms)}\n${log || "(no output)"}`;
+  if (t?.exitCode === 124) return infraFailed("network", `cargo fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`);
+  if (p.status?.reason === "DeadlineExceeded") return infraFailed("network", `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`);
+  if (!t) return infraFailed("pod", `the fetch pod failed before cargo ran${p.status?.message ? `: ${cleanOutput(Buffer.from(p.status.message)).slice(0, 300)}` : ""}`);
+  return failed(`cargo fetch exited ${t.exitCode} after ${seconds(ms)}\n${log || "(no output)"}`);
 }
 
 /** The Cargo.lock changes in the workspace against its base commit, read in the workspace pod. */
@@ -263,7 +279,7 @@ async function lockDiff(db: Db, api: KubeApi, w: WorkspaceRow, log: string, ms: 
   try {
     r = await execInWorkspace(db, api, w.id, argv, { maxOut: 1024 * 1024, timeoutMs: 60_000 });
   } catch (e) {
-    return { text: `${head}\nThe Cargo.lock diff could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`, isError: true };
+    return { text: `${head}\nThe Cargo.lock diff could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`, isError: true, infra: { layer: "workspace" } };
   }
   const tail = Buffer.from(log);
   const out = log ? `\n${tail.length > OK_LOG_BYTES ? `…${cleanOutput(tail.subarray(-OK_LOG_BYTES))}` : log}` : "";
@@ -280,7 +296,8 @@ export const NEEDS_DEPENDENCIES: ReadonlySet<string> = new Set(["shell", "app_st
 const SEED_POLL_MS = 3000;
 
 /** One seed fetch this process runs: `done` never rejects. `told`: a tool call has returned its failure. */
-type SeedFetch = { row: number; node: boolean; done: Promise<FetchResult>; settled: boolean; told: boolean };
+/** `startedMs`: when this process started it; `overdue`: a call was told it ran past its deadline. */
+type SeedFetch = { row: number; node: boolean; done: Promise<FetchResult>; settled: boolean; told: boolean; startedMs: number; overdue: boolean };
 /** By workspace id: the seed fetch this process runs, or the one that failed until a tool call has returned its failure. */
 const seedFetches = new Map<number, SeedFetch>();
 
@@ -310,7 +327,7 @@ function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolch
   const now = o.now ?? Date.now;
   // A fetch of an earlier seed of the workspace still running finishes first: two fetches never write the same tree and store.
   const prior = seedFetches.get(w.id)?.done;
-  const f: SeedFetch = { row, node: isNodeToolchain(w.toolchain), settled: false, told: false, done: Promise.resolve({ text: "" }) };
+  const f: SeedFetch = { row, node: isNodeToolchain(w.toolchain), settled: false, told: false, startedMs: now(), overdue: false, done: Promise.resolve({ text: "" }) };
   f.done = (async (): Promise<FetchResult> => {
     await prior;
     let r: FetchResult;
@@ -341,22 +358,23 @@ export async function startSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow,
   const iso = new Date(now()).toISOString();
   const row = (await addWorkspaceCalls(db, [{
     workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "running", result: null, created_at: iso, started_at: iso,
-    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
+    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null, held_by: holderId(),
   }]))[0]!;
   runSeedFetch(db, api, w, row, dir, o);
   return row;
 }
 
 /**
- * The job's takeover of the workspace's seed fetch when it starts serving the workspace's tool calls: a running fetch row that no
- * fetch of this process runs was left by a process that ended (a runner restart). The newest such row is fetched again on the same
+ * The takeover of the workspace's seed fetch when a process starts serving the workspace's tool calls: a running fetch row whose
+ * process has exited (a runner restart; src/build/holder.ts) was left behind, while one another live process runs (the job that
+ * seeded the workspace, under a workspace tool host) is left to it. The newest such row is fetched again on the same
  * row, which waits for its fetch pod when that still runs; older ones, and all of them when this process runs a later fetch, were
  * superseded and are failed.
  */
 export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number, o: { now?: () => number } = {}): Promise<void> {
   const now = o.now ?? Date.now;
   const mine = seedFetches.get(workspaceId);
-  const left = (await loadRunningSeeds(db, [workspaceId])).filter((r) => seedFetchDir(r.args) !== null && r.id !== mine?.row);
+  const left = (await loadRunningSeeds(db, [workspaceId])).filter((r) => seedFetchDir(r.args) !== null && r.id !== mine?.row && mayTakeOver(r.held_by));
   if (!left.length) return;
   const newest = left.at(-1)!;
   const take = mine && (!mine.settled || mine.row > newest.id) ? undefined : newest;
@@ -368,20 +386,37 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
   if (!take) return;
   const w = await getWorkspace(db, workspaceId);
   if (!w) return;
-  await markCalls(db, [{ id: take.id, where: ["running"], set: { deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString() } }]);
+  if (!(await markCalls(db, [{ id: take.id, where: ["running"], set: { deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), held_by: holderId() } }])).has(take.id)) return;
   runSeedFetch(db, api, w, take.id, seedFetchDir(take.args)!, o);
 }
+
+/** How long a seed fetch may run before the calls that wait for it go on without it: the deadline its row is given. */
+const SEED_FETCH_LIMIT_MS = DEPENDENCIES_CALL_MS + CALL_GRACE_MS;
 
 /**
  * Waits for the workspace's seed fetch, for a tool call that needs the dependencies (NEEDS_DEPENDENCIES). Returns what the call
  * returns in place of running when the fetch failed: to every call that waited for it, and to the first call after it ended. Null:
- * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed.
+ * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed; one this process
+ * runs is waited for until the same deadline, past which the calls that waited are told and later calls run as the workspace is.
+ * `noWait` (a read-only sibling call, src/build/workspace-relay.ts WorkspaceServer): while the fetch runs, the call is not run and
+ * is told so at once, with how long the fetch has run, instead of waiting for it.
  */
-export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number } = {}): Promise<string | null> {
+export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number; noWait?: boolean; now?: () => number } = {}): Promise<string | null> {
+  const now = o.now ?? Date.now;
   const f = seedFetches.get(workspaceId);
   if (f) {
     const waited = !f.settled;
-    const r = await f.done;
+    const left = f.startedMs + SEED_FETCH_LIMIT_MS - now();
+    // Past the deadline a read-only sibling call runs as the workspace is; the workspace's own call is told once (below).
+    if (waited && left <= 0 && (f.overdue || o.noWait)) return null;
+    if (waited && o.noWait) return stillFetching(now() - f.startedMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const r = await Promise.race([f.done, new Promise<null>((res) => { timer = setTimeout(() => res(null), Math.max(0, left)); timer.unref?.(); })]);
+    clearTimeout(timer);
+    if (r === null) {
+      f.overdue = true;
+      return overdueResult(now() - f.startedMs);
+    }
     if (seedFetches.get(workspaceId) === f && (!r.isError || f.told)) seedFetches.delete(workspaceId);
     if (!r.isError || (!waited && f.told)) return null;
     f.told = true;
@@ -390,7 +425,8 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   let waited = false;
   for (;;) {
     const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null);
-    if (!row || (row.deadline_at !== null && row.deadline_at < new Date().toISOString())) break;
+    if (!row || (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString())) break;
+    if (o.noWait) return stillFetching(row.deadline_at === null ? 0 : now() - (Date.parse(row.deadline_at) - SEED_FETCH_LIMIT_MS));
     waited = true;
     await new Promise((r) => setTimeout(r, o.pollMs ?? SEED_POLL_MS));
   }
@@ -413,3 +449,8 @@ async function lastSeedFetch(db: Db, workspaceId: number): Promise<{ state: stri
 }
 
 const failureResult = (note: string): string => `not run: AutoCraft's fetch of the workspace's dependencies failed; call it again to run it as the workspace is.\n\n${note}`;
+const minutes = (ms: number): string => `${Math.max(0, Math.round(ms / 60_000))} min`;
+const stillFetching = (ms: number): string =>
+  `not run: the workspace's dependency install is still running (${minutes(ms)} so far), and this session shares the workspace with others, so it does not wait for it. Read the code with the other tools meanwhile, or call this again later.`;
+const overdueResult = (ms: number): string =>
+  `not run: AutoCraft's fetch of the workspace's dependencies did not finish within ${minutes(ms)}; call it again to run it as the workspace is, without waiting for the fetch.`;

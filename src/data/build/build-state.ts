@@ -1,6 +1,7 @@
 // The `build_state` rows: stored warm report, warm bytes, warm gc lock, trimmed publish, worker update and endpoint status (package build-b).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { EndpointStatus, StoredCaches, UpdateSpec, WorkerUpdate } from "./types.ts";
 import { ENDPOINT_KEY, PENDING_UPDATE_KEY, UPDATE_FAILURES_KEY, WARM_GC_KEY, WARM_REPORT_KEY, WARM_TRIMMED_KEY, mirrorSourcesKey, repoToolchainKey, warmBytesKey, warmReflinkKey } from "./warm-key.ts";
@@ -30,9 +31,11 @@ async function put(db: Db, rows: { key: string; value: string }[], at: string): 
   if (!rows.length) return;
   const q = queryDb(db);
   const last = [...new Map(rows.map((r) => [r.key, r.value])).entries()].map(([key, value]) => ({ key, value, updated_at: at }));
-  await db.write(async () => {
-    for (const part of kx.batches(last)) await q.run(q.k.insertInto("main.build_state").values(part).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value", "updated_at"]))));
-  });
+  // Values computed before the write, each replacing its key's row: a row write.
+  const parts = kx.batches(last);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) await q.run(q.k.insertInto("main.build_state").values(part).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value", "updated_at"]))));
+  }));
 }
 
 async function values(db: Db, keys: string[], alone = false): Promise<Map<string, string>> {
@@ -97,9 +100,10 @@ export async function saveWarmBytes(db: Db, rows: { key: string; bytes: number }
 export async function takeWarmGc(db: Db, nowMs: number): Promise<boolean> {
   const q = queryDb(db);
   const at = iso(nowMs), cutoff = iso(nowMs - WARM_GC_EVERY_MS);
-  const r = await db.write(async () => await q.run(q.k.insertInto("main.build_state").values({ key: WARM_GC_KEY, value: at, updated_at: at })
+  // A compare-and-set on one row: a row write.
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.insertInto("main.build_state").values({ key: WARM_GC_KEY, value: at, updated_at: at })
     .onConflict((oc) => oc.column("key").doUpdateSet({ value: at, updated_at: at })
-      .where((eb) => eb.or([eb("main.build_state.value", "<=", cutoff), eb.not(kx.like(db, "main.build_state.value", eb.val("____-__-__T__:__:__%")))])))));
+      .where((eb) => eb.or([eb("main.build_state.value", "<=", cutoff), eb.not(kx.like(db, "main.build_state.value", eb.val("____-__-__T__:__:__%")))]))))));
   return r.changes > 0;
 }
 
@@ -111,9 +115,9 @@ export async function releaseWarmGc(db: Db, nowMs: number): Promise<void> {
 /** Records the first trimmed publish; later ones change nothing. */
 export async function recordTrimmedPublish(db: Db, repo: string, nowMs: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 1, async () => {
     await q.run(q.k.insertInto("main.build_state").values({ key: WARM_TRIMMED_KEY, value: `${repo} ${iso(nowMs)}`, updated_at: iso(nowMs) }).onConflict((oc) => oc.column("key").doNothing()));
-  });
+  }));
 }
 
 /** The repo and time of the first trimmed publish, if any. 1 statement. */
@@ -140,10 +144,10 @@ export async function saveWorkerUpdate(db: Db, patch: { pending?: UpdateSpec | n
     else set.push({ key, value: JSON.stringify(v) });
   }
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 2, async () => {
     await put(db, set, iso(Date.now()));
     if (drop.length) await q.run(q.k.deleteFrom("main.build_state").where(kx.inList(db, "key", drop)));
-  });
+  }));
 }
 
 /** Clears the pending update and the failures. 1 statement. */

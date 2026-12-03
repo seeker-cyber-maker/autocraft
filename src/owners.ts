@@ -6,6 +6,9 @@
 // It is used only where a home org is meant: the sync lists its repos, and a bare ref (`craft-libs#12`) a person or model
 // wrote names a repo of it. It is never a repo's owner by default.
 import { envVar } from "./env.ts";
+import type { ItemKey } from "./item/contract.ts";
+import type { PrRef } from "./task/kinds/repin-manifest.ts";
+import { outsideJob } from "./runner/job-scope.ts";
 import { markUnsent } from "./github/unsent.ts";
 
 export type OwnerRow = { name: string; owner: string | null };
@@ -93,7 +96,9 @@ function refresh(miss = false): void {
     // A failed read waits REFRESH_MS before the next try; the cache keeps its rows meanwhile.
     reloading = true;
     loadedAt = now;
-    void reloadOwners(asyncSource).catch(() => undefined).finally(() => { reloading = false; });
+    // Every caller of the process shares the reload: as no job's (src/runner/job-scope.ts), so a job's end does not refuse it.
+    const read = asyncSource;
+    void outsideJob(() => reloadOwners(read)).catch(() => undefined).finally(() => { reloading = false; });
   }
 }
 
@@ -113,7 +118,8 @@ export function knownOwner(repo: string): string | null {
 export async function ensureOwner(repo: string): Promise<string | null> {
   const o = knownOwner(repo);
   if (o !== null || !asyncSource) return o;
-  missRead ??= reloadOwners(asyncSource).finally(() => { missRead = null; });
+  const read = asyncSource;
+  missRead ??= outsideJob(() => reloadOwners(read)).finally(() => { missRead = null; });
   // A failed read answers from the cache as it is; the background refresh tries again.
   await missRead.catch(() => undefined);
   return cache.get(repo) ?? null;
@@ -128,6 +134,13 @@ export function ownerOf(repo: string): string {
 
 /** Whether `repo` is known and `owner` (any case) owns it. */
 export const ownedBy = (repo: string, owner: string): boolean => knownOwner(repo)?.toLowerCase() === owner.toLowerCase();
+
+/** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
+export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
+  const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());
+  if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
+  return { repo: name, number: ref.number };
+}
 
 /** The instance's home owner, or null when none is set. */
 export function homeOwner(): string | null {

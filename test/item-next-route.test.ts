@@ -16,7 +16,7 @@ const red: Omit<CiFacts, "noNewFailures"> = {
   head: "h", state: "red", total: 1, running: 0, failing: [{ id: "check:test", check: "test" }], failingChecks: ["test"], failingRunIds: ["7"], transient: false,
   rerunsAtHead: 0, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false,
 };
-const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tries?: PrFacts["tries"]; finalCovered?: boolean; batch?: MergeFacts["batch"]; pods?: PrFacts["pods"] }): PrFacts => {
+const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tries?: PrFacts["tries"]; finalCovered?: boolean; batch?: MergeFacts["batch"]; place?: MergeFacts["place"]; pods?: PrFacts["pods"] }): PrFacts => {
   const ready = { first: "mira", ready: true };
   const r = o.row ?? row();
   return {
@@ -27,7 +27,7 @@ const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tr
     redMain: o.redMain ?? null, ci: o.ci,
     // By default the first step of a PR approved for merge without a full review: no final check covers the head yet.
     review: { headAccepted: true, fullCovered: false, finalCovered: o.finalCovered ?? false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
-    merge: { batch: o.batch ?? null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
+    merge: { batch: o.batch ?? null, place: o.place ?? null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   };
 };
 const started = (f: PrFacts) => {
@@ -66,15 +66,19 @@ test("red CI with only failures of a default-branch head the branch has moved pa
 
 test("a batch wait names its running checks and, once its one rerun was made, the rerun; a first try on a failing environment names it", () => {
   const green: CiFacts = { ...red, state: "green", failing: [], failingChecks: [], failingRunIds: [], noNewFailures: true };
-  const hold = (batch: MergeFacts["batch"]) => {
-    const n = next(facts({ ci: green, finalCovered: true, batch }));
+  const hold = (batch: MergeFacts["batch"], place: MergeFacts["place"] = null) => {
+    const n = next(facts({ ci: green, finalCovered: true, batch, place }));
     assert.equal(n.type, "merge", n.why);
     return n.type === "merge" ? waitLine(n.hold) : "";
   };
   const running = hold({ id: 3, ref: "autocraft/batch-3", ci: { running: 2, total: 5 } });
-  assert.match(running, /merge car 3/);
+  assert.match(running, /Waiting for CI on the merge car \(2 of 5 checks running\)/);
+  assert.doesNotMatch(running, /\b3\b/);
+  // A placed car is named by its place in the landing order and its integration PR, never by its id.
+  const placed = hold({ id: 3, ref: "autocraft/batch-3", pr: { number: 130, url: "https://example.test/pull/130" }, ci: { running: 2, total: 5 } }, { in: "car", car: 3, index: 2, of: 3, minutesLeft: null });
+  assert.match(placed, /Waiting for CI on car 2 \(#130\) \(2 of 5 checks running\)/);
   assert.doesNotMatch(running, /to report/);
-  assert.match(hold({ id: 3, ref: "autocraft/batch-3", rerun: true, ci: { running: 0, total: 5 } }), /Rerunning merge car 3/);
+  assert.match(hold({ id: 3, ref: "autocraft/batch-3", rerun: true, ci: { running: 0, total: 5 } }), /Rerunning the failed CI of the merge car/);
   // No pod for the ci-fix: the wait names the environment whose health check fails, not a pod that is not ready.
   const n = next(facts({ ci: { ...red, noNewFailures: false }, finalCovered: true, pods: { workspace: false, build: true, unhealthy: "staging-pods" } }));
   assert.equal(n.type === "start-task" && n.hold !== "harness" && n.hold.kind, "pod", n.why);

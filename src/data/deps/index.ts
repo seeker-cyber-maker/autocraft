@@ -4,6 +4,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { itemDomain } from "../../db/domains.ts";
 import type { DepPin } from "../../deps/reader.ts";
 
 type Key = { repo: string; number: number };
@@ -144,6 +145,8 @@ export async function replaceLinks(db: Db, item: Key, sources: readonly StoredSo
   const sig = (l: { on: Key; source: string; head: string | null; pin: string | null }): string => `${refOf(l.on.repo, l.on.number)}\n${l.source}\n${l.head ?? ""}\n${l.pin ?? ""}`;
   const before = new Set(was.map(sig)), after = new Set(links.map(sig));
   if (before.size === after.size && [...after].every((s) => before.has(s))) return [];
+  // The links are the item's rows: a mirror write under other items' domains that finds them changed runs under the writer lock.
+  db.requireWriter("another item's dependency links", [itemDomain(item)]);
   await db.write(async () => {
     await q.run(q.k.deleteFrom("main.item_links").where("repo", "=", item.repo).where("number", "=", item.number).where(kx.inList(db, "source", sources)));
     const values = [...new Map(links.map((l) => [`${refOf(l.on.repo, l.on.number)}\n${l.source}`, l])).values()].map((l) => ({
@@ -295,7 +298,7 @@ export async function loadWaitGraph(db: Db): Promise<WaitEdge[]> {
 }
 
 /** A person's `ignore` as the item row stores it (ItemRow.ignored). */
-type Ignore = { item: Key; head: string | null };
+type Ignore = { item?: Key; head: string | null };
 
 /**
  * Whether a person's `ignore` drops a link: a text link to that item for good, a manifest link while it was read at the head
@@ -303,7 +306,7 @@ type Ignore = { item: Key; head: string | null };
  */
 export function linkIgnored(ignored: readonly Ignore[], l: { on: Key; source: LinkSource; head: string | null }): boolean {
   if (l.source === "command") return false;
-  return ignored.some((x) => x.item.repo === l.on.repo && x.item.number === l.on.number && (l.source === "body" || x.head === l.head));
+  return ignored.some((x) => !!x.item && x.item.repo === l.on.repo && x.item.number === l.on.number && (l.source === "body" || x.head === l.head));
 }
 
 /**
@@ -350,13 +353,15 @@ export async function openPrsWithGoal(db: Db): Promise<{ item: Key; head: string
 /**
  * The open PRs of tracked repos whose text names a pull request (`#` or a pull link) beside a word that may say it depends on
  * it (`depend`, `needs`, `requires`, `blocked`, `built`, any case), with their text: the PRs whose text links the caller reads
- * (src/deps/text.ts). 1 statement.
+ * (src/deps/text.ts). With `numbers`, only those whose text also has `#n` or `/pull/n` (any case) for one of them: every text
+ * that names such a PR in lower case has it, since lower case makes no `#`, digit or slash, and `pull` only from ASCII letters. 1 statement.
  */
-export async function openPrsNaming(db: Db): Promise<{ item: Key; body: string }[]> {
+export async function openPrsNaming(db: Db, numbers?: readonly number[]): Promise<{ item: Key; body: string }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("items as i").innerJoin("tracked_repos as t", "t.name", "i.repo")
     .select(["i.repo", "i.number", "i.body"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
     .where((eb) => eb.or([eb("i.body", "like", "%#%"), eb("i.body", "like", "%/pull/%")]))
+    .$if(numbers !== undefined, (q) => q.where((eb) => eb.or([...new Set(numbers)].flatMap((n) => [eb("i.body", "like", `%#${n}%`), eb(eb.fn("lower", ["i.body"]), "like", `%/pull/${n}%`)]))))
     .where((eb) => eb.or(["%depend%", "%needs%", "%requires%", "%blocked%", "%built%"].map((w) => eb(eb.fn("lower", ["i.body"]), "like", w)))), { label: "deps.openPrsNaming" });
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, body: r.body ?? "" }));
 }

@@ -17,10 +17,11 @@ registerTriggerSource("remote-queue",
 );
 
 // What moves the model queue's room (src/remote/room.ts) that remote-queue and remote-helpers do not report: the runner users'
-// settings (Manual only, My repos, tasks, items, max calls) and their cool-offs. Read by pools waiting for room
-// (src/agents/call.ts PoolRoom.changed); not planner input, and no page reads it.
+// settings (Manual only, My repos, tasks, items), each runner's Max calls at once and their cool-offs. Read by pools waiting
+// for room (src/agents/call.ts PoolRoom.changed); not planner input, and no page reads it.
 registerTriggerSource("remote-room",
   { table: "user_settings" },
+  { table: "remote_helpers", ops: ["UPDATE"], when: "old.max_calls IS NOT new.max_calls" },
   { table: "remote_runner_cooloffs" },
 );
 

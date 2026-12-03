@@ -8,19 +8,24 @@ import { cachedSnapshot, dropSnapshotCache } from "../data/runners/index.ts";
 import type { Db } from "../db/index.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { TASK_PROMPT_IDS } from "../prompts/tasks.ts";
+import { scoped } from "../runner/job-scope.ts";
 
 /** Set by the job process: which job and step the calls belong to, and whether a cancel was asked. */
 export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean> };
-let context: CallContext | null = null;
-export const setCallContext = (c: CallContext | null): void => void (context = c);
-/** The job this process runs, or null outside a job. */
-export const currentJobId = (): number | null => context?.jobId ?? null;
-/** The job and step this process runs, or null outside a job. */
-export const currentJob = (): { id: number; step: string } | null => (context ? { id: context.jobId, step: context.step } : null);
+/** The running job's call context (src/runner/job-scope.ts): each job of a worker process has its own. */
+const callSlot = scoped<{ c: CallContext | null }>(() => ({ c: null }));
+export const setCallContext = (c: CallContext | null): void => void (callSlot().c = c);
+/** The running job's call context, or null outside a job. */
+const ctx = (): CallContext | null => callSlot().c;
+/** The job running here, or null outside a job. */
+export const currentJobId = (): number | null => ctx()?.jobId ?? null;
+/** The job and step running here, or null outside a job. */
+export const currentJob = (): { id: number; step: string } | null => { const c = ctx(); return c ? { id: c.jobId, step: c.step } : null; };
 /** Throws CancelledError or StoppedError when the job was cancelled or the pipeline switched off: a waiting call gives up. */
 export async function throwIfHalted(what: string): Promise<void> {
-  if (await context?.cancelled()) throw new CancelledError(`cancelled while ${what}`);
-  if (await context?.stopping?.()) throw new StoppedError("the pipeline was switched off");
+  const c = ctx();
+  if (await c?.cancelled()) throw new CancelledError(`cancelled while ${what}`);
+  if (await c?.stopping?.()) throw new StoppedError("the pipeline was switched off");
 }
 /** A pool unit (classify/run.ts pool) runs in a store of its own: `called` turns true once it queued a model call (enqueueCall). */
 export type PoolUnit = { called: boolean };
@@ -30,7 +35,7 @@ export const runAsUnit = <T>(u: PoolUnit, fn: () => Promise<T>): Promise<T> => u
 /** Marks the current pool unit, if any, as having queued its call: the queue's room counts it from now on. */
 export const unitCalled = (): void => { const u = units.getStore(); if (u) u.called = true; };
 /** Queue fields of a call made now: the job's repo and the queue class of the call's prompt. */
-export const callQueue = (promptId: string): { repo: string | null; cls: 0 | 1 | 2; jobId: number | null } => ({ repo: context?.repo ?? null, cls: currentClass(promptId), jobId: context?.jobId ?? null });
+export const callQueue = (promptId: string): { repo: string | null; cls: 0 | 1 | 2; jobId: number | null } => ({ repo: ctx()?.repo ?? null, cls: currentClass(promptId), jobId: ctx()?.jobId ?? null });
 
 /** The item core's task step, which every item.session and task.* call belongs to. */
 const TASK_STEP = { step: "task", stage: 6 };
@@ -55,10 +60,11 @@ const PROMPT_STEP: Record<string, { step: string; stage: number }> = {
 };
 
 /** The step a call of `promptId` made now is stored under (stepOf), for room and taker questions; undefined when neither is known. */
-const askStep = (promptId?: string): string | undefined => context?.step ?? (promptId === undefined ? undefined : PROMPT_STEP[promptId]?.step);
+const askStep = (promptId?: string): string | undefined => ctx()?.step ?? (promptId === undefined ? undefined : PROMPT_STEP[promptId]?.step);
 
 export function stepOf(promptId: string): { jobId: number | null; step: string; stage: number } {
-  if (context) return { jobId: context.jobId, step: context.step, stage: context.stage };
+  const c = ctx();
+  if (c) return { jobId: c.jobId, step: c.step, stage: c.stage };
   return { jobId: null, ...(PROMPT_STEP[promptId] ?? { step: "unknown", stage: 0 }) };
 }
 
@@ -86,7 +92,7 @@ const classOfStep = (step: string): 0 | 1 | 2 => (step.startsWith("security-") ?
 
 /** The queue class of the call being made: the job step's priority, or for calls outside a job the class of the prompt's step. */
 export const currentClass = (promptId?: string): 0 | 1 | 2 =>
-  context?.class ?? classOfStep(promptId ? (PROMPT_STEP[promptId]?.step ?? "unknown") : (context?.step ?? "unknown"));
+  ctx()?.class ?? classOfStep(promptId ? (PROMPT_STEP[promptId]?.step ?? "unknown") : (ctx()?.step ?? "unknown"));
 
 export type Waiter = { id: number; cls: number; level: number; step: string; repo: string | null; since: number };
 
@@ -146,7 +152,7 @@ export const itemRepos = (items: readonly { repo: string }[]): string[] => [...n
 
 /** The repos a call made now names: those of its items (`repos`) and the job's repo param. Unknown (undefined) when neither is given. */
 const callRepos = (repos: readonly string[] | undefined): readonly string[] | undefined => {
-  const job = context?.repo;
+  const job = ctx()?.repo;
   if (repos === undefined) return job ? [job] : undefined;
   return job && !repos.includes(job) ? [...repos, job] : repos;
 };
@@ -157,7 +163,7 @@ const callRepos = (repos: readonly string[] | undefined): readonly string[] | un
  * above the class and that those Task Runners may take (src/remote/room.ts).
  */
 export async function queueRoom(db: Db, cls: 0 | 1 | 2 = currentClass(), repos?: readonly string[]): Promise<number> {
-  return await remoteRoom(db, cls, Date.now(), callRepos(repos), context?.step);
+  return await remoteRoom(db, cls, Date.now(), callRepos(repos), ctx()?.step);
 }
 
 /**

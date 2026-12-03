@@ -5,17 +5,19 @@
 // reducer only reads what is stored. A manifest link is made only to an open PR, and kept while the head still pins that
 // commit or branch, whatever the other PR's state since: next() repins it once that PR merged, or asks once it closed.
 import type { Db } from "../db/index.ts";
+import { nextTurn } from "../loop-sections.ts";
 import { failPrDeps, findCycle, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openPrsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
 import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
-import { itemId, type ItemEvent, type ItemKey } from "../item/contract.ts";
+import { itemId, OFF_DEFAULT_RECHECK_MS, type ItemEvent, type ItemKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
 import { depFiles, lockField } from "../build/mirror-sources.ts";
 import { perAlias } from "../github/aliased.ts";
 import type { Querier } from "../mirror.ts";
+import { changedFrom, defaultKey, OFF_DEFAULT_MOVES, pinCheck, pinCommit, readOnDefault, tryDue, type DefaultAsk, type Reading } from "./on-default.ts";
 import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, readsDeps, slugsOf } from "./policy.ts";
-import { readDeps, trackedPins, type DepPin } from "./reader.ts";
+import { readDeps, trackedPins, type DepPin, type OnDefault } from "./reader.ts";
 import { bodyRefs, namesDependency, NEEDS } from "./text.ts";
 
 export { bodyRefs, namesDependency, ownText } from "./text.ts";
@@ -146,13 +148,42 @@ export async function relinkPinners(db: Db, commits: readonly { repo: string; oi
  */
 export async function relinkNamers(db: Db, seen: readonly ItemKey[], at: string): Promise<void> {
   if (!seen.length) return;
-  const forms = seen.flatMap((k) => [`${k.repo}#${k.number}`, `/${k.repo}/pull/${k.number}`].map((f) => f.toLowerCase()));
-  const namers = (await openPrsNaming(db)).filter((x) => namesDependency(x.body) && forms.some((f) => {
-    const body = x.body.toLowerCase();
-    for (let i = body.indexOf(f); i >= 0; i = body.indexOf(f, i + 1)) if (!/\d/.test(body[i + f.length] ?? "")) return true;
-    return false;
-  }));
-  await relink(db, namers.map((x) => x.item), at, `named:${at}`);
+  const repos = new Map<string, string[]>();
+  for (const k of seen) repos.set(String(k.number), [...(repos.get(String(k.number)) ?? []), k.repo.toLowerCase()]);
+  // The open PRs' text runs to tens of megabytes: the read leaves out the texts without a seen number, and each text left is
+  // scanned once, in chunks that let the event loop turn.
+  const open = await openPrsNaming(db, seen.length <= NAMERS_NUMBERS_MAX ? seen.map((k) => k.number) : undefined), namers: ItemKey[] = [];
+  for (let i = 0; i < open.length; i++) {
+    if (i > 0 && i % NAMERS_PER_TURN === 0) await nextTurn();
+    const x = open[i]!;
+    if (namesDependency(x.body) && namesSeen(x.body.toLowerCase(), repos)) namers.push(x.item);
+  }
+  await relink(db, namers, at, `named:${at}`);
+}
+
+/** Open PR texts read between two turns of the event loop. */
+const NAMERS_PER_TURN = 500;
+/** Up to this many seen PRs, the read asks only for the texts that have one of their numbers. */
+const NAMERS_NUMBERS_MAX = 100;
+
+/**
+ * Whether `body` (lower case) names one of the seen PRs as `repo#n` or `/repo/pull/n` with no digit after `n`; `repos` lists
+ * each number's repos (lower case). One pass over each `#` and `/pull/` of the text, whatever the number of seen PRs.
+ */
+function namesSeen(body: string, repos: ReadonlyMap<string, readonly string[]>): boolean {
+  for (const [mark, lead] of [["#", ""], ["/pull/", "/"]] as const) {
+    for (let p = body.indexOf(mark); p >= 0; p = body.indexOf(mark, p + 1)) {
+      const from = p + mark.length;
+      let end = from;
+      while (end < body.length && body.charCodeAt(end) >= 48 && body.charCodeAt(end) <= 57) end++;
+      if (end === from) continue;
+      for (const r of repos.get(body.slice(from, end)) ?? []) {
+        const start = p - r.length - lead.length;
+        if (start >= 0 && body.startsWith(lead + r, start)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** These PRs closed without a merge: the items with a manifest link to one find theirs again, which may move to another PR. */
@@ -194,11 +225,56 @@ export const DEPS_PER_PASS = 50;
 /** Heads per query: each answer holds a Cargo.lock, which can be several hundred KB. */
 const HEADS_PER_QUERY = 10;
 
+const limited = (e: unknown): boolean => /rate limit/i.test(String((e as Error)?.message ?? e));
+
+/** The tracked repos, their `owner/name` and default branch heads in the mirror, to check pinned commits against. */
+type Upstreams = { slugs: Map<string, string>; names: Map<string, string>; mains: Map<string, string> };
+
+async function upstreamsOf(db: Db): Promise<Upstreams> {
+  const tracked = [...(await loadTrackedRepos(db)).keys()];
+  const slugs = await slugsOf(tracked);
+  const mains = await loadLatestMainHeads(db, tracked);
+  return { slugs, names: new Map([...slugs].map(([n, s]) => [s.toLowerCase(), n])), mains: new Map([...mains].map(([n, m]) => [n, m.head_sha.toLowerCase()])) };
+}
+
+/** The commits of `pins` on tracked repos other than `self` to check, with the upstream's default branch head in the mirror. */
+function asksOf(pins: readonly DepPin[], self: string, u: Upstreams): DefaultAsk[] {
+  return pins.flatMap((p) => {
+    const name = u.names.get(p.repo);
+    const commit = pinCommit(p);
+    return name && name !== self && commit ? [{ slug: p.repo, commit, main: u.mains.get(name) ?? null }] : [];
+  });
+}
+
+/** A pin's reading as stored (OnDefault): what holds it, or, while it is off, when it was checked and what else may end that. */
+function readingOf(upstream: string, r: Reading, seen: string | undefined, at: string, moves = 0): OnDefault {
+  const off = r.on ? {} : { checkedAt: at, ...(r.branches?.length ? { branches: r.branches } : {}), ...(r.merged ? { merged: r.merged } : {}) };
+  return { upstream, main: r.main, ...(seen ? { seen } : {}), on: r.on, ...(moves ? { moves } : {}), ...(r.branch ? { branch: r.branch } : {}), ...off };
+}
+
+/**
+ * `pins` with each checked commit's reading (OnDefault). `main` is the default branch head GitHub compared the commit with, and
+ * `seen` the mirror's head when it has one, since the check is made again when the mirror's head moves past both. A commit GitHub gave no answer for is stored as one failed try (`on` null), which
+ * recheckOffDefault makes again on the infra retry series; the other pins keep their readings.
+ */
+function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got: ReadonlyMap<string, Reading>, at: string): DepPin[] {
+  return pins.map((p) => {
+    const name = u.names.get(p.repo);
+    const commit = pinCommit(p);
+    if (!name || name === self || !commit) return p;
+    const r = got.get(defaultKey(p.repo, commit));
+    const seen = u.mains.get(name);
+    return { ...p, onDefault: r ? readingOf(name, r, seen, at) : { upstream: name, main: "", ...(seen ? { seen } : {}), on: null, fails: 1, at } };
+  });
+}
+
 /**
  * Reads the dependency manifests of the open PRs with a goal whose head is not read yet (readsDeps), and of those whose last
- * read failed once the infra retry series says so; stores each read or failure, finds the PR's links again and sends
- * `links-changed`: a read lets the PR's merge go on with its pins known, and a failure that ends the series lets it go on
- * without them. Returns how many heads it read. Nothing while the core is off.
+ * read failed once the infra retry series says so, and whether each commit they pin a tracked repo to is on its default branch;
+ * stores each read or failure, finds the PR's links again and sends `links-changed`: a read lets the PR's merge go on with its
+ * pins known, and a failure that ends the series lets it go on without them. Only manifests GitHub did not return fail a read: a
+ * commit it could not compare is stored without an answer. Then checks again the pins not known to be on their default branch
+ * (recheckOffDefault). Returns how many heads it read. Nothing while the core is off.
  */
 export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()): Promise<number> {
   if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
@@ -206,8 +282,8 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
   await findTextLinksOnce(db, at);
   const due = await headsDue(db, now.getTime());
   const slugs = await slugsOf(due.map((x) => x.item.repo));
+  const upstreams = due.length ? await upstreamsOf(db) : null;
   const field = (x: { item: ItemKey; head: string }) => { const [o, n] = slugs.get(x.item.repo)!.split("/") as [string, string]; return lockField(o, n, x.head); };
-  const limited = (e: unknown): boolean => /rate limit/i.test(String((e as Error)?.message ?? e));
   let read = 0;
   for (let i = 0; i < due.length; i += HEADS_PER_QUERY) {
     const chunk = due.slice(i, i + HEADS_PER_QUERY);
@@ -227,14 +303,22 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
       }
       if (stop) break;
     }
+    const reads = chunk.map((_, j) => { const f = files[j]; return f ? readDeps(f) : null; });
+    let onDefault: Map<string, Reading>;
+    try {
+      onDefault = await readOnDefault(client, reads.flatMap((r, j) => (r ? asksOf(r.pins, chunk[j]!.item.repo, upstreams!) : [])), now.getTime());
+    } catch (e) {
+      if (limited(e)) break;
+      onDefault = new Map();
+    }
     for (const [j, x] of chunk.entries()) {
       read++;
-      const f = files[j];
+      const r = reads[j];
+      const pins = r ? withOnDefault(r.pins, x.item.repo, upstreams!, onDefault, at) : [];
       // The read, the links it finds and the events that tell the items commit together: the events go through the inbox.
       await db.write(async () => {
-        if (f) {
-          const r = readDeps(f);
-          await savePrDeps(db, x.item, { head: x.head, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
+        if (r) {
+          await savePrDeps(db, x.item, { head: x.head, ecosystems: r.ecosystems, pins, readAt: at });
           const changed = await computeLinks(db, x.item, at);
           await tellLinks(db, x.item, changed, at, `read:${x.head}`);
         } else {
@@ -244,5 +328,71 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
       });
     }
   }
+  await recheckOffDefault(db, client, at);
   return read;
+}
+
+/**
+ * The pins of open PR heads with a goal that the head changes (changedFrom) and whose commit is not known to be on one of its
+ * upstream's integration branches, checked again: one found off them once the default branch's head in the mirror moved past
+ * the one it was read at (a merge there can bring the commit), or OFF_DEFAULT_RECHECK_MS after its last check (the commit can
+ * reach another integration branch, or a pull request holding it merge, with no event the mirror sees), and one with no answer
+ * yet on the infra retry series. A failed try is recorded
+ * with its count, so it waits out its backoff like a first try. A change the merge sees (the commit got there, an answer came,
+ * the retry series ran out, or the branch moved OFF_DEFAULT_MOVES times without it) sends `links-changed` to its PR, which
+ * decides again, as does a squash-merged pull request found holding it (OnDefault.merged). DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
+ */
+export async function recheckOffDefault(db: Db, client: Querier, at: string): Promise<number> {
+  const nowMs = Date.parse(at);
+  const open = await openPrsWithGoal(db);
+  const stored = await loadPrDeps(db, open.map((x) => x.item));
+  const heads = open.flatMap((x) => {
+    const d = stored.get(keyOf(x.item));
+    return d?.head === x.head && d.pins.some((p) => p.onDefault && p.onDefault.on !== true) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
+  });
+  if (!heads.length) return 0;
+  const u = await upstreamsOf(db);
+  const base = new Map<string, DepPin[]>();
+  for (const r of await loadRepoDeps(db, { repos: [...new Set(heads.map((x) => x.item.repo))] })) base.set(r.repo, [...(base.get(r.repo) ?? []), ...r.pins]);
+  const dueIn = (repo: string) => (p: DepPin): boolean => {
+    const d = p.onDefault;
+    if (!d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
+    if (d.on === null) return true;
+    if (!d.checkedAt || nowMs - Date.parse(d.checkedAt) >= OFF_DEFAULT_RECHECK_MS) return true;
+    const main = u.mains.get(d.upstream);
+    return !!main && main !== d.main && main !== d.seen;
+  };
+  const due = heads.filter((x) => x.pins.some(dueIn(x.item.repo))).slice(0, DEPS_PER_PASS);
+  if (!due.length) return 0;
+  let got: Map<string, Reading>;
+  try {
+    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x.item.repo)), x.item.repo, u)), nowMs);
+  } catch (e) {
+    if (limited(e)) return 0;
+    got = new Map();
+  }
+  const view = (d: OnDefault | undefined): string => (d ? `${pinCheck(d)}:${(d.moves ?? 0) >= OFF_DEFAULT_MOVES}:${d.branches?.join(",") ?? ""}:${d.merged?.number ?? ""}` : "");
+  let told = 0;
+  for (const x of due) {
+    const isDue = dueIn(x.item.repo);
+    let changed = false;
+    const pins = x.pins.map((p): DepPin => {
+      if (!isDue(p)) return p;
+      const d = p.onDefault!;
+      const r = got.get(defaultKey(p.repo, pinCommit(p)!));
+      // A pin still off after a move of its branch counts the move, when the head GitHub compared now is not the one it compared
+      // before (the mirror may only have caught up with it); an answer to a try that had none counts nothing yet.
+      const moves = r && !r.on ? (d.moves ?? 0) + (d.on === false && r.main !== d.main ? 1 : 0) : 0;
+      const seen = u.mains.get(d.upstream);
+      const next: OnDefault = r ? readingOf(d.upstream, r, seen, at, moves) : { ...d, fails: (d.fails ?? 0) + 1, at, ...(d.on === false ? { checkedAt: at } : {}) };
+      if (view(next) !== view(d)) changed = true;
+      return { ...p, onDefault: next };
+    });
+    await db.write(async () => {
+      await savePrDeps(db, x.item, { head: x.head, ecosystems: x.ecosystems, pins, readAt: x.readAt });
+      if (changed) await tellLinks(db, x.item, [], at, `default:${x.head}:${at}`);
+    });
+    if (changed) told++;
+  }
+  return told;
 }

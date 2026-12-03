@@ -5,6 +5,8 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ciEq, indexedBy, literal, schemaEb } from "../../db/kx.ts";
 import { openRun } from "../inference/index.ts";
+import { SETTINGS, readConfig } from "../control/index.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { manualOnlyExpr } from "./fragments.ts";
 import { LEASE_PREFIX, onInteractiveSlots, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
 import { boundTakeAllows, itemsGoneExpr, leasedCountExpr, pickLapsedExpr, startedWorkAllows } from "./cross.ts";
@@ -56,17 +58,19 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id", "remote_calls.fallback_login")
           : eb.or([eb.not(manualOnlyExpr(eb, eb.val(login))), eb("parent_id", "is not", null), eb("picked_by", "=", login), eb("for_login", "is not", null)])))
         .where((eb) => eb.exists(schemaEb(eb).selectFrom("main.mcp_tokens as lt").select(eb.lit(1).as("one")).where("lt.id", "=", caller.tokenId).where("lt.kind", "=", "runner").where("lt.expires_at", ">", new Date(now).toISOString())))
-        .$if(caps.perLogin !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(login)), "<", caps.perLogin!)))
+        .$if(caps.perRunner !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(caller.tokenId)), "<", caps.perRunner!)))
         .$if(caps.interactive !== null, (b) => b.where((eb) => eb(interactiveCount(db, eb, login), "<", caps.interactive!)))
         .returning("attempt"));
       if (!r) {
         // Why: at a cap, or taken, withdrawn or no longer allowed (one read; the transaction rolls back and the run with it).
-        const n = (await q.get(q.k.selectNoFrom((eb) => [(leasedCountExpr(db, eb, eb.val(login)) as any).as("leased"), (interactiveCount(db, eb, login) as any).as("interactive")] as any))) as { leased: number; interactive: number };
-        const limited = (caps.perLogin !== null && Number(n.leased) >= caps.perLogin) || (caps.interactive !== null && Number(n.interactive) >= caps.interactive);
+        const n = (await q.get(q.k.selectNoFrom((eb) => [(leasedCountExpr(db, eb, eb.val(caller.tokenId)) as any).as("leased"), (interactiveCount(db, eb, login) as any).as("interactive")] as any))) as { leased: number; interactive: number };
+        const limited = (caps.perRunner !== null && Number(n.leased) >= caps.perRunner) || (caps.interactive !== null && Number(n.interactive) >= caps.interactive);
         throw new Missed(limited ? "limit" : null);
       }
       // The fast lane says nothing about the helper's other slots: only their claims mark it idle or busy.
       if (req.clearIdle) await q.run(q.k.updateTable("main.remote_helpers").set({ idle_claim_at: null }).where("token_id", "=", caller.tokenId));
+      // A job parked on the call sleeps on while the pool's host serves its workspace tools; when the job serves them itself, it wakes to do so.
+      if ((await readConfig(db, [SETTINGS.workspaceToolHost.name])).workspaceToolHost === "job") await wakeJobs(db, [wakeKey.call(req.id)]);
       return { id: req.id, secret, runId, bundle: req.rewrite?.bundle ?? req.source.bundle, attempt: Number(r.attempt) };
     }, { lock: remoteLeaseLock(login) }).then((res) => {
       if (typeof res === "object" && res !== null) takeFromQueueCache(db, req.id);

@@ -29,9 +29,18 @@ export type NewCall = {
   /** The workspace whose tools the call uses (remote_calls.workspace_id). */
   workspaceId?: number;
 };
+/**
+ * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the Task Runner login and credential
+ * that ran it, and `tokenLive`: that credential still exists and has not expired.
+ */
+export type SessionParent = { id: number; state: CallState; sessionId: string | null; userLogin: string | null; tokenId: number | null; endedAt: number | null; tokenLive: boolean };
 export type CallSummary = {
   id: number; state: CallState; error: string | null; promptId: string; items: ItemRef[]; userLogin: string | null; ownLane: boolean;
   runId: number | null; since: number; consumedAt: number | null; jobId: number | null;
+  /** When the call last went into the queue (ms), while it is queued. */
+  queuedSince: number | null;
+  /** When the call was last leased (ms). */
+  leasedAt: number | null;
 };
 /** A queued call as claims read it: items parsed, the repos it names, plus the fields the queue view shows. */
 export type QueuedCall = {
@@ -52,13 +61,13 @@ export type PollRow = {
   /** A failed call its helper stopped at a progress limit: JSON {limit, lastText} (remote_calls.stop). */
   stop: string | null;
 };
-/** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats. */
+/** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately (STATUS_FRESH_MS). */
 /** The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall. */
 export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[] };
 export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {
-  reserve: Reserve; repos: string[]; /** Max calls at once: the most calls all the user's Task Runners run together (DEFAULT_MAX_CALLS without a row). */ maxCalls: number; interactiveSlots: number | null; manualOnly: boolean;
+  reserve: Reserve; repos: string[]; interactiveSlots: number | null; manualOnly: boolean;
   skipTasks: string[]; taskItems: "all" | "started" | "mine"; runnerPrivate: boolean;
   /** Fix red main on the user's Task Runners (src/remote/fix-red-main.ts): main-fix calls of `fixRedMainRepos` (empty: every repo), Manual only or not. */
   fixRedMain: boolean; fixRedMainRepos: string[];
@@ -67,11 +76,13 @@ export type RunnerRow = {
   tokenId: number; login: string; role: Role | null; label: string | null; machine: Machine | null; helperVersion: string | null; createdAt: string; expiresAt: string;
   canAgent: boolean; canAnswer: boolean; readiness: Readiness | null; until: string | null; reason: string | null; harness: string | null;
   models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; reportedAt: number | null; slots: number | null; busy: number | null;
-  lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null; idleRepos: string[] | null;
+  lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null;
   /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (src/remote/view.ts; remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
   loginRenewsAt?: number | null;
   /** Whether the runner runs an interactive lane, as its last status reported (HelperStatus.interactiveLane); null: not reported. */
   interactiveLane?: boolean | null;
+  /** The runner's Max calls at once (remote_helpers.max_calls, DEFAULT_MAX_CALLS when unset): the most leases it holds outside the own lane. */
+  maxCalls: number;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
   /**
@@ -112,11 +123,15 @@ export type HelperInfo = {
   helperVersion: string | null; createdAt: string; expiresAt: string; canAgent: boolean; canAnswer: boolean; cooledUntil: string | null; cooledReason: string | null;
   /** Calls running now and the last error, as the helper last reported them. */
   busy: number | null; lastError: { text: string; at: string } | null;
+  /** The runner's Max calls at once. */
+  maxCalls: number;
 };
 
 export type ClaimCaller = { tokenId: number; login: string; role: Role; claimId?: string };
 export type ClaimFacts = {
-  role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings; leased: number; interactive: number;
+  role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings;
+  /** The calling runner's Max calls at once, and its leases outside the own lane; the user's interactive-lane leases. */
+  maxCalls: number; leased: number; interactive: number;
   signature: string; orphan: { id: number; runId: number | null; leaseSecretHash: string | null } | null; liveness: { alive: boolean; since: number };
   lost: number[]; gone: number[];
 };
@@ -127,8 +142,8 @@ export type LeaseSource = {
 export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean };
 export type LeaseRequest = {
   id: number; caller: ClaimCaller; claim: LeaseClaim; model: string; now: number;
-  /** Leases the login may hold outside the own lane (null: no limit), and its interactive-lane leases. A lane lease counts toward no limit but its own. */
-  caps: { perLogin: number | null; interactive: number | null };
+  /** Leases the calling runner may hold outside the own lane (null: no limit), and its user's interactive-lane leases. A lane lease counts toward no limit but its own. */
+  caps: { perRunner: number | null; interactive: number | null };
   /** The call is for work the caller started or approved: checked in the lease statement; else the Manual only rules apply. */
   started: boolean;
   /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */

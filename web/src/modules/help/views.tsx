@@ -329,7 +329,7 @@ function After() {
           </li>
           <li>{t("An approved item enters the merge queue when no step is left, CI is green or adds no new failures, and GitHub can merge it.")}</li>
           <li>{t("AutoCraft makes every fix the merge needs: the review's blocking findings, red CI with new failures, and conflicts. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge too. Other findings go to follow-up issues and never hold the merge.")}</li>
-          <li>{t("The merge queue lands pull requests in cars: each car stacks the waiting pull requests on the default branch or on the car before it, and CI runs once for the car. A car lands only when CI passed on that exact commit, and every pull request keeps its own commits.")}</li>
+          <li>{t("The merge queue lands pull requests in cars: each car stacks the waiting pull requests on the default branch or on the car before it, and CI runs once for the car. A car lands only when CI passed on that exact commit, and every pull request keeps its own commits. Cars are named by their place in landing order, with their integration pull request: car 1 (#130) lands first.")}</li>
           <li>{t("A red default branch stops no merge: a pull request merges when its CI adds no failing test of its own.")}</li>
           <li>{t("The approval stays through AutoCraft's own fixes and through a hold. It ends with backlog or close, and when the approver loses write access.")}</li>
           <li>{t("An approved item comes back only where AutoCraft cannot get to the merge:")}</li>

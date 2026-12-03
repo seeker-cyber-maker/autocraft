@@ -573,6 +573,93 @@ describe("next() on a pull request", () => {
     assert.ok(!gaveUp?.depsUnread && gaveUp?.depsGaveUp?.fails === DEPS_GIVE_UP_FAILS, "past the retry series it goes on");
   });
 
+  test("a PR goes to the merge queue only with each pin on its upstream's default branch: it waits for that, asks when a repin left it off, and an ignore of the pin lets it go", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { computeLinks } = await import("../src/deps/links.ts");
+    const { savePrDeps } = await import("../src/data/deps/index.ts");
+    const { readDeps } = await import("../src/deps/reader.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { applyCommands } = await import("../src/commands/apply.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { insertTask, moveTask } = await import("../src/data/task/index.ts");
+    const db = await connectDb(":memory:");
+    const H = "a".repeat(40), UP = "b".repeat(40), X = "3".repeat(40), MAIN = "c".repeat(40);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+      INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${NOW}');
+      INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${MAIN}', 'main', 'green', '[]', '[]', '${NOW}', '${NOW}', '${NOW}', '${NOW}');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
+        ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''), ('app', 9, 'pr', 'OPEN', '${H}', 'nine', 'acme/app', ''),
+        ('app', 11, 'pr', 'OPEN', '${H}', 'eleven', 'acme/app', ''), ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', '');`);
+    const start = async (number: number) => {
+      const item = { repo: "app", number };
+      await ensureItemRow(db, item, "pr", NOW);
+      const r = (await loadItemRow(db, item))!;
+      await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
+      return item;
+    };
+    const app5 = await start(5), app9 = await start(9), app11 = await start(11);
+    // A read of the head as the sync stores it: the pin, and whether lib's default branch holds its commit.
+    const toml = (rev: string) => `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`;
+    const readAt = async (item: { repo: string; number: number }, rev: string, on: boolean, moves?: number, merged?: { number: number; commit: string }) => {
+      const pins = readDeps(new Map([["Cargo.toml", toml(rev)]])).pins
+        .map((p) => ({ ...p, onDefault: { upstream: "lib", main: MAIN, on, ...(moves ? { moves } : {}), ...(merged ? { merged } : {}) } }));
+      await savePrDeps(db, item, { head: H, ecosystems: ["cargo"], pins, readAt: NOW });
+      await computeLinks(db, item, NOW);
+    };
+    const checked = { review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null } };
+    const factsOf = async (item: { repo: string; number: number }) => (await loadFacts(db, item, NOW))!;
+    const decideAt = async (item: { repo: string; number: number }) => decide(pr({ item, row: (await loadItemRow(db, item))!, ...checked, github: { ...pr().github, head: H }, links: (await factsOf(item)).links }));
+
+    // A pin on a commit no open PR holds and the default branch does not: it waits for the default branch, then goes on.
+    await readAt(app9, X, false);
+    const waits = await decideAt(app9);
+    assert.ok(waits.type === "wait" && waits.wait.kind === "github" && waits.wait.detail.what === "dep-default" && waits.wait.detail.pin?.commit === X, JSON.stringify(waits));
+    await readAt(app9, X, true);
+    assert.equal((await decideAt(app9)).type, "merge", "the commit reached the default branch");
+
+    // The same pin on the default branch itself: the PR does not change it, so it holds nothing.
+    await db.script(`UPDATE repo_deps SET pins = '${JSON.stringify(readDeps(new Map([["Cargo.toml", toml(X)]])).pins)}' WHERE repo = 'app'`);
+    await readAt(app9, X, false);
+    assert.equal((await decideAt(app9)).type, "merge", "a pin the default branch has too does not hold the merge");
+    await db.script(`UPDATE repo_deps SET pins = '[]' WHERE repo = 'app'`);
+    // Still off after the default branch moved OFF_DEFAULT_MOVES times: the maintainers are asked.
+    await readAt(app9, X, false, 3);
+    const stale = await decideAt(app9);
+    assert.ok(stale.type === "ask" && stale.ask.cause.kind === "decision" && stale.ask.cause.rule === "pin-off-default", JSON.stringify(stale));
+
+    // A pin on an open upstream PR waits on that PR; once it merged and the autorepin left the pin as it was, it asks.
+    await readAt(app5, UP, false);
+    const open = await decideAt(app5);
+    assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12", "the open upstream PR comes first");
+    await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
+    const merged = await decideAt(app5);
+    assert.ok(merged.type === "start-task" && merged.task.trigger.preset === "autorepin", "the merge starts the autorepin");
+    const repin = await insertTask(db, { ...merged.task, item: app5 }, NOW);
+    await moveTask(db, repin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
+    const asked = await decideAt(app5);
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "decision" && asked.ask.cause.rule === "pin-off-default", JSON.stringify(asked));
+
+    // A pin left behind by a squash merge of the upstream PR holding it: repinned to that merge commit, then asked if still off.
+    const SQ = "5".repeat(40), MERGE = "6".repeat(40);
+    await readAt(app11, SQ, false, 0, { number: 7, commit: MERGE });
+    const squashed = await decideAt(app11);
+    assert.ok(squashed.type === "start-task" && squashed.task.trigger.preset === "autorepin" && squashed.task.trigger.upstream?.repo === "lib" && squashed.task.trigger.upstream.number === 7, JSON.stringify(squashed));
+    const sqRepin = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
+    await moveTask(db, sqRepin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
+    const sqAsked = await decideAt(app11);
+    assert.ok(sqAsked.type === "ask" && sqAsked.ask.cause.kind === "decision" && sqAsked.ask.cause.rule === "pin-off-default", JSON.stringify(sqAsked));
+
+    // "Go on with the pin as it is": an ignore of the pin at this head lets it go to the merge queue.
+    const f5 = await factsOf(app5);
+    const elsewhere = applyCommands(f5.row, [{ word: "ignore", target: `someone-else/lib@${UP.slice(0, 7)}` }], MIRA, { question: null, head: H, live: { pushing: null, readOnly: [] }, offDefault: f5.links?.offDefault ?? [] });
+    assert.deepEqual(elsewhere.row.ignored, f5.row.ignored, "a pin of another owner's lib is not this one");
+    const said = applyCommands(f5.row, [{ word: "ignore", target: `acme/lib@${UP.slice(0, 7)}` }], MIRA, { question: null, head: H, live: { pushing: null, readOnly: [] }, offDefault: f5.links?.offDefault ?? [] });
+    const r5 = (await loadItemRow(db, app5))!;
+    await writeItemRow(db, { ...r5, ignored: said.row.ignored }, r5.version);
+    assert.equal((await decideAt(app5)).type, "merge", "the ignored pin no longer holds the merge");
+  });
+
   test("a maintainer's changes-requested review holds fix-ups, CI fixes and the merge until it is approved, and only the reviewer's own later instruction to work overrules it", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
     const { loadFacts } = await import("../src/item/facts.ts");

@@ -281,8 +281,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
   const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
-  const writeLimitSession = new RateLimiter(share(60), 60_000);
-  const writeLimitIp = new RateLimiter(share(300), 60_000);
+  const writeLimitSession = new RateLimiter(share(120), 60_000);
+  const writeLimitIp = new RateLimiter(share(600), 60_000);
   const imageIndex = new ImageIndex(db);
   registerImageRepos(async (href) => await imageIndex.reposOf(href));
   const images = opts.images ?? new ImageProxy({
@@ -291,12 +291,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   });
   const imageLimit = new RateLimiter(share(120), 60_000);    // upstream fetches per session; cache hits are free
   const imageLimitIp = new RateLimiter(share(240), 60_000);  // and per client address
-  // GET endpoints that aggregate the mirror or run the embedder: a burst, then 30 a minute, per session.
-  const expensiveGets = new TokenBucket(share(20), shareRate(0.5));
+  // GET endpoints that aggregate the mirror or run the embedder: a burst, then 60 a minute, per session.
+  const expensiveGets = new TokenBucket(share(40), shareRate(1));
   const live = new LiveHub(db, opts.live);
   const known = new KnownSessions();
   // The Inbox MCP server (POST /mcp): calls per login and failed authentications per client address, and feedback posts per login as on the dashboard.
-  const mcpLimitToken = new RateLimiter(share(120), 60_000);
+  const mcpLimitToken = new RateLimiter(share(240), 60_000);
   const mcpLimitIp = new RateLimiter(share(300), 60_000);
   // Per helper token, sized for a helper with 16 slots and its fast-lane slot: each idle slot claims every CLAIM_RETRY_S
   // and again at once after a call ends, with retries on errors; status reports come on every change.
@@ -315,8 +315,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const loginPollLimit = new RateLimiter(share(30), 60_000);
   const webhookLimitIp = new RateLimiter(share(5000), 60_000);  // flood guard only; the periodic sync still runs. Before the body is read or the signature checked
   // Feedback shares the dashboard's limiter, so the two doors together stay within one budget per login.
-  // list_repos and list_merge_queue aggregate the mirror like the dashboard's expensive GETs: a burst, then 30 a minute, per login.
-  const mcpExpensive = new TokenBucket(share(20), shareRate(0.5));
+  // list_repos and list_merge_queue aggregate the mirror like the dashboard's expensive GETs: a burst, then 60 a minute, per login.
+  const mcpExpensive = new TokenBucket(share(40), shareRate(1));
   const callbackUrl = `${config.baseUrl ?? ""}/auth/callback`;
   let lastPrune = 0;
   // The previous maintenance pass, for the runners whose status went stale in between; the first pass looks back two periods.

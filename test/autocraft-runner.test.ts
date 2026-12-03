@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as helper from "../worker/autocraft.mjs";
 import type * as H from "../worker/autocraft.mjs";
 import * as protocol from "../src/remote/protocol.ts";
@@ -240,6 +241,35 @@ test("the macOS profile denies by default, names the secrets before the narrow a
   assert.match(helper.macProfile({ deny: [], files: ['/Applications/A "b"/claude'] }), /\(literal "\/Applications\/A \\"b\\"\/claude"\)/);
   assert.throws(() => helper.macProfile({ deny: [], dirs: ["/x\ny"] }), /unsafe path/);
   assert.throws(() => helper.macProfile({ deny: [], dirs: ["relative"] }), /unsafe path/);
+});
+
+test("the macOS profile opens Homebrew OpenSSL's configuration and CA bundle, not the rest of Homebrew's etc", () => {
+  const p = helper.macProfile({ deny: [] });
+  // A rule is a line starting with "(" and the indented lines below it; only allow rules that grant file-read* open a path.
+  const rules: string[] = [];
+  for (const line of p.split("\n")) {
+    if (line.startsWith("(")) rules.push(line);
+    else if (/^\s/.test(line) && rules.length) rules[rules.length - 1] += `\n${line}`;
+  }
+  const allows = rules.filter((r) => /^\(allow\s+[^()]*\bfile-read\*/.test(r));
+  const regexes = allows.flatMap((r) => [...r.matchAll(/\(regex #"([^"]+)"\)/g)].map((m) => new RegExp(m[1]!)));
+  const subpaths = allows.flatMap((r) => [...r.matchAll(/\(subpath "((?:[^"\\]|\\.)*)"\)/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1")));
+  assert.ok(regexes.length > 0 && subpaths.length > 0);
+  const reads = (f: string) => regexes.some((r) => r.test(f)) || subpaths.some((s) => f === s || f.startsWith(`${s}/`));
+  for (const f of ["/opt/homebrew/etc/openssl@4/openssl.cnf", "/opt/homebrew/etc/openssl@3/cert.pem", "/usr/local/etc/openssl@3/certs/a.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"]) assert.ok(reads(f), f);
+  for (const f of ["/opt/homebrew/etc/openssl@4/private/key.pem", "/opt/homebrew/etc/redis.conf", "/opt/homebrew/etc/openssl@4/openssl.cnf.bak/x", "/opt/homebrew/var/db"]) assert.ok(!reads(f), f);
+});
+
+test("Node starts inside the macOS profile (a Homebrew Node reads its OpenSSL configuration at start)", { skip: process.platform !== "darwin" }, () => {
+  const node = realpathSync(process.execPath);
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "sb-node-")));
+  try {
+    writeFileSync(join(dir, "p.sb"), helper.macProfile({ deny: [], files: [node], dirs: [dirname(dirname(node))] }));
+    const r = spawnSync(helper.SANDBOX_EXEC, ["-f", join(dir, "p.sb"), "-D", `ROOT=${dir}`, "-D", `TMP=${dir}`, node, "-e", "0"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } });
+    assert.equal(r.status, 0, r.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a slot holds the call's trees as copies, keeps an unchanged tree, and drops what the next call does not use", async () => {

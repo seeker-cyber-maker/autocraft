@@ -23,8 +23,11 @@ export const PREPARE_MS = scaled(PREPARE_MAX_S * 1000);
 /** Ended calls are kept this long, then deleted. */
 export const KEEP_MS = 24 * 3600_000;
 export const LEASE_PREFIX = "aclease_";
-/** How long claims reuse the queued calls before reading them again. */
-export const QUEUE_CACHE_MS = 2_000;
+/**
+ * How long claims reuse the queued calls before reading them again. A caller's `seen_at` stamp does not change the cache's signature,
+ * so this must stay well under CALLER_STALE_MS, under the time scale too, or a claim passes over a call whose caller still waits.
+ */
+export const QUEUE_CACHE_MS = scaled(2_000);
 /** Prompt id prefixes of calls a person waits for, which run on the interactive lane; each is withdrawn after a few seconds without a taker. */
 export const INTERACTIVE_PROMPTS: readonly string[] = ["discord.", "interactive."];
 /**
@@ -66,8 +69,7 @@ export const TASK_PROMPT_LIKE = "task.%";
  */
 export const TAKEABLE_BOUND_PROMPTS: readonly string[] = ["implement."];
 export const takeableBound = (promptId: string): boolean => TAKEABLE_BOUND_PROMPTS.some((p) => promptId.startsWith(p));
-/** `user_settings` key of a login's Max calls at once, its largest value, and its value without a row. */
-export const MAX_CALLS_KEY = "max_calls";
+/** A Task Runner's Max calls at once (remote_helpers.max_calls): its largest value, and its value when unset. */
 export const MAX_CALLS_MAX = 64;
 export const DEFAULT_MAX_CALLS = 4;
 /** `user_settings` keys of a login's Fix red main opt-in ("1") and the repos it covers (a JSON list; no row: every repo). */
@@ -80,6 +82,7 @@ export const IDLE_FRESH_MS = scaled(45_000);
 /** A lease whose last heartbeat is at most this old shows its helper is running: three heartbeats (src/remote/protocol.ts HEARTBEAT_S, 30 s). */
 export const LIVE_LEASE_MS = 3 * scaled(30 * 1000);
 export const DROP_WINDOW_MS = scaled(2 * 3600_000);
+export const DROP_COOLOFF_RESET_MS = scaled(24 * 3600_000);
 export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 
 /** Prompts that judge an item: a lower tier never answers them. */
@@ -88,6 +91,28 @@ export const judges = (promptId: string): boolean => JUDGING.has(promptId) || pr
 
 /** The named lock of one login's lease transactions (lowercase). */
 export const remoteLeaseLock = (login: string): string => `remote-lease:${login.toLowerCase()}`;
+
+// Writer-lock domains of the `calls` class (src/db/domains.ts). A call's row changes only by compare-and-set on its state and
+// lease, so its domain orders the writes that end or take it with the rows that go with them (its run, its lease's tombstone).
+/** One call: its row, its agent run and its lease's tombstone. */
+export const callDomain = (id: number): string => `calls:call:${id}`;
+/** One login's picks: the live-pick count and the pick are read and set under it. */
+export const picksDomain = (login: string): string => `calls:picks:${login.toLowerCase()}`;
+/** One Task Runner credential's failure count (remote_runner_cooloffs), which a lease's end resets or raises. */
+export const runnerDomain = (tokenId: number): string => `calls:runner:${tokenId}`;
+/** The new calls of one job (none: calls of no job); no other transaction can hold a call before it is inserted. */
+export const jobCallsDomain = (jobId: number | null): string => `calls:job:${jobId ?? "none"}`;
+/** The most calls one declared write names; a write over more takes the writer lock exclusive, as before the domains. */
+export const DECLARED_CALLS_MAX = 64;
+
+/**
+ * A write under the `calls` domains `locks`. Inside an open write transaction it joins as an undeclared write does: the outer
+ * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way; a serializable
+ * one takes the domains as it joins (WriteOptions.joinAny), for the counts read under them (a login's picks).
+ */
+export async function callsWrite<T>(db: Db, locks: readonly string[], fn: () => Promise<T>): Promise<T> {
+  return !locks.length ? await db.write(fn) : await db.write(fn, { locks, joinAny: true });
+}
 
 export const sha256hex = (s: string): string => createHash("sha256").update(s).digest("hex");
 
@@ -173,6 +198,16 @@ const parsedCalls = new WeakMap<Db, Map<number, Parsed>>();
 export const parsedOf = (db: Db): ReadonlyMap<number, Parsed> => parsedCalls.get(db) ?? new Map();
 export const keepParsed = (db: Db, m: Map<number, Parsed>): void => void parsedCalls.set(db, m);
 
+/**
+ * SET value of `seen_at` for a call that goes back to the queue at `now`: a job that is not running (parked, or queued to resume) cannot poll, so
+ * the stamp it left when it parked would be old and the call would look abandoned; a running job's poll keeps its own stamp.
+ */
+export function seenAfterRequeue(db: Db, eb: Eb, now: number): Expression<number> {
+  const w = schemaEb(eb) as any;
+  const running = w.exists(w.selectFrom("main.jobs as sj").select(w.lit(1).as("one")).where("sj.id", "=", ref<number>("remote_calls.job_id")).where("sj.state", "=", "running"));
+  return w.case().when(running).then(w.ref("seen_at")).else(greatest(db, [w.ref("seen_at"), w.val(now)])).end();
+}
+
 /** SET value of `queued_ms` for a call that ends or leaves the queue at `now`: the time it waited since `queued_since` is added. */
 export function queuedMsAfter(db: Db, eb: Eb, now: number): Expression<number> {
   const w = schemaEb(eb) as any;
@@ -184,6 +219,12 @@ export function queuedMsAfter(db: Db, eb: Eb, now: number): Expression<number> {
  * took it over. The job awaiting such a call skips the item without a failure and asks no model again (src/remote/calls.ts awaitCall).
  */
 export const ITEM_WITHDRAWN_PREFIX = "withdrawn for the item: ";
+
+/**
+ * Starts the error of a follow-up turn withdrawn on purpose because the Task Runner that held its session can no longer take it:
+ * no failure, its caller asks the turn again as a fresh session (src/remote/calls.ts awaitCall gives it as `unclaimed`).
+ */
+export const SESSION_FALLBACK_PREFIX = "withdrawn for a fresh session: ";
 
 /** Starts the error of a call that ended because the model's safety filter declined it. */
 export const REFUSED_PREFIX = "refused by the model's safety filter";

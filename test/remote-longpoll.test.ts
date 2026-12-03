@@ -20,7 +20,7 @@ const { RateLimiter } = await import("../src/dash/server/util.ts");
 const { connect } = await import("../src/db.ts");
 const { CLAIM_RETRY_S, enqueueCall } = await import("../src/remote/calls.ts");
 const { ClaimWaits, Ticket } = await import("../src/remote/claim-wait.ts");
-const { setUserMaxCalls } = await import("../src/remote/max-calls.ts");
+const { setRunnerMaxCalls } = await import("../src/remote/max-calls.ts");
 const { ROUTES } = await import("../src/remote/protocol.ts");
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -110,18 +110,18 @@ describe("long-polling claims", async () => {
     assert.equal(reply.lease?.id, id);
   });
 
-  test("the user's max calls at once and a cool-off end a held claim with their reason", async () => {
-    await setUserMaxCalls(db, "carol", 1);
+  test("a runner's max calls at once and a cool-off end a held claim with their reason", async () => {
+    await setRunnerMaxCalls(db, "carol", tokens.carol!.id, 1);
     const full = claim("carol");
     await sleep(200);
-    // Another of carol's helpers leases a call meanwhile: queued and leased in one transaction, so the held claim never sees it queued.
+    // The runner leases a call meanwhile (another of its slots): queued and leased in one transaction, so the held claim never sees it queued.
     await other.write(async () => {
     const id = await enqueue();
-    await other.prepare("UPDATE remote_calls SET state = 'leased', user_login = 'carol', leased_at = ?, heartbeat_at = ? WHERE id = ?").run(Date.now(), Date.now(), id);
+    await other.prepare("UPDATE remote_calls SET state = 'leased', user_login = 'carol', token_id = ?, leased_at = ?, heartbeat_at = ? WHERE id = ?").run(tokens.carol!.id, Date.now(), Date.now(), id);
     });
     const a = await full;
     assert.equal(a.reply.lease, null);
-    assert.match(a.reply.reason ?? "", /limit of calls at once/);
+    assert.match(a.reply.reason ?? "", /its Max calls at once/);
     assert.ok(a.ms < 4000, `answered after ${a.ms} ms of a 5 s hold`);
 
     const cooled = claim("dave");

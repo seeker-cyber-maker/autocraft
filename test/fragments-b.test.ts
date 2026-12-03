@@ -11,7 +11,6 @@ import { trackedExpr } from "../src/dash/api/stats.ts";
 import { PRIVATE_STEPS, privateStepExpr } from "../src/build/tasks.ts";
 import { MANUAL_ONLY_KEY } from "../src/remote/manual-only.ts";
 import { manualOnlyExpr } from "../src/data/runners/fragments.ts";
-import { MAX_CALLS_KEY } from "../src/remote/max-calls.ts";
 import { tmpdir } from "./world-db.ts";
 
 const T = "2026-01-01T00:00:00.000Z", LATER = "2026-01-03T00:00:00.000Z", FAR = "2099-01-01T00:00:00.000Z";
@@ -56,16 +55,14 @@ async function fixture(db: Db): Promise<void> {
   await ins(db.k.insertInto("main.mcp_tokens").values(logins.map((login, k) => ({ id: k + 1, login, token_hash: `t${k}`, created_at: T, expires_at: FAR, kind: "runner" }))));
   // bob has no Task Runner status, so his picks lapse.
   await ins(db.k.insertInto("main.remote_helpers").values(logins.filter((l) => l !== "bob").map((login) =>
-    ({ token_id: logins.indexOf(login) + 1, login, readiness: "ready", harness: "h", models: "[]", reserve: "{}", reported_at: NOW }))));
+    ({ token_id: logins.indexOf(login) + 1, login, readiness: "ready", harness: "h", models: "[]", reserve: "{}", reported_at: NOW, max_calls: login === "dave" ? 1 : login === "erin" ? 2 : null }))));
   await ins(db.k.insertInto("main.remote_runner_cooloffs").values({ token_id: logins.indexOf("carol") + 1, login: "carol", until: NOW + 60_000 }));
   await ins(db.k.insertInto("main.user_settings").values([
     { login: "alice", key: MANUAL_ONLY_KEY, value: "1", updated_at: T },
     { login: "bob", key: MANUAL_ONLY_KEY, value: "0", updated_at: T },
     { login: "carol", key: "repos", value: "1", updated_at: T },
-    { login: "dave", key: MAX_CALLS_KEY, value: "1", updated_at: T },
-    { login: "erin", key: MAX_CALLS_KEY, value: "2", updated_at: T },
   ]));
-  const call = (id: number, o: { picked_by?: string; pick_until?: number; state?: string; user_login?: string }) =>
+  const call = (id: number, o: { picked_by?: string; pick_until?: number; state?: string; user_login?: string; token_id?: number }) =>
     ({ id, step: "s", stage: 1, prompt_id: "p", prompt_version: "1", tier: "t", effort: "medium", asked_model: "m", bundle: "{}", state: "queued", since: NOW, seen_at: NOW, max_attempts: 1, timeout_ms: 1, ...o });
   await ins(db.k.insertInto("main.remote_calls").values([
     call(1, { picked_by: "alice", pick_until: NOW - 1 }),
@@ -74,8 +71,8 @@ async function fixture(db: Db): Promise<void> {
     call(4, { picked_by: "carol", pick_until: NOW + 60_000 }),
     call(5, { picked_by: "dave", pick_until: NOW + 60_000 }),
     call(6, { picked_by: "erin", pick_until: NOW + 60_000 }),
-    call(7, { state: "leased", user_login: "DAVE" }),
-    call(8, { state: "leased", user_login: "erin" }),
+    call(7, { state: "leased", user_login: "DAVE", token_id: logins.indexOf("dave") + 1 }),
+    call(8, { state: "leased", user_login: "erin", token_id: logins.indexOf("erin") + 1 }),
   ]));
   // Only job 1 waits to resume: its open or answered, unread calls keep their runs.
   const job = (id: number, state: string, resumes: number) => ({ id, step: "s", params: "{}", requested_by: "pipeline", requested_at: T, state, resumes });

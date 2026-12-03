@@ -10,8 +10,8 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { releaseEjection } from "../data/merge/index.ts";
-import { resolutionBranches } from "../data/landing/index.ts";
+import { loadCars, releaseEjection } from "../data/merge/index.ts";
+import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins } from "./facts.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
@@ -26,6 +26,8 @@ import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
+import { itemDomain } from "../db/domains.ts";
+import { section } from "../loop-sections.ts";
 
 // ---- seams ----------------------------------------------------------------------------------------------------------------
 
@@ -61,6 +63,8 @@ export type ReduceDeps = {
   droppedPushes: typeof droppedPushes;
   /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
   resolutionBranches: typeof resolutionBranches;
+  /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with; its car_fixes rows are dropped: it ended. */
+  carFixesEnded: (db: Db, item: ItemKey, car: number | null) => Promise<{ car: number; tip: string; commit: string }[]>;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -79,7 +83,7 @@ export type ReduceDeps = {
   /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
   /** Sets aside the train's ejection of the PR at its head (Intent.release), when no batch-era batch holds it. */
   releaseEjection: typeof releaseEjection;
-  /** Ends what the tasks this step cancelled hold outside their rows: calls, a read-only session, gate build tasks (src/task/stop.ts). */
+  /** Ends what the tasks this step cancelled hold outside their rows: calls, a read-only session, gate build tasks; of tasks it ended done, their gate build tasks (src/task/stop.ts). */
   stopTasks: typeof stopTasks;
   /** Ends the sessions and workspaces of an item that stopped (parked, merged, closed). */
   endItemSessions: typeof endItemSessions;
@@ -93,6 +97,13 @@ export type ReduceDeps = {
   trackedRepos: (db: Db) => Promise<string[]>;
 };
 
+async function carFixesEnded(db: Db, item: ItemKey, car: number | null): Promise<{ car: number; tip: string; commit: string }[]> {
+  const ids = car !== null ? (await loadCars(db, [car])).get(car)?.carFixes ?? [] : [];
+  const fixes = (await carFixesByIds(db, ids)).filter((f) => f.number === item.number);
+  await pruneCarFixes(db, item);
+  return fixes.map((f) => ({ car: f.car, tip: f.tip, commit: f.commit }));
+}
+
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
   const row = (await loadItems(db, [item], "ref")).get(itemId(item));
   return row?.kind === "pr" || row?.kind === "issue" ? row.kind : null;
@@ -104,7 +115,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, resolutionBranches, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, droppedPushes, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
@@ -254,8 +265,9 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   const f = ctx.facts;
   const fns = ctx.fns ?? REDUCE_DEPS;
   const author = f?.github.author ?? null;
-  // A conflict onto a car's base is about the train, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
-  const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.conflict) row.mergeRefused = null; };
+  // A conflict onto a car's base, or a car's CI fix, is about the train, not the PR's checks or mergeability: it stays until the head
+  // moves or a merge starts.
+  const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.conflict && !row.mergeRefused.carFix) row.mergeRefused = null; };
   switch (event.kind) {
     case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message":
       break;
@@ -347,7 +359,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!startedByPerson(row)) {
         Object.assign(row, {
           goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
-          weight: m.weight, weightAuto: m.weightAuto ?? false, parts: m.parts, updateFirst: first, droppedWork: m.droppedWork ?? null,
+          weight: m.weight, weightAuto: m.weightAuto ?? false, weightGiven: m.weightGiven ?? false, parts: m.parts, updateFirst: first, droppedWork: m.droppedWork ?? null,
         });
       }
       Object.assign(row, { requests: [...requests, ...row.requests], triesSince: event.at });
@@ -376,7 +388,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const requests = m.requests.map(({ taskId: _, ...spec }): TaskSpec => ({ ...spec, item: row.item, headAtStart: null }));
       Object.assign(row, {
         goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
-        weight: m.weight, weightAuto: m.weightAuto ?? false, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
+        weight: m.weight, weightAuto: m.weightAuto ?? false, weightGiven: m.weightGiven ?? false, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
       });
       it.line = `${itemId(event.to)} was closed; the work goes on here`;
       break;
@@ -397,8 +409,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
-        // Automatic work ranks below a person's; a weight a person gave before stays.
-        if (row.weightAuto || row.weight === WEIGHT_DEFAULT) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
+        // Automatic work ranks below a person's; a weight a person gave before stays, even one equal to the person default.
+        if (row.weightAuto || (row.weight === WEIGHT_DEFAULT && !row.weightGiven)) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
       }
       break;
     }
@@ -444,7 +456,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
       const yes = event.commands.every((c) => c.word === "yes" || c.word === "merge");
       // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
-      if (yes && q.cause.kind === "cannot" && q.cause.rule === "human-review" && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
+      if (yes && q.cause.kind === "cannot" && (q.cause.rule === "human-review" || q.cause.rule === "repin-failed") && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
       if (batch && yes && f?.kind === "pr" && f.merge.ejected?.car === batch.id) {
         out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
       }
@@ -490,6 +502,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
+            ...(m.repin ? { repin: true as const } : {}),
           };
           break;
         }
@@ -502,6 +515,18 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           };
           break;
         }
+        // The car failed with no culprit in its log: while the PR is in that car, next() starts the car's triage (MergeFacts.carFix).
+        case "needs-car-fix":
+          row.mergeRefused = {
+            head: m.head, at: event.at, reason: `merge car ${m.car} failed with no pull request named in its log; a model triages the failure on the car`, canClear: true,
+            batch: m.car, carFix: { car: m.car, tip: m.tip, base: m.base, prs: m.prs, failing: m.failing },
+          };
+          break;
+        // The car stopped waiting for its triage (its wait ran out): the session stops, and the PR waits in the car as before.
+        case "car-fix-ended":
+          if (row.mergeRefused?.carFix?.car === m.car) row.mergeRefused = null;
+          for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.carFix?.car === m.car) it.moves.push(cancelMove(t.id, event.at));
+          break;
         // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
         case "ejected":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
@@ -513,6 +538,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           if (f?.kind === "pr" && !f.merge.ejected) {
             for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.failedBatch) it.moves.push(cancelMove(t.id, event.at));
           }
+          // A CI fix of the car it left fixes a car that is gone.
+          for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.carFix?.car === m.car) it.moves.push(cancelMove(t.id, event.at));
           break;
         // Read by this step's facts (withMergeEvent); the item's wait keeps the place.
         case "joined-car": case "car-place":
@@ -547,7 +574,7 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
 }
 
 /** The row's intent a command can change, without the weight and the head the person saw. */
-const intentOf = ({ weight: _w, weightAuto: _a, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
+const intentOf = ({ weight: _w, weightAuto: _a, weightGiven: _g, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
 
 /**
  * applyCommands at the head the commands work from. While our push is ahead of the mirror (next() waits for the mirror) that
@@ -559,7 +586,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
   const head = under !== null ? row.acceptedHead : headOf(f);
   const applied = fns.applyCommands(row, commands, by, {
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
-    linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
+    linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
     reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
   });
@@ -612,6 +639,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
+      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
+      if (task.trigger.carFix) return;
       const rule = end.cannot.rule;
       if ((rule === "fork-workflows" || rule === "cannot-push") && carries(row, task, rule, carry)) {
         carryOut(it, task, end.cannot.detail, at, { kind: "cannot", rule, detail: end.cannot.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX });
@@ -632,7 +661,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // A push from a head nobody accepted (a person's do after an author's push) leaves the accepted head, so check 8 still
       // reviews the author's commits. A delta review queued for them stays: it reviews up to its own start head, and this
       // push on top of that head is reached by our own pushes.
-      if (head && row.kind === "pr" && task.kind !== "implement" && startAccepted) row.acceptedHead = head;
+      // A car's CI fix is kept on AutoCraft's side: the PR's branch stays where it was.
+      if (head && row.kind === "pr" && task.kind !== "implement" && !task.trigger.carFix && startAccepted) row.acceptedHead = head;
       const fixed = fixedBy(task, result);
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
       if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;
@@ -859,6 +889,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "cannot":
       // Neither a work try nor an infra failure: the task ends and a person is asked.
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
+      if (task.trigger.carFix) break;
       it.asks.push({ kind: "cannot", text: cannotText(d.block), recommendation: [], cause: cannotCause(task, d.block, null) });
       break;
     case "infra":
@@ -871,6 +902,8 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
+      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
+      if (task.trigger.carFix) break;
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
         if (!fixStops(it.row, task, { kind: "failed-twice", own })) break;
@@ -1094,7 +1127,11 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
  * A re-check (no event) or a READ_FIRST event first runs on a read snapshot, without the write lock: most of them (the sweep,
  * re-check keys, due waits, repeated CI readings) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
  */
-async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
+function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
+  return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
+}
+
+async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
   // run checks again for one applied in between.
@@ -1174,8 +1211,10 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     const live = liveList(facts0);
     const cancelIds = it.cancel === "all" ? live.filter((t) => !(t.kind === "review" && t.scope === "post-merge")).map((t) => t.id) : it.cancel;
     const cancelled: number[] = [];
+    // Tasks this step ended done: their gate build tasks are cancelled with the cancelled tasks' work (stopTasks).
+    const endedDone: number[] = [];
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
-    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
+    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id); }
     row1 = withDropped(row1, intentDrops(original, row1, it, event, liveList(facts0), task, cancelled, at));
     if (event?.kind === "withdraw") {
       // A Task Runner claimed a queued task between the facts and the move: that task runs on, and a withdraw that ended nothing is refused.
@@ -1227,7 +1266,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     // 3. next().
     let n = d.next(facts);
     if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
-    if (task && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
+    if (task && !task.trigger.carFix && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
       // The task ended without progress (nothing to do, a reply from a pushing kind, a delta review with no verdict), yet its trigger still holds: that counts as a failed try (design 3.4).
       // A CI fix that found the failure not the PR's is none: next() updates the branch or reruns the failed jobs after it.
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
@@ -1327,21 +1366,26 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       // A follow-up issue closing as fixed, or a revert merging, may end a pause of the repo's merges.
       await d.liftMergeBreakers(db, [item.repo]);
     }
-    // The branches that held the PR's conflict resolutions for a batch are AutoCraft's own: they go once the PR ended.
+    // The branches that held the PR's conflict resolutions and car fixes are AutoCraft's own: they go once the PR ended, and so do
+    // its car fixes. Those the car that landed it was built with go to the post-merge review.
+    let carFixes: { car: number; tip: string; commit: string }[] = [];
     if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
       for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
+      const call = original.mergeStarted?.call;
+      const landedBy = entering("merged") && call?.by === "batch" ? call.batch : null;
+      carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
     }
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at)));
       const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
-      if (sha && (await d.postMergeReviewDue(db, original, sha))) {
-        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: sha }, at);
+      if (sha && (await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0 }))) {
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: carFixes.length ? { carFixes } : {}, requestedBy: null, headAtStart: sha }, at);
         started = true;
       }
     }
-    if (cancelled.length) await d.stopTasks(db, cancelled, at);
+    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at);
     if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
     const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
@@ -1388,7 +1432,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
         for (const l of f.links?.waitsOn ?? []) ons.set(itemId(l.item), l.item);
         for (const k of f.links?.cycle?.chain ?? []) if (itemId(k) !== itemId(item)) ons.set(itemId(k), k);
       }
-      for (const x of final.ignored) ons.set(itemId(x.item), x.item);
+      for (const x of final.ignored) if (x.item) ons.set(itemId(x.item), x.item);
       if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `links:${itemId(item)}:${at}`, kind: "links-changed", from: item })));
     }
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
@@ -1403,10 +1447,12 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     later.clear();
   }
+  // Under the item's domain: the step reads and writes the item's own rows; what it reaches outside them (breaker trips,
+  // the merge train's ejections) runs it again under the writer lock (Db.requireWriter).
   const out = await db.write(async () => {
     db.afterCommit(after);
     return await apply(d);
-  });
+  }, { locks: [itemDomain(item)] });
   noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
   return out;
 }

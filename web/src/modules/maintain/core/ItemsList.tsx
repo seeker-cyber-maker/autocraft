@@ -316,7 +316,8 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
             <span className="font-medium">{t("{n} selected", { n: chosen.length })}</span>
             <TextButton onClick={() => setPicked(new Set())}>{t("Clear")}</TextButton>
           </div>
-          <RequestBox items={chosen} label={t("Command for the selected items")} placeholder={t("merge, review, hold, backlog")} onDone={() => refetch()} />
+          <RequestBox items={chosen} label={t("Command for the selected items")} placeholder={t("merge, review, hold, backlog")} onDone={() => refetch()}
+            quick={[{ text: "review", label: t("Review all") }, { text: "merge", label: t("Merge all") }]} />
         </section>
       )}
     </div>

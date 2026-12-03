@@ -53,7 +53,7 @@ const STEPS: Omit<PipelineStep, "lastJob">[] = [
 
 const job = (id: number, step: string, state: Job["state"], startMin: number | null, minutes: number, extra: Partial<Job> = {}): Job => ({
   id, step, params: {}, requestedBy: "ochre-fox", requestedAt: iso((startMin ?? 0) + 1), state,
-  startedAt: startMin === null ? null : iso(startMin), endedAt: state === "running" || state === "queued" ? null : iso((startMin ?? 0) - minutes),
+  startedAt: startMin === null ? null : iso(startMin), endedAt: state === "running" || state === "queued" || state === "waiting" ? null : iso((startMin ?? 0) - minutes),
   progress: null, summary: null, error: null, cancelRequested: false, usage: null,
   models: step.startsWith("classify") ? ["jev", "haiku"] : step === "task" ? ["opus"] : [], waiting: null, ...extra,
 });
@@ -69,6 +69,7 @@ function seed(): Job[] {
   return [
     job(49, "effects", "done", 3, 1, { requestedBy: "pipeline", summary: "Sent 2 writes; merged 1 pull request" }),
     job(50, "labels-apply", "done", 6, 1, { params: { repo: "designcraft" }, summary: "designcraft: labelled 7 items" }),
+    job(52, "task", "waiting", null, 0, { params: { repo: "photocraft", number: 12031, task: 4, lane: "approved" }, requestedBy: "core", waiting: "Parked until the model call is taken (call 1840)" }),
     job(51, "task", "queued", null, 0, { params: { repo: "photocraft", number: 12040, task: 3, lane: "approved" }, requestedBy: "pipeline", waiting: "No Task Runner takes photocraft" }),
     job(48, "classify-new", "queued", null, 0, { params: { limit: 200 }, requestedBy: "pipeline" }),
     job(47, "classify-new", "running", 9, 0, { params: { limit: 200 }, requestedBy: "pipeline", progress: "Jev: 120 of 164 items", usage: { calls: 120, input: 98_400, output: 6_100, costUsd: null } }),
@@ -127,7 +128,7 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
         lastFinishedAt: iso(1),
         runs: Array.from({ length: 6 }, (_, i) => ({ startedAt: iso(i + 1.2), endedAt: iso(i + 1), mode: i === 4 ? "per-repo" : "search", items: [3, 0, 7, 1, 412, 2][i]!, error: null })),
       },
-      counts: { queued: jobs.filter((j) => j.state === "queued").length, running: jobs.filter((j) => j.state === "running").length },
+      counts: { queued: jobs.filter((j) => j.state === "queued").length, running: jobs.filter((j) => j.state === "running").length, waiting: jobs.filter((j) => j.state === "waiting").length },
     };
   };
   const find = (id: number) => {

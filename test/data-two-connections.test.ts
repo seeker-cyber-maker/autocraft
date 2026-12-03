@@ -14,9 +14,9 @@ const NOW = Date.parse("2026-06-01T12:00:00.000Z");
 
 const leased = (r: Lease | "limit" | "gone" | null): r is Lease => typeof r === "object" && r !== null;
 
-async function claim(db: Db, id: number, caller: { tokenId: number; login: string }, perLogin: number | null = null): Promise<Lease | "limit" | "gone" | null> {
+async function claim(db: Db, id: number, caller: { tokenId: number; login: string }, perRunner: number | null = null): Promise<Lease | "limit" | "gone" | null> {
   return await leaseCall(db, {
-    id, caller: { ...caller, role: "operator" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: NOW, caps: { perLogin, interactive: null }, started: false,
+    id, caller: { ...caller, role: "operator" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: NOW, caps: { perRunner, interactive: null }, started: false,
     clearIdle: false, source: (await loadLeaseSource(db, id))!, prompt: packPrompt("p", (x) => x), rewrite: null, live: () => true,
   });
 }

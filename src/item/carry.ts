@@ -91,7 +91,7 @@ export const closeText = (to: CarryOpened, why: string): string =>
 /** The carried PR's work, as the carrying PR takes it over. */
 export const movedOf = (row: ItemRow): Carried => ({
   goal: row.goal, fullReview: row.fullReview, afterReview: row.afterReview, started: row.started, approved: row.approved, acceptedHead: row.acceptedHead,
-  seenHead: row.seenHead, weight: row.weight, weightAuto: row.weightAuto ?? false, parts: row.parts, requests: row.requests, updateFirst: row.updateFirst ?? null,
+  seenHead: row.seenHead, weight: row.weight, weightAuto: row.weightAuto ?? false, weightGiven: row.weightGiven ?? false, parts: row.parts, requests: row.requests, updateFirst: row.updateFirst ?? null,
   droppedWork: row.droppedWork ?? null,
 });
 

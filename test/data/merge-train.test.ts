@@ -8,10 +8,10 @@ both("a layered batch reads back as one stack with its main mark, runs and eject
     { repo: "app", base: "m1", tip: "t1", below: null, root: "m1", members: [{ number: 1, head: "h1", resolved: false }, { number: 2, head: "h2", resolved: false }] },
     { repo: "app", base: "t1", tip: "t2", below: null, root: "m1", members: [{ number: 3, head: "h3", resolved: true }] },
   ], AT, "run-1");
-  await updateCars(db, [{ id: opened[1]!.id, at: AT, set: { state: "open", runIds: [11, 12], pr: { number: 900, url: "https://github.com/o/app/pull/900" } } }]);
+  await updateCars(db, "app", [{ id: opened[1]!.id, at: AT, set: { state: "open", runIds: [11, 12], pr: { number: 900, url: "https://github.com/o/app/pull/900" } } }]);
   await saveMainMark(db, "app", { sha: "m1", by: "train", at: AT });
   const [ej] = await recordEjections(db, [{ repo: "app", number: 2, head: "h2", car: opened[0]!.id, at: AT, source: "model", reason: "breaks the parser" }]);
-  await settleEjections(db, [ej!], "held");
+  await settleEjections(db, "app", [ej!], "held");
 
   const train = await loadTrain(db, "app");
   assert.deepEqual(train.main, { sha: "m1", by: "train", at: AT });

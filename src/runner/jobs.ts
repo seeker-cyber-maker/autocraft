@@ -8,6 +8,7 @@ import { trackedNames } from "../repos.ts";
 import { knownStep, loadSteps, modelsOf, ParamError, validateParams, type StepDef } from "./steps.ts";
 import { cancelJob, JobError } from "./lifecycle.ts";
 import { scrub } from "./scrub.ts";
+import { parkedLine } from "./park.ts";
 import { storedLogTail } from "./job-log.ts";
 import { blankIfHidden } from "../dash/api/visible.ts";
 import type { Db } from "../db/index.ts";
@@ -16,7 +17,7 @@ export { DEADLINE_ERROR, endJob, JobError, now, resumeJob, RUNNER_STOPPED } from
 export { scrub };
 export type { JobRow };
 
-export const JOB_STATES: JobState[] = ["queued", "running", "done", "failed", "cancelled"];
+export const JOB_STATES: JobState[] = ["queued", "running", "waiting", "done", "failed", "cancelled"];
 /** Requester of a job that a command line queues for the runner to run (`workspace try`), as opposed to a command-line run (`cli`). */
 export const CLI_QUEUE_BY = "cli-queue";
 
@@ -40,14 +41,14 @@ export function toJob(r: JobRow, waiting: string | null = null): Job {
 }
 
 /**
- * Jobs, and for a queued job the runner's start pass passes over, why it waits (src/runner/why-queued.ts: the pipeline switch, the same
+ * Jobs, and for a parked job what wakes it; for a queued job the runner's start pass passes over, why it waits (src/runner/why-queued.ts: the pipeline switch, the same
  * work or step capacity, no Task Runner that takes it, no room on the runners that would). The runners and the queue are read once.
  */
 export async function toJobs(db: Db, rows: JobRow[]): Promise<Job[]> {
   const queued = rows.filter((r) => r.state === "queued").map((r) => r.id);
   // Loaded on use: why-queued reads the runner's start rules, and the runner imports this module.
   const waits = queued.length ? await (await import("./why-queued.ts")).queuedJobWaits(db, queued, { shown: false }) : new Map<number, string>();
-  return rows.map((r) => toJob(r, waits.get(r.id) ?? null));
+  return rows.map((r) => toJob(r, r.state === "waiting" ? parkedLine(r) : waits.get(r.id) ?? null));
 }
 
 export async function jobRow(db: Db, id: number): Promise<JobRow | undefined> {

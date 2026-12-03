@@ -1,15 +1,14 @@
 // Room in the user-local model queue: how many more calls may be made now. Each helper whose last status is `ready` and
 // fresh (helpers.ts), and which is active (its last claim found nothing within IDLE_FRESH_MS, or it runs a lease that
-// heartbeats), is room for its free slots: its user's Max calls at once (the fast lane is not counted, see remoteRoom) less the
-// leases its token holds. Only helpers that may take a call naming the caller's repos count (runnerTakes: the role rules, write
-// permission, My repos narrowed by the helper's own list). A user's helpers together count no more than the user's "Max calls
-// at once" leaves (max-calls.ts). The queued calls that rank at or above the caller's class in the claim order (claim-class.ts)
+// heartbeats), is room for its free slots: its slots up to its own Max calls at once (max-calls.ts; the fast lane is not
+// counted, see remoteRoom) less the leases its token holds. Only helpers that may take a call naming the caller's repos count
+// (runnerTakes: the role rules, write permission, My repos narrowed by the helper's own list). The queued calls that rank at or
+// above the caller's class in the claim order (claim-class.ts)
 // and that a counted helper may take come first. A helper held by its plan usage or paused stops asking for work and reports
 // so; a helper that stopped without a word stops counting once its last claim and heartbeats are old. The helpers of a Manual
 // only user (manual-only.ts) take only the user's own picks and follow-ups, so they are no room. For work its user started or
 // approved (started.ts) a helper is room whatever its Manual only, My repos, tasks and items.
 import { claimClass } from "./claim-class.ts";
-import { leasedIn } from "./calls.ts";
 import { orderedOf, type Ordered } from "./cands.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { claimReposOf } from "./my-repos.ts";
@@ -20,7 +19,7 @@ import { startedOf } from "./started.ts";
 import { runnerTakes } from "./rules.ts";
 import type { Db } from "../db/index.ts";
 import { IDLE_FRESH_MS, LIVE_LEASE_MS, loadQueue, type RunnerRow } from "../data/runners/index.ts";
-import { canWriteOf, itemFilterIn, loadView, settingsOf, type RemoteView } from "./view.ts";
+import { canWriteOf, freeSlotsOf, itemFilterIn, loadView, settingsOf, type RemoteView } from "./view.ts";
 
 /** How long an empty claim counts as an idle helper (src/data/runners/calls-shared.ts). */
 export { IDLE_FRESH_MS };
@@ -34,14 +33,13 @@ export const CALLER_STALE_MS = 2 * SEEN_EVERY_MS + scaled(15_000);
  * Room for calls of class `cls` that name `repos` (undefined: any repo, every helper counts; empty: no repo, which only
  * operators take) and are of `step` (only helpers whose users take its task count; undefined: every task). A helper's fast-lane slot takes only small-tier and gating calls, and the planner does not
  * know which calls it is about to make, so the fast lane is not room. The status names no fast lane: a helper reporting 2
- * or more slots is taken to run one (work adds it to the user's Max calls at once, except for a harness that runs one call at
+ * or more slots is taken to run one (work adds it to the runner's Max calls at once, except for a harness that runs one call at
  * a time, which reports 1). A lease in the fast lane is not told
  * apart from the others', so it also undercounts by one while it runs.
  *
  * Write permission is the cached one (repo_permissions, roomCanWrite): only a non-write permission confirmed within
  * PERM_READ_TTL leaves a user out. A user with no fresh row for a repo counts for it, so a repo nobody's claim has looked at
- * lately still gets calls; the claim then checks the permission itself. The helper's repos are those of its last idle claim
- * (`idle_repos`) narrowed by the user's current My repos.
+ * lately still gets calls; the claim then checks the permission itself. The helper's repos are its user's current My repos.
  */
 export async function remoteRoom(db: Db, cls: number, nowMs: number = Date.now(), repos?: readonly string[], step?: string): Promise<number> {
   return roomOf(await roomState(db, nowMs), cls, repos, step);
@@ -55,7 +53,7 @@ type Taker = { h: Helper; active: boolean; r: { login: string; role: string; rep
  * only started items and none open, a user takes only picks, as Manual only), and those of them that are active.
  */
 export type RoomState = {
-  v: RemoteView; queue: Ordered; ready: Helper[]; active: Helper[]; takers?: { list: Taker[]; canWrite: (login: string, repo: string) => boolean }; left: Map<string, number>;
+  v: RemoteView; queue: Ordered; ready: Helper[]; active: Helper[]; takers?: { list: Taker[]; canWrite: (login: string, repo: string) => boolean };
   /** Every fresh, ready helper, Manual only and without tasks too: room for the work its user started or approved (started.ts). */
   fresh: Helper[];
 };
@@ -73,7 +71,7 @@ export function roomStateOf(v: RemoteView, queue: Ordered): RoomState {
     const set = settingsOf(s, h.login);
     return !set.manualOnly && skipsIn(set.skipTasks).size < TASK_CHOICES.length && (itemFilterIn(s, h.login)?.refs.size ?? 1) > 0;
   });
-  return { v, queue, ready: rows, active: rows.filter((h) => isActive(h, nowMs)), left: new Map(), fresh };
+  return { v, queue, ready: rows, active: rows.filter((h) => isActive(h, nowMs)), fresh };
 }
 
 /**
@@ -96,7 +94,7 @@ function takersOf(st: RoomState): NonNullable<RoomState["takers"]> {
     canWrite: canWriteOf(s),
     list: st.ready.map((h) => {
       const set = settingsOf(s, h.login);
-      return { h, active: isActive(h, st.v.now), r: { login: h.login, role: h.role ?? "", repos: claimReposOf(set.repos, h.idleRepos ?? undefined), skip: skipsIn(set.skipTasks), items: itemFilterIn(s, h.login) } };
+      return { h, active: isActive(h, st.v.now), r: { login: h.login, role: h.role ?? "", repos: claimReposOf(set.repos), skip: skipsIn(set.skipTasks), items: itemFilterIn(s, h.login) } };
     }),
   };
 }
@@ -142,23 +140,11 @@ export function roomOf(st: RoomState, cls: number, repos?: readonly string[], st
       filteredTake = (c) => f0(c) || own(c);
     }
   }
-  // Free slots by login, within the user's cap, split into users who take every item (`all`) and filtered users (`some`).
-  const free = new Map<string, { n: number; filtered: boolean }>();
-  for (const { h, filtered } of takers) {
-    const key = h.login.toLowerCase();
-    const all = h.slots ?? 1;
-    const slots = all - (all >= 2 ? 1 : 0);
-    free.set(key, { n: (free.get(key)?.n ?? 0) + Math.max(0, slots - h.leased), filtered });
-  }
+  // Free slots, each runner's within its own Max calls at once, split into users who take every item (`all`) and filtered users (`some`).
   let all = 0, some = 0;
-  for (const [login, { n, filtered }] of free) {
-    let left = st.left.get(login);
-    if (left === undefined) {
-      left = Math.max(0, settingsOf(st.v.snapshot, login).maxCalls - leasedIn(st.v.snapshot, login));
-      st.left.set(login, left);
-    }
-    if (filtered) some += Math.min(n, left);
-    else all += Math.min(n, left);
+  for (const { h, filtered } of takers) {
+    if (filtered) some += freeSlotsOf(h);
+    else all += freeSlotsOf(h);
   }
   if (all + some === 0) return 0;
   let aheadAll = 0, aheadSome = 0;
@@ -176,28 +162,28 @@ export type JobCalls = { repos?: readonly string[]; step?: string; refs?: readon
 
 /**
  * Room for the runner's job starts (src/runner/runner.ts startJobs), counted per Task Runner user over one reading. Each user of an
- * active, fresh, ready runner has free slots: its runners' slots (the fast lane not counted, as in roomOf) less their leases, within
- * the user's Max calls at once. The queued calls of class `cls` and above go each to one user who would take them, those with the
+ * active, fresh, ready runner has free slots: its runners' slots (the fast lane not counted, as in roomOf), each within its Max
+ * calls at once, less their leases. The queued calls of class `cls` and above go each to one user who would take them, those with the
  * fewest such users first, the people whose started work a call is first (started.ts), else the user with the most slots left; a
  * call no user with a free slot takes reduces nobody's room. A job has room when the users who would take its calls (roomOf's
  * takers, its started work's owners first) have a slot left; `take` holds one of them for a job started, or one still preparing its call.
+ * `skipStep`: the queued calls of this step hold no room (task admission `inflight`, src/runner/admission.ts: task calls wait in
+ * their own claim order and leave the other steps' jobs the room).
  */
 export type JobRoom = {
   room(cls: number, c: JobCalls): number;
   take(cls: number, c: JobCalls): void;
 };
 
-export function jobRoom(st: RoomState): JobRoom {
+export function jobRoom(st: RoomState, o: { skipStep?: string } = {}): JobRoom {
   const nowMs = st.v.now, t = takersOf(st), sw = startedOf(st.v);
-  // Free slots by lowercase login before any queued call, over every fresh, ready, active runner (Manual only ones serve started work).
+  // Free slots by lowercase login before any queued call, over every fresh, ready, active runner (Manual only ones serve started
+  // work), each runner's within its own Max calls at once.
   const base = new Map<string, number>();
   for (const h of st.fresh) {
     if (!isActive(h, nowMs)) continue;
-    const key = h.login.toLowerCase(), all = h.slots ?? 1;
-    base.set(key, (base.get(key) ?? 0) + Math.max(0, all - (all >= 2 ? 1 : 0) - h.leased));
-  }
-  for (const [login, n] of base) {
-    base.set(login, Math.min(n, Math.max(0, settingsOf(st.v.snapshot, login).maxCalls - leasedIn(st.v.snapshot, login))));
+    const key = h.login.toLowerCase();
+    base.set(key, (base.get(key) ?? 0) + freeSlotsOf(h));
   }
   /** The logins that would take calls `c`, and of them the owners of its started work. */
   const takers = (c: JobCalls & { prompt_id?: string }): { all: string[]; owners: ReadonlySet<string> } => {
@@ -232,7 +218,7 @@ export function jobRoom(st: RoomState): JobRoom {
     const ahead: { all: string[]; owners: ReadonlySet<string> }[] = [];
     for (const r of st.queue.all) {
       // A call in a conversation's own slot holds none of the user's slots (calls.ts claimOrder); one bound to a user goes to them alone.
-      if (r.seen_at < nowMs - CALLER_STALE_MS || claimClass(r, nowMs) < cls || r.boundSlot) continue;
+      if (r.seen_at < nowMs - CALLER_STALE_MS || claimClass(r, nowMs) < cls || r.boundSlot || r.step === o.skipStep) continue;
       if (r.forLogin) ahead.push({ all: [r.forLogin.toLowerCase()], owners: new Set() });
       else ahead.push(takers({ prompt_id: r.prompt_id, repos: r.repos, step: r.step, refs: r.refs }));
     }

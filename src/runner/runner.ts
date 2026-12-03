@@ -1,13 +1,15 @@
 // `autocraft-server runner serve`: the only process that runs pipeline steps. It
-// polls the jobs table, runs each job in its own child process (`autocraft
-// runner exec <id>`, its own process group, output to a per-job log file),
-// stops jobs whose cancel was requested, runs the autopilot (queues jobs while the
+// polls the jobs table, runs each job in a worker process of its pool beside other
+// jobs (src/runner/pool.ts, for the steps the setting `runner_pool_steps` names) or
+// in a process of its own (`autocraft runner exec <id>`, its own process group),
+// each with output to a per-job log file, stops jobs whose cancel was requested, runs the autopilot (queues jobs while the
 // pipeline switch is on) and puts jobs that a stop or an earlier runner left
 // unfinished back in the queue to resume (src/runner/resuming.ts).
 import { copyLogs, JobLogCopy, pruneJobLogs } from "./job-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, statSync, closeSync, mkdirSync, openSync, readFileSync, utimesSync } from "node:fs";
 import { homedir } from "node:os";
+import { niceChild } from "./nice.ts";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbEnv, dbLockName, dbTarget } from "../db/open.ts";
@@ -23,8 +25,9 @@ import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
-import { endJob, recoverJobs } from "./lifecycle.ts";
+import { endJob, noteStopped, noteStopping, recoverJobs } from "./lifecycle.ts";
 import { OffThread } from "./offthread.ts";
+import { rootSection, section } from "../loop-sections.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { jobBlock, STEP_PARALLEL_KEY, wantOf } from "./concurrency.ts";
 import { queueRoomPass } from "../agents/call.ts";
@@ -34,13 +37,28 @@ import { noTakerFor } from "../remote/takers.ts";
 import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin, type DeadlineLimits } from "./deadlines.ts";
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
-import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
+import { CALLER_STALE_MS, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
+import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
 import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
-import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { admission, admissionIdle, admit, admitted, roomGated, stalledTaskJobs, startRooms, taskCounts, type AdmissionMode } from "./admission.ts";
+import { readIdle, type AdmissionIdle } from "../sched/idle-read.ts";
+import type { IdleReading } from "../sched/idle.ts";
+import { pendingPodAges } from "../build/launcher.ts";
+
+/** A scale mark carries the last idle-while-waiting reading only while it is at most this old. */
+const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
+import { wakeDueJobs } from "./park.ts";
+import { jobsWithLeasedCalls } from "../data/runners/index.ts";
+import { toolHostMode } from "../build/workspace-host.ts";
+import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
 import { refreshReadIdentity } from "../github/read.ts";
 import type { Db } from "../db/index.ts";
+import { forwardListens, forwardsListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
+import { WorkerPool, type PoolEnd } from "./pool.ts";
+import { parsePoolSteps, pooledStep } from "./pool-steps.ts";
 
 export const logsDir = (): string => envVar("RUNNER_LOGS") ?? join(homedir(), ".cache/autocraft-logs/jobs");
 
@@ -55,6 +73,9 @@ export const HEARTBEAT_MARK = "heartbeat";
 export const TICK_FAILURE_MARK = "tick_failure";
 /** How often queued webhook items are read again from GitHub. */
 export const WEBHOOK_DRAIN_MS = 5_000;
+/** How long one webhook drain reads items from GitHub at most, and how many rows it takes at most. */
+const WEBHOOK_BUDGET_MS = 20_000;
+const WEBHOOK_ROWS = 100;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
 /** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
@@ -68,6 +89,8 @@ const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 export const DEFAULT_MAX_JOBS = 32;
 /** How often the runner looks for the item core's due jobs. */
 export const CORE_EVERY_MS = 5_000;
+/** How often the tick wakes parked jobs whose time has come (src/runner/park.ts). */
+const WAKE_EVERY_MS = 5_000;
 /** The job capacity mark: the cap startJobs keeps and where it comes from (JSON JobCapacity). */
 export const JOB_CAPACITY_MARK = "job_capacity";
 /** A Claude job started this recently that has no call queued or leased yet is still preparing its call: it takes room the queue does not show yet. */
@@ -92,18 +115,24 @@ export type RunnerOptions = {
   noProgressMin?: (step: string, limits?: DeadlineLimits) => number;
   /** How long past its deadline a job may finish its current item before the runner stops its process (default 10 minutes). */
   graceMs?: number;
+  /** Worker processes of the pool (default poolSize: AUTOCRAFT_RUNNER_WORKERS, or by CPUs). */
+  workers?: number;
 };
 
-type Running = { child: ChildProcess; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
+/** A running job's process: its own (`runner exec`), or a worker of the pool. `term` stops it as SIGTERM did; `kill` ends it now. */
+type JobProc = { pid: number | undefined; pooled: boolean; term(): void; kill(): void };
+
+type Running = { proc: JobProc; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
 
 /** The error of a job the runner stopped for running past its step's limit. */
 export const deadlineError = (min: number): string => `stopped: ran past ${min} min`;
 export const noProgressError = (min: number): string => `stopped: no progress for ${min} min`;
 
-/** True when `pid` is alive and is the child of job `id`. */
+/** True when `pid` is alive and is the process of job `id`, or a worker process of a runner's pool (it ran the job). */
 function isJobProcess(pid: number, id: number): boolean {
   try {
-    return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").includes(`runner exec ${id}`);
+    const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ");
+    return cmd.includes(`runner exec ${id}`) || / runner worker \d+ ?$/.test(cmd);
   } catch {
     return false;
   }
@@ -151,7 +180,9 @@ export class Runner {
   readonly db: Db;
   readonly running = new Map<number, Running>();
   /** Ended jobs whose end could not be recorded: every tick records them again, so their rows reach a final state. */
-  private readonly unrecorded = new Map<number, { code: number | null; signal: NodeJS.Signals | null; spawnError: string | null }>();
+  private readonly unrecorded = new Map<number, PoolEnd>();
+  /** The worker pool, once a job ran in it. */
+  private pool: WorkerPool | null = null;
   private stopping = false;
   private webhookAt = 0;
   private webhooking: Promise<void> | null = null;
@@ -171,10 +202,24 @@ export class Runner {
   /** The job cap startJobs keeps (src/runner/capacity.ts), when it was read, and the text last stored in the mark. */
   private capacity: { at: number; c: JobCapacity } | null = null;
   private storedCapacity = "";
+  /** When the scale mark was last read, and since when too many sessions wait for the writer lock (src/runner/scale.ts). */
+  private scaleAt = 0;
+  private scaleHighSince: string | null = null;
+  /** Task admission as the last start read read it, and the task runs in flight the last start pass found stalled (src/runner/admission.ts). */
+  private admitCfg: { mode: AdmissionMode; limit: number } | null = null;
+  private stalled = 0;
+  /**
+   * The idle-while-waiting check (src/sched/idle.ts): task admission's part from the last start pass, the last reading (null after
+   * a failed one, so no `since` carries across it), and the reading in flight. It runs beside the passes and never holds one up;
+   * each scale mark stores the last reading.
+   */
+  private admissionIdle: AdmissionIdle | null = null;
+  private idleLast: IdleReading | null = null;
+  private idleRun: Promise<void> | null = null;
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
   private readonly planThread: OffThread;
-  private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin">> & { lockFile: string | null };
+  private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin" | "workers">> & { lockFile: string | null; workers?: number };
   private readonly detect: (nowMs: number) => Promise<Detected>;
   private readonly maxMin: (step: string, items?: number, limits?: DeadlineLimits) => number;
   private readonly graceMs: number;
@@ -184,7 +229,7 @@ export class Runner {
     this.db = opts.db;
     this.o = {
       dbTarget: opts.dbTarget ?? dbTarget(), logs: opts.logs ?? logsDir(), maxJobs: opts.maxJobs ?? DEFAULT_MAX_JOBS, killAfterMs: opts.killAfterMs ?? 10_000,
-      lockFile: opts.lockFile ?? null, log: opts.log ?? ((l) => console.log(l)),
+      lockFile: opts.lockFile ?? null, log: opts.log ?? ((l) => console.log(l)), ...(opts.workers !== undefined && { workers: opts.workers }),
     };
     mkdirSync(this.o.logs, { recursive: true });
     this.planThread = new OffThread(this.o.dbTarget);
@@ -197,7 +242,7 @@ export class Runner {
   /**
    * Jobs left `running` belong to a runner that is gone: what is left of their processes is stopped and each job resumes
    * (resumeJob), or ends cancelled (a cancel was asked) or failed (it may not resume). The remote calls and agent runs of
-   * resuming jobs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
+   * resuming jobs and of open task runs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
    */
   async recover(): Promise<number> {
     return await recoverJobs(this.db, {
@@ -223,14 +268,44 @@ export class Runner {
     // Writes are awaited at the end of the pass, so each handles its own failure: a promise that rejects before that would end the process.
     const beside = [saveLaneState(this.db, [{ kind: "mark", step: HEARTBEAT_MARK, value: now() }, ...(failure !== this.storedFailure ? [{ kind: "mark" as const, step: TICK_FAILURE_MARK, value: failure }] : [])])
       .then(() => { this.storedFailure = failure; }, (e) => this.o.log(`runner: heartbeat not stored: ${(e as Error)?.message ?? String(e)}`))];
+    if (Date.now() - this.scaleAt >= SCALE_EVERY_MS) {
+      this.scaleAt = Date.now();
+      beside.push(section("scale", () => this.storeScale()));
+    }
     try {
-      await this.pass(beside);
+      await section("pipeline", () => this.pass(beside));
       this.passed("pass");
     } catch (e) {
       this.noteFailure("pass", e, "fail");
       throw e;
     } finally {
       await Promise.all(beside);
+    }
+  }
+
+  /** Reads and stores the scale mark; a failure counts as the part's, and never fails the pass. */
+  private async storeScale(): Promise<void> {
+    try {
+      // The settings as the last start read read them, the capacity as the last start pass read it (the ceiling before any).
+      const c = this.admitCfg;
+      const a = c && admission(c.mode, c.limit, this.capacity?.c.max ?? this.o.maxJobs, this.o.maxJobs, { inFlight: 0, all: 0 });
+      const nowMs = Date.now();
+      this.idleRun ??= readIdle(this.db, { nowMs, prev: this.idleLast, admission: this.admissionIdle, pendingPods: pendingPodAges(nowMs) }).then((r) => {
+        this.idleLast = r;
+        this.passed("idle-while-waiting reading");
+      }, (e: unknown) => {
+        this.idleLast = null;
+        this.fault("idle-while-waiting reading", e);
+      }).finally(() => { this.idleRun = null; });
+      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, nowMs,
+        a ? { mode: a.mode, limit: a.limit, activeCap: a.activeCap, stalled: this.stalled } : undefined);
+      this.scaleHighSince = m.waitersHighSince;
+      // The last reading, while it is recent: one still in flight leaves the one before it.
+      const idle = this.idleLast && nowMs - Date.parse(this.idleLast.at) <= IDLE_KEEP_MS ? this.idleLast : null;
+      await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(idle ? { ...m, idle } : m) }]);
+      this.passed("scale reading");
+    } catch (e) {
+      this.fault("scale reading", e);
     }
   }
 
@@ -249,19 +324,24 @@ export class Runner {
         // removed under us; the next start notices
       }
     }
-    const read = await this.load();
+    const read = await section("reads", () => this.load());
     const { wave } = read;
     try {
       if (wave) {
-        await this.checkRunning(wave.jobs.running);
+        await section("running", async () => {
+          await this.checkRunning(wave.jobs.running);
+          this.pool?.check();
+          // Workspace tool calls are served by the pool's workers, never by the runner: one runs while they host.
+          if ((await toolHostMode(this.db)) === "pool") this.workerPool().host();
+        });
         beside.push(this.copyRunningLogs());
-      } else await this.cancels();
+      } else await section("cancels", () => this.cancels());
       this.passed("cancels");
     } catch (e) { this.fault("cancels", e, "fail"); }
-    if (await this.recordEnds()) read.stale = true;
+    if (await section("ends", () => this.recordEnds())) read.stale = true;
     if (this.stopping) return;
     try {
-      const lost = await reapLost(this.db, read.at, wave?.staleTasks);
+      const lost = await section("build-tasks", () => reapLost(this.db, read.at, wave?.staleTasks));
       // A build task another process ended has no NOTIFY on SQLite: the gate's waiters read their tasks again each tick.
       wakeWaiters();
       if (lost) {
@@ -279,11 +359,34 @@ export class Runner {
     } catch (e) { this.fault("webhooks", e); }
     this.reconcileTick();
     this.ciTick();
-    await this.pruneTick();
+    await section("prune", () => this.pruneTick());
     this.workerUpdateTick();
-    await this.autopilot(read);
-    await this.coreTick(read);
-    await this.startJobs(read);
+    await section("plan-apply", () => this.autopilot(read));
+    await section("core", () => this.coreTick(read));
+    if (await section("parked", () => this.wakeParked(read))) read.stale = true;
+    await section("start", () => this.startJobs(read));
+  }
+
+  private wokeAt = 0;
+
+  /**
+   * Wakes the parked jobs whose `wake_at` has come (src/runner/park.ts), every WAKE_EVERY_MS; true when it woke one. Nothing to do
+   * when the tick's reading of the live jobs has no parked job due.
+   */
+  private async wakeParked(read: TickReads): Promise<boolean> {
+    if (Date.now() - this.wokeAt < WAKE_EVERY_MS) return false;
+    const now = new Date().toISOString();
+    if (!read.stale && read.wave && !read.wave.live.some((j) => j.state === "waiting" && j.wake_at != null && j.wake_at <= now)) return false;
+    this.wokeAt = Date.now();
+    try {
+      const ids = await wakeDueJobs(this.db);
+      this.passed("parked jobs");
+      if (ids.length) this.o.log(`runner: woke parked jobs at their time: ${ids.join(", ")}`);
+      return ids.length > 0;
+    } catch (e) {
+      this.fault("parked jobs", e);
+      return false;
+    }
   }
 
   private coreAt = 0;
@@ -346,29 +449,30 @@ export class Runner {
   private async loadStart(at: number) {
     const db = this.db;
     const [jobs, live, cfg, room] = await db.together(() => Promise.all([
-      loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.sessionCapMinutes.name]), this.jobsWaited ? roomState(db, at) : undefined,
+      loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.sessionCapMinutes.name, SETTINGS.runnerPoolSteps.name, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name]), this.jobsWaited ? roomState(db, at) : undefined,
     ]));
-    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits };
+    this.admitCfg = { mode: cfg.taskAdmission, limit: cfg.taskAdmissionLimit };
+    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg };
   }
 
   /**
    * Reads the items GitHub App webhooks named again from GitHub, then carries out the commands in comments (each drain reads its
-   * own rows and stops at once when none wait), off the tick, while no sync run holds its lock. The poll covers any that fail.
+   * own rows and stops at once when none wait), off the tick, for at most WEBHOOK_BUDGET_MS of reads. It runs beside a sync run:
+   * both write an item under its item domain (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
    */
   private webhookTick(requests: boolean): void {
-    this.webhooking = (async () => {
-      const { lockHeld, lockPath, fullLockPath, Client, SYNC_RESERVE } = await import("../mirror.ts");
-      if (lockHeld(lockPath()) || lockHeld(fullLockPath())) return;
+    this.webhooking = rootSection("webhooks", async () => {
+      const { Client, SYNC_RESERVE } = await import("../mirror.ts");
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
-        const n = await drainSyncRequests(this.db, c, { limit: 10, log: this.o.log });
+        const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, log: this.o.log }));
         if (n) this.o.log(`webhooks: read ${n} items again`);
       }
       // Commands in comments after the re-reads, so the item is read at its current head.
-      const k = await drainCommands(this.db, { querier: c, log: this.o.log });
+      const k = await section("commands", () => drainCommands(this.db, { querier: c, log: this.o.log }));
       if (k) this.o.log(`webhooks: carried out ${k} commands from comments`);
-    })().catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
+    }).catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
   }
 
   /**
@@ -396,11 +500,11 @@ export class Runner {
   private ciTick(): void {
     if (this.ciRunning || this.stopping || Date.now() - this.ciAt < CI_EVERY_MS) return;
     this.ciAt = Date.now();
-    this.ciRunning = (async () => {
+    this.ciRunning = rootSection("ci", async () => {
       const { ciPass } = await import("../autoci/index.ts");
       await ciPass(this.db, { log: this.o.log });
       this.passed("autocraft ci");
-    })().catch((e) => this.fault("autocraft ci", e)).finally(() => (this.ciRunning = null));
+    }).catch((e) => this.fault("autocraft ci", e)).finally(() => (this.ciRunning = null));
   }
 
   /**
@@ -411,12 +515,12 @@ export class Runner {
   private reconcileTick(): void {
     if (this.reconciling || Date.now() - this.reconcileAt < RECONCILE_CHECK_MS) return;
     this.reconcileAt = Date.now();
-    this.reconciling = (async () => {
+    this.reconciling = rootSection("reconcile", async () => {
       const { lockHeld, lockPath, fullLockPath, lowPriority, reconcileNext, Client, SYNC_RESERVE } = await import("../mirror.ts");
       const c = this.reconcileClient = await this.seedRate(this.reconcileClient ?? new Client(SYNC_RESERVE));
       const busy = (): boolean => lockHeld(lockPath()) || lockHeld(fullLockPath());
       await reconcileNext(this.db, lowPriority(c, { busy, minRemaining: SYNC_RESERVE }), new Date(), this.o.log);
-    })().catch((e) => this.o.log(`reconcile: ${(e as Error).message}`)).finally(() => (this.reconciling = null));
+    }).catch((e) => this.o.log(`reconcile: ${(e as Error).message}`)).finally(() => (this.reconciling = null));
   }
 
   /**
@@ -470,7 +574,7 @@ export class Runner {
     if (this.updating || Date.now() - this.updateAt < 60_000) return;
     this.updateAt = Date.now();
     this.updating = true;
-    checkPendingUpdate(this.db, undefined, this.o.log)
+    void rootSection("worker-update", () => checkPendingUpdate(this.db, undefined, this.o.log))
       .catch((e) => this.o.log(`worker update: ${(e as Error).message}`))
       .finally(() => (this.updating = false));
   }
@@ -538,12 +642,13 @@ export class Runner {
   /** The cancels and deadlines alone, while the runner stops. */
   private async cancels(): Promise<void> {
     if (this.running.size) await this.checkRunning((await loadRunnerTick(this.db, Date.now(), CALLER_STALE_MS)).running);
+    this.pool?.check();
     await this.copyRunningLogs();
   }
 
   /** The new log lines of every running job, in one write (each job at most every JOB_LOG_FLUSH_MS). */
   private async copyRunningLogs(): Promise<void> {
-    await copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy)).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
+    await section("logs", () => copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
   }
 
   private async checkRunning(states: RunningState[]): Promise<void> {
@@ -574,25 +679,27 @@ export class Runner {
       }
       const graceOver = r.flaggedAt !== null && Date.now() - r.flaggedAt >= this.graceMs;
       if (!cancel && !graceOver) continue;
-      const pid = r.child.pid;
-      if (!pid) continue;
+      if (!r.proc.pid) continue;
       if (r.termAt === null) {
         r.termAt = Date.now();
         const deadline = !cancel;
         if (deadline) {
           try { appendFileSync(r.logPath, `${now()} ${r.stopMsg ?? deadlineError(r.deadlineMin)}; the job did not finish in time and is stopped\n`); } catch { /* the log is gone */ }
         }
-        // The job process alone: it lets its GitHub writes in flight finish, then stops its process group (src/runner/exec.ts).
-        try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+        // The job alone: it lets its GitHub writes in flight finish, then stops what it started (src/runner/exec.ts).
+        r.proc.term();
         this.o.log(`job ${id}: stopping (${this.stopping ? "runner stopping" : deadline ? `${r.stopMsg} grace over` : "cancel requested"})`);
       } else if (Date.now() - r.termAt >= this.o.killAfterMs) {
-        killGroup(pid, "SIGKILL");
+        r.proc.kill();
       }
     }
   }
 
   /**
-   * Starts queued jobs: security first (priority 2), then by id. A job whose step calls Claude starts only while a Task Runner
+   * Starts queued jobs: security first (priority 2), then the path to merge (priority 1: the item core's jobs, the merge train's
+   * among them, then `task` jobs in claim order, the merge path's first), then the rest by id; `task` jobs only while JOBS_OTHER
+   * processes stay free and, under task_admission `inflight`, while fewer task runs than its limit are in flight (src/runner/admission.ts).
+   * A job whose step calls Claude (under `inflight`, one that is not a task job) starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -601,33 +708,77 @@ export class Runner {
    * Claude job still preparing its call, holds a slot of one user who would take it.
    */
   private async startJobs(read: TickReads): Promise<void> {
+    this.admissionIdle = null;
     const steps = await loadSteps();
-    const { jobs: tick, live, on, draining, cap, room: state, limits } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
-    const queued = tick.queued.sort((a, b) => (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || a.id - b.id);
+    const { jobs: tick, live, on, draining, cap, room: state, limits, poolSteps, admit: admitCfg } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
+    // With workspace tool calls served by the jobs (`workspace_tool_host` job), a resumed task job whose call a Task Runner holds
+    // (a job woken by `runner unpark`) serves that call's tools once it runs: it starts first, past the job ceiling and the task
+    // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
+    const leased = (await toolHostMode(this.db)) === "job"
+      ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
+    // Task jobs start in the routing's claim order (src/runner/core-route.ts claimOrder): the merge path first (onMergePath), then
+    // in each a run already under way, people's work before automatic work, the heaviest item first. Their ids only tell when the
+    // schedule queued them.
+    const items = await taskJobItems(this.db, tick.queued.flatMap((q) => {
+      if (q.step !== "task" || !q.repo) return [];
+      try {
+        const p = JSON.parse(q.params) as { number?: unknown; task?: unknown };
+        return typeof p.number === "number" ? [{ id: q.id, repo: q.repo, number: p.number, task: typeof p.task === "number" ? p.task : null }] : [];
+      } catch { return []; }
+    }), AUTO_RULE);
+    // Within a priority class the other jobs come before the task jobs, so the order is a total one (sort needs that) and the
+    // core's short jobs never queue behind task jobs, which leave the other share free anyway.
+    const claim = (a: QueuedJob, b: QueuedJob): number => {
+      const ta = a.step === "task", tb = b.step === "task";
+      if (ta !== tb) return Number(ta) - Number(tb);
+      if (!ta) return 0;
+      const x = items.get(a.id), y = items.get(b.id);
+      return Number(y?.mergePath ?? false) - Number(x?.mergePath ?? false) || Number(b.resumes > 0) - Number(a.resumes > 0)
+        || Number(y?.person ?? false) - Number(x?.person ?? false) || (y?.weight ?? 0) - (x?.weight ?? 0);
+    };
+    const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;
     if (!queued.length) return;
     const running = live.filter((j) => j.state === "running");
     // Automatic jobs wait while the pipeline is off; they are cancelled when it is switched off. While it drains, nothing new starts.
     const st = state ?? await roomState(this.db);
     const pass = await queueRoomPass(this.db, undefined, st);
-    const rooms = jobRoom(st);
-    const maxJobs = await this.jobCap(st);
-    // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
     const nowMs = Date.now();
+    const stalled = stalledTaskJobs(st.queue.all, nowMs);
+    this.stalled = stalled.size;
+    // The capacity reading stays current under `inflight` too: the health check and `pipeline status` show it.
+    const adm = admission(admitCfg.mode, admitCfg.limit, await this.jobCap(st), this.o.maxJobs, taskCounts(live, stalled));
+    const rooms = startRooms(st, adm);
+    // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
     const calling = new Map(tick.running.map((r) => [r.id, r.queued || r.lastLeaseAt !== null]));
     for (const j of running) {
       const r = this.running.get(j.id), step = steps.get(j.step);
       if (!r || calling.get(j.id) !== false || nowMs - r.startedAt > PREPARING_MS || !step) continue;
       let claude = false;
       try { claude = usesClaude(modelsOf(step, JSON.parse(j.params) as Params)); } catch { /* not a Claude job */ }
-      if (claude) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
+      if (claude && roomGated(adm, j.step === "task")) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
     }
     const pids: Promise<unknown>[] = [];
     const failed: { id: number; error: string }[] = [];
+    // The task jobs the job processes' cap left queued, for the idle-while-waiting check (admissionIdle).
+    const held: QueuedJob[] = [];
     try {
       for (const q of queued) {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
-        if (this.running.size >= maxJobs) return;
+        // Woken right after it parked: its earlier process has not been reaped yet.
+        if (this.running.has(q.id)) continue;
+        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id) };
+        // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
+        // readings, commands and the core's other short jobs.
+        const verdict = admit(adm, this.running.size, job);
+        if (verdict === "full") {
+          held.push(...queued.slice(queued.indexOf(q)));
+          return;
+        }
+        if (verdict === "wait") {
+          if (this.running.size >= adm.activeCap) held.push(q);
+          continue;
+        }
         const step = steps.get(q.step);
         if (!step) {
           failed.push({ id: q.id, error: "This step does not exist in this build." });
@@ -645,18 +796,24 @@ export class Runner {
           continue;
         }
         // Nothing of the step runs: it starts anyway, and takes a slot of the room.
-        if (claude && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
-        const spawned = await this.start(q, step, steps, cap, tick.logCursors.get(q.id), limits);
+        const gated = claude && roomGated(adm, job.task);
+        if (gated && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
+        // A step flagged `isolate`, and a job in two worker crashes, keep a process of their own.
+        const pooled = pooledStep(poolSteps, step.name) && !step.isolate && !this.pool?.quarantined(q.id);
+        const spawned = await this.start(q, step, steps, cap, tick.logCursors.get(q.id), limits, pooled);
         if (spawned) {
           // Written at once, beside the next starts: a runner that takes over stops what the process left running by its pid (recover).
           if (spawned.pid !== null) pids.push(setPids(this.db, [{ id: q.id, pid: spawned.pid }]).catch((e: unknown) => this.fault(`job ${q.id}: pid not stored`, e)));
           running.push({ id: q.id, step: step.name, state: "running", repo: q.repo, number: numberOfParams(q.params), params: q.params, items: null, requested_by: q.requested_by, resumes: q.resumes, cancel_requested_at: null, started_at: null, pid: spawned.pid });
-          if (claude) rooms.take(cls, calls);
+          if (gated) rooms.take(cls, calls);
+          admitted(adm, job);
         }
       }
     } finally {
       await Promise.all(pids);
       await failQueued(this.db, failed);
+      // In the finally: a pass that ends with the job processes full returns from inside the loop.
+      this.admissionIdle = admissionIdle(adm, this.running.size, held, new Map(live.map((j) => [j.id, j.requested_at])), Date.now());
     }
   }
 
@@ -668,7 +825,7 @@ export class Runner {
     const nowMs = Date.now();
     if (this.capacity && nowMs - this.capacity.at < CAPACITY_EVERY_MS) return this.capacity.c.max;
     try {
-      const c = await readJobCapacity(this.db, st, this.o.maxJobs, nowMs);
+      const c = await readJobCapacity(this.db, st, this.o.maxJobs, nowMs, this.pool?.reading());
       this.capacity = { at: nowMs, c };
       this.passed("job capacity");
       const value = JSON.stringify(c);
@@ -685,10 +842,12 @@ export class Runner {
     return this.capacity.c.max;
   }
 
-  /** The job's claim, then its process; null when another job holds the step or the claim failed. */
-  /** `limits`: the settings the job's deadlines follow, as the tick read them. */
-  private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined, limits: DeadlineLimits): Promise<{ pid: number | null } | null> {
+  /** The job's claim, then its process; null when another job holds the step, the claim failed or the pool has no room for it. */
+  /** `limits`: the settings the job's deadlines follow, as the tick read them; `pooled`: it runs in the worker pool. */
+  private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined, limits: DeadlineLimits, pooled: boolean): Promise<{ pid: number | null } | null> {
     const id = q.id, stepName = step.name;
+    const pool = pooled ? this.workerPool() : null;
+    if (pool && pool.room() <= 0) return null;
     const logPath = join(this.o.logs, `job-${id}.log`);
     const logCopy = JobLogCopy.open(id, logPath, cursor);
     const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, limits);
@@ -696,43 +855,79 @@ export class Runner {
     // One guarded statement: a command-line run cannot take the step in between.
     const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
     if (!claimed) return null;
-    const fd = openSync(logPath, "a");
-    let child: ChildProcess;
-    try {
-      child = spawn(process.execPath, [CLI, "runner", "exec", String(id)], {
-        detached: true,
-        stdio: ["ignore", fd, fd],
-        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin) },
-      });
-    } finally {
-      closeSync(fd);
-    }
-    // Registered before any await, so abandon() reaches every child that runs.
-    let spawnError: string | null = null;
-    child.on("error", (e) => (spawnError = e.message));
+    let ended = (_e: PoolEnd): void => {};
     const exited = new Promise<void>((resolve) => {
-      child.on("close", (code, signal) => {
-        void this.finish(id, code, signal, spawnError)
-          .catch((e) => {
-            this.unrecorded.set(id, { code, signal, spawnError });
-            this.o.log(`job ${id}: end not recorded: ${(e as Error).message}`);
+      ended = (e) => {
+        void rootSection("job-end", () => this.finish(id, e))
+          .catch((err) => {
+            this.unrecorded.set(id, e);
+            this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
           })
           // After the end is recorded (or not): resumeJob and the deadline notes append to the file first.
-          .then(() => copyLogs(this.db, [logCopy], true).catch((e: Error) => this.o.log(`job ${id}: log not stored: ${e.message}`)))
+          .then(() => copyLogs(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
           .finally(() => {
             this.running.delete(id);
             resolve();
           });
-      });
+      };
     });
-    this.running.set(id, { child, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
-    this.o.log(`job ${id}: started (pid ${child.pid})`);
-    return { pid: child.pid ?? null };
+    let proc: JobProc;
+    if (pool) {
+      const started = section("pool-start", () => pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName));
+      if (!started) {
+        // Claimed, but no worker took it (room() said there was): the job ends as one whose process did not start, and resumes.
+        ended({ code: null, signal: null, spawnError: "No worker of the runner's pool took the job.", graceful: true });
+        await exited;
+        return null;
+      }
+      proc = { pid: started.pid, pooled: true, term: () => pool.stop(id), kill: () => pool.kill(id) };
+    } else {
+      const child = section("spawn", () => this.spawnJob(id, logPath, deadlineMin));
+      // Registered before any await, so abandon() reaches every child that runs.
+      let spawnError: string | null = null;
+      child.on("error", (e) => (spawnError = e.message));
+      child.on("close", (code, signal) => ended({ code, signal, spawnError, graceful: false }));
+      proc = {
+        pid: child.pid, pooled: false,
+        // The job process alone: it lets its GitHub writes in flight finish, then stops its process group (src/runner/exec.ts).
+        term: () => { if (child.pid) try { process.kill(child.pid, "SIGTERM"); } catch { /* already gone */ } },
+        kill: () => { if (child.pid) killGroup(child.pid, "SIGKILL"); },
+      };
+    }
+    this.running.set(id, { proc, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
+    this.o.log(`job ${id}: started (${proc.pooled ? "worker pool, " : ""}pid ${proc.pid})`);
+    return { pid: proc.pid ?? null };
   }
 
-  private async finish(id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null): Promise<void> {
-    const r = await endJob(this.db, id, code, signal, spawnError, this.stopping);
-    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
+  /** A process of the job's own: `autocraft-server runner exec <id>`, its own process group, its output to the job's log. */
+  private spawnJob(id: number, logPath: string, deadlineMin: number): ChildProcess {
+    const fd = openSync(logPath, "a");
+    const viaRunner = forwardsListens(this.db);
+    let child: ChildProcess;
+    try {
+      child = spawn(process.execPath, [CLI, "runner", "exec", String(id)], {
+        detached: true,
+        stdio: viaRunner ? ["ignore", fd, fd, "ipc"] : ["ignore", fd, fd],
+        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin), ...(viaRunner ? { [LISTEN_VIA_ENV]: "parent" } : {}) },
+      });
+    } finally {
+      closeSync(fd);
+    }
+    niceChild(child, this.o.log);
+    if (viaRunner) forwardListens(this.db, child);
+    return child;
+  }
+
+  /** The worker pool (src/runner/pool.ts), started at its first pooled job. */
+  private workerPool(): WorkerPool {
+    this.pool ??= new WorkerPool({ db: this.db, dbTarget: this.o.dbTarget, logs: this.o.logs, killAfterMs: this.o.killAfterMs, forward: forwardsListens(this.db), log: this.o.log, ...(this.o.workers !== undefined && { size: this.o.workers }) });
+    return this.pool;
+  }
+
+  /** Records the end; a pooled job whose worker went away under it (`graceful`) resumes as after a runner stop. */
+  private async finish(id: number, e: PoolEnd): Promise<void> {
+    const r = await endJob(this.db, id, e.code, e.signal, e.spawnError, this.stopping || e.graceful);
+    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state === "waiting" ? "parked" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
   }
 
   /** True when it recorded one. */
@@ -740,7 +935,7 @@ export class Runner {
     let some = false;
     for (const [id, e] of [...this.unrecorded]) {
       try {
-        await this.finish(id, e.code, e.signal, e.spawnError);
+        await this.finish(id, e);
         this.unrecorded.delete(id);
         some = true;
       } catch (err) {
@@ -756,7 +951,8 @@ export class Runner {
    */
   abandon(): void {
     this.stopping = true;
-    for (const r of this.running.values()) if (r.child.pid) killGroup(r.child.pid, "SIGKILL");
+    for (const r of this.running.values()) if (r.proc.pid && !r.proc.pooled) killGroup(r.proc.pid, "SIGKILL");
+    this.pool?.abandon();
   }
 
   /** Resolves when every running job has ended. */
@@ -764,15 +960,22 @@ export class Runner {
     while (this.running.size) await Promise.all([...this.running.values()].map((r) => r.exited));
   }
 
-  /** Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume (endJob). */
+  /**
+   * Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume
+   * (endJob). The stop is marked meanwhile (noteStopping), so a runner that takes over before it ends resumes the jobs it left as
+   * after a stop.
+   */
   async stop(): Promise<void> {
     this.stopping = true;
+    const noted = noteStopping(this.db).then(() => true, (e: unknown) => (this.o.log(`runner: the stop is not marked: ${(e as Error).message}`), false));
     const cancels = exclusive(() => this.cancels());
     const timer = setInterval(() => void cancels.skip().catch((e) => this.o.log(`cancels: ${(e as Error).message}`)), 500);
     await cancels.run();
     await this.idle();
     clearInterval(timer);
+    await this.pool?.close();
     await this.recordEnds();
+    if (await noted && !this.unrecorded.size) await noteStopped(this.db).catch((e: unknown) => this.o.log(`runner: the stop's mark is not removed: ${(e as Error).message}`));
     await this.planThread.close();
   }
 

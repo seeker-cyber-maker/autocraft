@@ -1,5 +1,7 @@
 // The audit table: writers, the GitHub write log and typed readers (M06 control-b).
 import type { Expression, SqlBool } from "kysely";
+import { paceDomain } from "../../db/domains.ts";
+import { domainWrite } from "../../db/domain-write.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -9,12 +11,25 @@ import type { AuditFilter, AuditPageFilter, AuditRow, AuditWhere, Details, NewAu
 
 const AUDIT = "main.audit";
 
-/** The pacing budget of GitHub writes per identity and owner key (a user token is limited per account). */
-const PACE_PER_MINUTE = 60;
-const PACE_PER_HOUR = 400;
-/** Bulk actions (labels, status comments) may use this share of the budget. */
+/** The pacing budget of GitHub writes per identity and owner key (a user token is limited per account): GitHub's own limits on content-creating requests. */
+const PACE_PER_MINUTE = 80;
+const PACE_PER_HOUR = 500;
+/** Bulk actions (the PR status comments) may use this share of the budget. */
 const BULK_SHARE = 0.5;
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
+/**
+ * The audit actions that create new content on GitHub (a comment, review, issue, pull request, label or transferred issue), the
+ * only writes the budget paces and counts. Edits, assignments, label changes, closes, merges, check runs, pushes, branch deletes
+ * and CI run controls are neither held back nor counted.
+ */
+export const CONTENT_ACTIONS: ReadonlySet<string> = new Set([
+  "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment",
+  "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-reply", "core-close-comment", "core-ask-author",
+  "github-command-reply", "review-post",
+  "core-followup", "eval-issue", "postmerge-file", "act-open-issue", "premerge-followup", "discord-issue-open", "discord-issue-bot",
+  "batch-pr", "fixissue-pr", "implement-pr", "carry-pr", "red-main-pr",
+  "label-create", "act-transfer",
+]);
+export const BULK_ACTIONS: ReadonlySet<string> = new Set(["pr-status-comment"]);
 /** How long a key pauses after GitHub answered a write with its secondary rate limit. */
 export const SECONDARY_PAUSE_MS = 60_000;
 /** GitHub's answer when a write hit its secondary rate limit: it says nothing about the write, which may be made again after the pause. */
@@ -148,8 +163,9 @@ async function paceRows(db: Db, keys: readonly { identity: string; owner: string
 }
 
 /**
- * Inserts the `started` row after checking the pacing window under the writer lock; `pace: null` inserts without the check.
- * The caller sleeps for `wait` and retries. Call it outside a transaction: the row must commit before the GitHub call.
+ * Inserts the `started` row after checking the pacing window under the key's domain (paceDomain), which every write that
+ * reads and books the key's budget takes; `pace: null` inserts without the check. The caller sleeps for `wait` and retries.
+ * Call it outside a transaction: the row must commit before the GitHub call.
  */
 export async function beginWrite(db: Db, o: { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null }): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
   const q = queryDb(db);
@@ -158,7 +174,7 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
   const started = { ...o.details, state: "started" };
   if (!o.pace) return { id: await insert(started), paceOwner: null };
   const pace = o.pace;
-  return await db.write(async () => {
+  return await paceWrite(db, pace, async () => {
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [pace], now), pace.bulk, now);
     if (wait > 0) return { wait };
@@ -166,14 +182,17 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
   });
 }
 
+/** A write that reads and books one key's budget, under the key's domain (domainWrite: inside an open write it joins). */
+const paceWrite = <T>(db: Db, pace: { identity: string; owner: string }, fn: () => Promise<T>): Promise<T> => domainWrite(db, [paceDomain(pace)], "a GitHub write's budget", fn);
+
 /**
  * Records a paced write that leaves no audit row of its own (a check run's live output): checks the pacing window under the
- * writer lock, like beginWrite, and records the write in `write_pace`, where it counts toward the budget until the window has
+ * key's domain, like beginWrite, and records the write in `write_pace`, where it counts toward the budget until the window has
  * passed; older records are dropped. The caller sleeps for `wait` and retries.
  */
 export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }): Promise<{ ok: true } | { wait: number }> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  return await paceWrite(db, o.pace, async () => {
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [o.pace], now), o.pace.bulk, now);
     if (wait > 0) return { wait };
@@ -207,6 +226,19 @@ export async function loadPaceWaits(db: Db, keys: PaceKey[], now: number): Promi
     (by.get(k) ?? by.set(k, []).get(k)!).push(r);
   }
   for (const k of keys) out.set(`${k.action}\t${k.identity}\t${k.owner}`, paceWait(by.get(`${k.identity}\t${k.owner}`) ?? [], BULK_ACTIONS.has(k.action), now));
+  return out;
+}
+
+/** How many writes other than bulk ones each key may start now (paceRoom), keyed `identity\towner`. */
+export async function loadPaceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!keys.length) return out;
+  const by = new Map<string, Awaited<ReturnType<typeof paceRows>>>();
+  for (const r of await paceRows(db, keys, now)) {
+    const k = `${r.identity}\t${r.owner}`;
+    (by.get(k) ?? by.set(k, []).get(k)!).push(r);
+  }
+  for (const k of keys) out.set(`${k.identity}\t${k.owner}`, paceRoom(by.get(`${k.identity}\t${k.owner}`) ?? [], false, now).room);
   return out;
 }
 

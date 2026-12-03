@@ -3,17 +3,17 @@
 import { currentJob } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
 import { releaseLeases, takeLeases } from "../data/jobs/index.ts";
+import { scoped } from "./job-scope.ts";
 
-let skipped = 0;
-/** Items this process skipped because another job held their lease. */
-export const leaseSkips = (): number => skipped;
-const skippedKeys = new Set<string>();
-let ran = 0;
+/** The running job's skips and units (src/runner/job-scope.ts): each job of a worker process counts its own. */
+const counts = scoped(() => ({ skipped: 0, keys: new Set<string>(), ran: 0 }));
+/** Items the running job skipped because another job held their lease. */
+export const leaseSkips = (): number => counts().skipped;
 /**
- * The lease keys this process skipped, at most 500, and with any skip a UNITS_RAN key that counts the pool units that ran: the
+ * The lease keys the running job skipped, at most 500, and with any skip a UNITS_RAN key that counts the pool units that ran: the
  * planner parks a job for its takers only when every unit was a skip for want of a taker (src/runner/autopilot.ts).
  */
-export const leaseSkipKeys = (): string[] => [...skippedKeys, ...(ran ? [`${UNITS_RAN}${ran}`] : [])];
+export const leaseSkipKeys = (): string[] => { const c = counts(); return [...c.keys, ...(c.ran ? [`${UNITS_RAN}${c.ran}`] : [])]; };
 
 /** The prefix of the skip key of a call withdrawn for lack of a taker, or of a pool unit left unstarted for that reason: no lease; the planner's taker signature wakes the step. */
 export const NO_TAKER_SKIP = "no-taker:";
@@ -30,18 +30,19 @@ export function pacedUntil(keys: string | null): number {
     return Math.max(0, ...(JSON.parse(keys ?? "[]") as string[]).filter((k) => k.startsWith(PACED_SKIP)).map((k) => Number(k.slice(k.lastIndexOf("@") + 1)) || 0));
   } catch { return 0; }
 }
-/** The prefix of the key that counts the pool units this process ran to an end other than a skip for want of a taker: no lease. */
+/** The prefix of the key that counts the pool units the job ran to an end other than a skip for want of a taker: no lease. */
 export const UNITS_RAN = "units-ran:";
 
 /** Counts a pool unit that ran and ended other than by a skip for want of a taker (it may have written nothing, e.g. builds still running). */
 export function unitRan(): void {
-  ran++;
+  counts().ran++;
 }
 
 /** Counts an item left for a later job (like a held lease) so the planner retries it, and logs why. `label`: the item as the log names it (default the key). */
 export function skipItem(key: string, log: (line: string) => void, why: string, label: string = key): void {
-  skipped++;
-  if (skippedKeys.size < 500) skippedKeys.add(key);
+  const c = counts();
+  c.skipped++;
+  if (c.keys.size < 500) c.keys.add(key);
   log(`  ${label}: skipped: ${why}`);
 }
 

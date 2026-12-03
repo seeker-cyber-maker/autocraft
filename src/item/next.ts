@@ -1,8 +1,8 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
-  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -339,6 +339,21 @@ export function nextPr(f: PrFacts): Next {
   const forkUnrun = resolved && f.github.fork && !ci.build && ci.total === 0 && (ci.state === "pending" || ci.state === "unreported");
   const own = forkUnrun ? null : ownCi(f, ownSide);
   if (own) return own;
+  // 18c. The PR's car failed with no culprit in its log, and the train asked its triage on this PR (MergeFacts.carFix): a ci-fix of
+  // the car's tip that judges the failure, and whose clear fix is kept on AutoCraft's side for this head onto the commit before its
+  // merge in the car, which the rebuilt car merges in its place. Nothing is pushed to the branch, so the approval and the accepted
+  // head stay. Once a ci-fix of the car was started, the PR waits in the merge queue again and the train acts on its verdict.
+  const carFix = f.merge.carFix;
+  if (carFix && f.merge.batch?.id === carFix.car) {
+    const held = reviewHold(f);
+    if (held) return held;
+    const checks = [...new Set(carFix.failing.flatMap((t) => (t.check ? [t.check] : [])))];
+    const trigger: TaskTrigger = {
+      failingChecks: checks, failingTests: carFix.failing.map((t) => t.id), ciAt: carFix.tip,
+      carFix: { car: carFix.car, tip: carFix.tip, base: carFix.base, ...(carFix.prs ? { prs: carFix.prs } : {}) },
+    };
+    return start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} failed with no pull request named in its log: a model triages the failure on the car`);
+  }
   // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
   // to fix, with its merge approval kept. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's
   // yes on its failed-twice question, sets the ejection aside (reduce.ts); and after a ci-fix, the default branch moved past the
@@ -382,7 +397,7 @@ export function nextPr(f: PrFacts): Next {
   }
   if (f.merge.humanRule) {
     // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).
-    const again: Command[] = f.merge.humanRule === "human-review" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
+    const again: Command[] = f.merge.humanRule === "human-review" || f.merge.humanRule === "repin-failed" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
     return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), again), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
   }
   const paused = f.paused.merge;
@@ -650,7 +665,7 @@ function layersOf(kind: TaskKind): InfraLayer[] {
 export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness" {
   const f = facts;
   const id = "id" in task ? task.id : task.taskId;
-  const key = triesKey({ kind: task.kind, id });
+  const key = triesKey({ kind: task.kind, id, trigger: task.trigger });
   const tries: Tries | undefined = key ? f.tries[key] : undefined;
   // paused: the switches and the surge breaker pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
@@ -754,7 +769,7 @@ export function mergeHold(facts: PrFacts): Wait {
   // The car did not land for AutoCraft's own check and is tried again at a time: the wait names it.
   const r = f.merge.refused;
   const held = r?.batch === batch.id && r.retryAt && f.now < r.retryAt ? { held: r.reason, until: r.retryAt } : {};
-  const car = place?.in === "car" && place.car === batch.id ? { car: { index: place.index, of: place.of, minutesLeft: place.minutesLeft } } : {};
+  const car = place?.in === "car" && place.car === batch.id ? { car: { index: place.index, of: place.of, minutesLeft: place.minutesLeft, ...(batch.pr ? { pr: batch.pr } : {}) } } : {};
   return {
     kind: "ci", ref, since: since(f, "ci", ref),
     detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch.id, ...held, ...(batch.rerun ? { reruns: 1 } : {}), ...car },
@@ -792,6 +807,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
         // Until a link of the chain is gone (a push, an ignore, an item of it merged, closed or parked), or another PR of it asks.
         case "dependency-cycle": return !!f.links?.cycle?.asks;
+        // Until a push repins it, an ignore drops it, or the commit reaches the default branch.
+        case "pin-off-default": return (f.links?.offDefault ?? []).some((p) => `${p.upstream}@${p.commit}` === c.detail);
         // Until a later review, which reads the files again (next() asks once more when it too left some unread).
         case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
@@ -811,6 +828,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
+        // Until a yes (reduce.ts answer) or a new head.
+        case "repin-failed": return f.merge.humanRule === "repin-failed";
         // A new head withdraws it (the check above).
         case "protected-file": return true;
         // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
@@ -847,7 +866,13 @@ function otherName(f: Facts, k: ItemKey): string {
  * their links; an open item is waited on until it merges or closes; a merged PR the current head pins a commit or branch of
  * is repinned to its merge commit by an autorepin (design 7.1), once per upstream: after it, the head no longer pins that PR
  * (the link goes at the next read), or the pin stays as it is and the normal flow goes on. An item the mirror does not have
- * holds nothing. Null when nothing applies.
+ * holds nothing. Then every pin the head changes on a tracked repo must be on one of that repo's integration branches (its
+ * default branch, or a branch its pull requests merge into; LinkFacts.offDefault) before the PR goes to the merge queue: a pin
+ * whose commit a pull request holding it left behind by merging with a squash or rebase is repinned to that merge commit by
+ * the same autorepin, once; a pin still off after an autorepin, or after the default branch moved OFF_DEFAULT_MOVES times, asks
+ * the maintainers (only a person can say which commit to pin); any other waits for the commit to reach an integration branch,
+ * which the sync checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS, or for GitHub's answer, which the
+ * sync asks again on the infra retry series (no answer through it is held as off). Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   const links = f.links?.waitsOn ?? [];
@@ -889,8 +914,70 @@ function linkNext(f: PrFacts): Next | null {
     };
     return startSpec(f, spec, `${itemId(repin.item)} merged: repin to its merge commit`);
   }
+  const off = f.links?.offDefault ?? [];
+  // A pin whose commit a squash or rebase merge left off every integration branch is repinned to that merge's commit, once.
+  const squashed = off.find((p) => p.check === "off" && p.merged && !p.repinRan);
+  if (squashed) {
+    const up: ItemKey = { repo: squashed.upstream, number: squashed.merged!.number };
+    const spec: TaskSpec = {
+      item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: autoRepinText(up),
+      trigger: { ...AUTOREPIN_TRIGGER, upstream: up }, requestedBy: null, headAtStart: f.github.head,
+    };
+    return startSpec(f, spec, `${otherName(f, up)} merged without ${short(squashed.commit)}: repin to its merge commit ${short(squashed.merged!.commit)}`);
+  }
+  // The merged upstream PR whose repin ran on this pin: its link names the pin's commit, or the branch the pin follows; or the
+  // squash-merged PR that holds the commit.
+  const repinned = (p: OffDefaultPin): ItemKey | undefined =>
+    links.find((l) => l.source === "manifest" && l.atHead && l.state === "merged" && l.repinRan && l.item.repo === p.upstream && l.pin !== null && (l.pin === p.commit || p.refs.includes(l.pin)))?.item
+    ?? (p.merged && p.repinRan ? { repo: p.upstream, number: p.merged.number } : undefined);
+  const held = off.filter((p) => p.check !== "checking");
+  const stuck = held.find(repinned);
+  if (stuck) {
+    const name = pinRepoName(f, stuck.upstream);
+    const where = pinPlaces(f, stuck);
+    return pinAsk(f, stuck, `This PR pins ${name} at ${short(stuck.commit)}, which is not on ${where}, and the repin after ${otherName(f, repinned(stuck)!)} merged left it as it was. Repin it to a commit on the default branch, or say how to go on.`, `${short(stuck.commit)} of ${name} is still not on ${where} after the repin`);
+  }
+  const stale = held.find((p) => p.check === "off" && p.moves >= OFF_DEFAULT_MOVES);
+  if (stale) {
+    const name = pinRepoName(f, stale.upstream);
+    const where = pinPlaces(f, stale);
+    return pinAsk(f, stale, `This PR pins ${name} at ${short(stale.commit)}, which is not on ${where}, and the default branch has moved ${stale.moves} times without it. Repin it to a commit on the default branch, or say how to go on.`, `${short(stale.commit)} of ${name} is still not on ${where} after ${stale.moves} moves of the default branch`);
+  }
+  const waits = held[0] ?? off[0];
+  if (waits) {
+    const name = pinRepoName(f, waits.upstream);
+    const pin = { repo: waits.upstream, commit: waits.commit };
+    const hidden = f.links?.hidden?.includes(waits.upstream) ? { hidden: true as const } : {};
+    if (waits.check === "checking") {
+      return githubWait(f, { what: "dep-check", pin, ...hidden, reason: `Checking whether ${short(waits.commit)} is on ${name}'s default branch` }, `GitHub has not said yet whether ${short(waits.commit)} of ${name} is on its default branch`);
+    }
+    const unchecked = waits.check === "failed" ? { unchecked: true as const } : {};
+    const branches = !hidden.hidden && waits.branches?.length ? { branches: waits.branches } : {};
+    const where = pinPlaces(f, waits, name);
+    const reason = waits.check === "failed" ? `Whether ${short(waits.commit)} is on ${where} could not be checked` : `${short(waits.commit)} is not on ${where} yet`;
+    return githubWait(f, { what: "dep-default", pin, ...hidden, ...unchecked, ...branches, reason }, `The head pins ${short(waits.commit)} of ${name}, which is not known to be on ${where}`);
+  }
   return null;
 }
+
+/** The maintainers' question on a pin that stays off its repo's default branch (rule `pin-off-default`). */
+function pinAsk(f: PrFacts, p: OffDefaultPin, text: string, why: string): Next {
+  const target = `${p.upstream}@${p.commit}`;
+  const ask = linkAsk(f, "pin-off-default", text, [{ word: "ask-author" }], target);
+  return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Go on with the pin as it is", commands: [{ word: "ignore", target }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why };
+}
+
+/**
+ * The integration branches a pin is not on, as its texts name them: "<repo>'s default branch or <branch>" (`owner`) or "its
+ * default branch or <branch>"; a hidden repo's branches are not named.
+ */
+function pinPlaces(f: PrFacts, p: OffDefaultPin, owner?: string): string {
+  const others = !f.links?.hidden?.includes(p.upstream) && p.branches?.length ? ` or ${p.branches.join(", ")}` : "";
+  return `${owner ? `${owner}'s` : "its"} default branch${others}`;
+}
+
+/** A tracked repo as a question or wait names it: "a private repository" outside it when it is not public (LinkFacts.hidden). */
+const pinRepoName = (f: PrFacts, repo: string): string => (f.links?.hidden?.includes(repo) ? "a private repository" : repo);
 
 /** A decision about the PR's dependency links (design 5.2), re-checked by its rule. */
 function linkAsk(f: PrFacts, rule: LinkRule, text: string, recommendation: Command[], detail: string): Ask {
@@ -921,7 +1008,7 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null;
+    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
     case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
@@ -1102,6 +1189,10 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
 }
 
 function humanRuleText(rule: CannotRule, reason: string | undefined): string {
+  if (rule === "repin-failed") {
+    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The merge train could not repin this PR's dependency pins with the rest of its car";
+    return `${what}. That repin failed twice, so the PR left its car. Repin the PR yourself, or a yes tries again.`;
+  }
   // `human-review` is any refusal only a person can clear; the review wording only where the reason is a required review.
   if (rule === "human-review" && (!reason || /\breview/i.test(reason))) return "The repo requires a review by a person. Review it on GitHub; AutoCraft merges when it is approved.";
   return `GitHub refuses the merge for a rule only a person can satisfy${reason ? `: ${reason}` : ""}.`;
@@ -1118,9 +1209,10 @@ function workTries(t: Tries | undefined): number {
  */
 function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskTrigger, why: string): Next {
   const head = headOf(f);
-  const key = triesKey({ kind });
+  const key = triesKey({ kind, trigger });
   const t = key ? f.tries[key] : undefined;
-  if (t && workTries(t) >= WORK_TRIES_MAX) {
+  // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts).
+  if (t && key !== "ci-fix:car" && workTries(t) >= WORK_TRIES_MAX) {
     const own = (t.own ?? 0) >= workTries(t);
     return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0, undefined, own), why: `${why}; two tries failed at this head` };
   }

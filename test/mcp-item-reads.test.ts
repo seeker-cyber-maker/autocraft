@@ -170,3 +170,24 @@ test("read_item queues no second read when the one it queued ends without a copy
   assert.match(r.text, /finished without a copy/);
   assert.deepEqual(await requests(), []);
 });
+
+test("get_item on an item AutoCraft has not read yet reads it from GitHub first and shows it", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // The runner's drain: once the read is queued, it writes the new issue, its read and the row the mirror write's events make.
+  const drain = (async () => {
+    while (!(await requests()).length) await new Promise((r) => setTimeout(r, 50));
+    const at = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    await db.write(async () => {
+      await db.run(db.k.insertInto("main.items").values(itemRow("photocraft", 7, { kind: "issue", author: "alice", updated_at: at, title: "Opened a moment ago" }) as never));
+      await db.run(db.k.insertInto("main.item_reads").values({ repo: "photocraft", number: 7, synced_at: at }));
+      await db.run(db.k.deleteFrom("main.sync_requests"));
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    await db.run(db.k.insertInto("main.item_state").values({ repo: "photocraft", number: 7, kind: "issue", state: "idle", updated_at: at } as never));
+  })();
+  const r = await call("get_item", { item: "photocraft#7" });
+  await drain;
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /photocraft#7/);
+  assert.deepEqual(await requests(), []);
+});

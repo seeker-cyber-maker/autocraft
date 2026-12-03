@@ -21,10 +21,10 @@ const stateOf = (s: string): ItemState => (s === "merged" || s === "closed" ? s 
 /** hh:mm today, the date before it on other days. */
 const at = (iso: string, now: number) => (day(iso) === day(new Date(now).toISOString()) ? clock(iso) : `${day(iso)} ${clock(iso)}`);
 
-const PHASE_TONE: Record<QueueCarShape["phase"], Tone> = { building: "neutral", running: "accent", green: "ok", failed: "bad", culprit: "bad" };
+const PHASE_TONE: Record<QueueCarShape["phase"], Tone> = { building: "neutral", running: "accent", green: "ok", failed: "bad", culprit: "bad", fixing: "bad" };
 /** The rail from a stop's dot down to the next stop's; the last stop has none. */
 const RAIL = "before:absolute before:left-[5px] before:top-2 before:-bottom-1 before:w-0.5 before:bg-line-strong last:before:hidden";
-const DOT: Record<QueueCarShape["phase"], string> = { building: "border-ink/40 bg-panel", running: "border-accent-ink bg-accent", green: "border-ok bg-ok", failed: "border-bad bg-bad", culprit: "border-bad bg-bad" };
+const DOT: Record<QueueCarShape["phase"], string> = { building: "border-ink/40 bg-panel", running: "border-accent-ink bg-accent", green: "border-ok bg-ok", failed: "border-bad bg-bad", culprit: "border-bad bg-bad", fixing: "border-bad bg-bad" };
 
 function phaseText(c: QueueCarShape, now: number): string {
   switch (c.phase) {
@@ -32,6 +32,7 @@ function phaseText(c: QueueCarShape, now: number): string {
     case "green": return t("Green, landing");
     case "failed": return c.failedJob ? t("Failed in {job}", { job: c.failedJob }) : t("Failed");
     case "culprit": return c.failedJob ? t("Failed in {job}, finding the culprit", { job: c.failedJob }) : t("Failed, finding the culprit");
+    case "fixing": return c.failedJob ? t("Failed in {job}, model triage running", { job: c.failedJob }) : t("Failed, model triage running");
     case "running": {
       const left = c.ciEndsAt ? Math.ceil((Date.parse(c.ciEndsAt) - now) / 60_000 / MINUTES_STEP) * MINUTES_STEP : null;
       return left !== null && left > 0 ? t("CI running, about {n} min left", { n: left }) : t("CI running");
@@ -45,7 +46,8 @@ function waitText(w: QueueWaitShape, running: number): string {
     case "quiet":
     case "hold": return w.until ? t("Waiting for company, starts by {time}", { time: clock(w.until) }) : t("Waiting for company");
     case "pace": return w.until ? t("Next car starts at {time}", { time: clock(w.until) }) : t("Next car starts soon");
-    case "value": return t("Waiting for the cars ahead");
+    case "value":
+    case "repin": return t("Waiting for the cars ahead");
     case "slots": return running === 1 ? t("1 car running") : t("{n} cars running", { n: running });
   }
 }
@@ -67,8 +69,8 @@ function Car({ c, repo, byNumber, now }: { c: QueueCarShape; repo: string; byNum
       <span aria-hidden className={cn("absolute left-0 top-1 size-3 rounded-full border-2", DOT[c.phase])} />
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
         <span className="font-semibold">{t("Car {n}", { n: c.index })}</span>
+        {c.pr !== null && c.prUrl && <TextLink href={c.prUrl} className="code text-xs" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>(#{c.pr})</TextLink>}
         <Badge tone={PHASE_TONE[c.phase]}>{phaseText(c, now)}</Badge>
-        {c.pr !== null && c.prUrl && <TextLink href={c.prUrl} className="code text-xs" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>PR #{c.pr}</TextLink>}
       </div>
       <CarDetail c={c} now={now} />
       {c.members.length > 0 && <ul aria-label={t("PRs in car {n}", { n: c.index })} className="mt-1">{c.members.map((n) => <Member key={n} e={byNumber.get(n)} number={n} repo={repo} />)}</ul>}

@@ -1,5 +1,6 @@
 // Pod phase times (`pod_phases`): one row per pod and phase, written once (src/build/pod-phases.ts).
 import type { Db } from "../../db/index.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 
@@ -11,9 +12,11 @@ export type PodPhaseRow = { pod: string; pod_created_at: string; phase: string; 
 export async function savePodPhases(db: Db, rows: readonly PodPhaseRow[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches([...rows])) await q.run(q.k.insertInto("main.pod_phases").values(part).onConflict((oc) => oc.columns(["pod", "pod_created_at", "phase"]).doNothing()));
-  });
+  // Inserts that keep a stored phase: a row write.
+  const parts = kx.batches([...rows]);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) await q.run(q.k.insertInto("main.pod_phases").values(part).onConflict((oc) => oc.columns(["pod", "pod_created_at", "phase"]).doNothing()));
+  }));
 }
 
 /** The phases of the pods of `kind` that belong to `refIds`, oldest first. 1 statement per chunk of ids. */

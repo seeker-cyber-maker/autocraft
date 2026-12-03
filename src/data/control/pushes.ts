@@ -22,6 +22,12 @@ export async function landOwnPush(db: Db, p: Pick<NewOwnPush, "repo" | "number" 
   await q.run(q.k.updateTable("main.own_pushes").set({ landed_at: at }).where("repo", "=", p.repo).where("number", "=", p.number).where("to_oid", "=", p.to).where("landed_at", "is", null));
 }
 
+/** Whether AutoCraft's push of `to` to `repo#number` is recorded as done. 1 statement. */
+export async function ownPushLanded(db: Db, p: { repo: string; number: number; to: string }): Promise<boolean> {
+  const q = queryDb(db);
+  return !!await q.get(q.k.selectFrom("main.own_pushes").select("to_oid").where("repo", "=", p.repo).where("number", "=", p.number).where("to_oid", "=", p.to).where("landed_at", "is not", null));
+}
+
 /** The recorded pushes of each PR, landed or not. */
 export async function loadMadePushes(db: Db, keys: KeySource): Promise<Map<RefKey, MadePush[]>> {
   const out = new Map<RefKey, MadePush[]>();

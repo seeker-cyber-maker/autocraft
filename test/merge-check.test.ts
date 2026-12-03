@@ -58,7 +58,7 @@ test("a queued item's check is in progress at its head, and an item put on hold 
   assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
   await sendDue();
   assert.equal(calls[1]?.body?.status, "in_progress");
-  assert.match(String((calls[1]?.body as { output?: { title?: string } } | undefined)?.output?.title), /Car 1 of 2 in the merge train: about 15 minutes of CI left/);
+  assert.match(String((calls[1]?.body as { output?: { title?: string } } | undefined)?.output?.title), /Car 1 in the merge train: about 15 minutes of CI left/);
 
   await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
     merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 1`).run(T1);

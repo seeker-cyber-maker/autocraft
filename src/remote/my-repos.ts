@@ -42,12 +42,9 @@ export async function setUserRepos(db: Db, login: string, repos: string[]): Prom
 }
 
 /**
- * The repos a claim may take calls from: the user's picks narrowed by the helper's own list, never widened by it. Null when
- * neither limits it. A call that names no repo is not limited by this (the claim checks only the repos a call names).
+ * The repos a Task Runner may take calls from: its user's picks, null when they picked none (every repo). A call that names no
+ * repo is not limited by this (the claim checks only the repos a call names).
  */
-export function claimReposOf(picks: readonly string[], helperRepos: readonly string[] | undefined): Set<string> | null {
-  if (!picks.length) return helperRepos ? new Set(helperRepos) : null;
-  if (!helperRepos) return new Set(picks);
-  const own = new Set(helperRepos);
-  return new Set(picks.filter((r) => own.has(r)));
+export function claimReposOf(picks: readonly string[]): Set<string> | null {
+  return picks.length ? new Set(picks) : null;
 }

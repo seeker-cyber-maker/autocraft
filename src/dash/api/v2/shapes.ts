@@ -229,7 +229,7 @@ export type QueueEntryShape = ItemFacts & {
  * CI is expected to end; null before its CI started.
  */
 export type QueueCarShape = {
-  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit";
+  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit" | "fixing";
   pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; failedJob: string | null;
   /** When the car was made, and when its CI started (null before). */
   openedAt: string; ciStartedAt: string | null;
@@ -254,7 +254,7 @@ export type QueueCheckShape = {
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
  * the running cars does not pay yet), `slots` (every CI run in use).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */
@@ -320,11 +320,12 @@ export type HeadlineResponse = {
 
 /** Calls, tokens and reported spend in USD of a group of model calls; `unpriced` counts the calls that reported no cost. */
 export type SpendTotals = { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; usd: number; unpriced: number };
-/** One UTC day's spend, with each model's share (models with spend only, most first). */
-export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[] };
+/** One UTC day's spend, with each model's and each step's share (those with spend only, most first). */
+export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[]; steps: { step: string; usd: number }[] };
 /**
  * `GET /api/v2/stats/cost?days=7|30|90`, operators and maintainers: the model calls that ended since `from` (the start of the UTC day
- * `days - 1` days ago) over the repos the reader sees, per day, model, step and repo, most spend first. `repo` is null for calls without items.
+ * `days - 1` days ago) over the repos the reader sees, per day (split by model and by step), model, step and repo, most spend first.
+ * `repo` is null for calls without items.
  */
 export type CostResponse = {
   now: string; days: number; from: string; total: SpendTotals; perDay: SpendDay[];

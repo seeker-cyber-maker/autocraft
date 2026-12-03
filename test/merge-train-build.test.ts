@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { addResolution } from "../src/data/landing/index.ts";
-import { exec } from "../src/github/git.ts";
+import { exec, Git } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
+import { advanceRepin, repinHook, type RepinEnv } from "../src/merge/train/repin.ts";
 import { resolutionLookup } from "../src/merge/train/resolve.ts";
 import { AT, both } from "./data/app-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -83,4 +84,88 @@ both("a resolution made onto a car's clean tip is reused when the car is built o
   const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: lookup, layers: [[{ number: 1, head: a1 }, { number: 4, head: d1 }, { number: 2, head: b1 }]] });
   assert.deepEqual(built.cars.map((c) => c.merged.map((m) => [m.number, m.resolved])), [[[1, false], [4, false], [2, true]]]);
   assert.deepEqual(built.unresolved, [], "no new resolution is asked for");
+});
+
+both("a car whose PRs pin one upstream at different commits is repinned once, to the oldest default-branch commit holding them all", async ({ db }) => {
+  const { git, commit, isAncestor, file } = await repo();
+  // The upstream's default branch: u1 then u2 then u3, one line.
+  const up = new Git(exec, mkdtempSync(join(SCRATCH, "train-upstream-")), "libs");
+  await up.init();
+  let u = "";
+  const ups: string[] = [];
+  for (let i = 1; i <= 3; i++) {
+    const t = await up.withFiles(u ? await up.must(["rev-parse", `${u}^{tree}`]).then((x) => x.trim()) : "4b825dc642cb6eb9a060e54bf8d69288fbee4904", [{ path: "lib.rs", mode: "100644", content: `// ${i}\n` }], join(up.dir, `index-${i}`));
+    const date = `${1_700_000_000 + i} +0000`;
+    u = (await up.must(["commit-tree", t, ...(u ? ["-p", u] : []), "-m", `u${i}`], { env: { ...ENV, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
+    ups.push(u);
+  }
+  const [u1, u2, u3] = ups as [string, string, string];
+  const manifest = (rev: string, extra = "") => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n${extra}`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "libs",\n]\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1), "src/main.rs": "fn main() {}\n" });
+  const a = await commit([main], { "Cargo.toml": manifest(u2), "Cargo.lock": lock(u2) });
+  // #2 pins the newest commit and adds a dependency: its pin conflicts with #1's, the rest of its manifest change stays.
+  const b = await commit([main], { "Cargo.toml": manifest(u3, "serde = \"1\"\n"), "Cargo.lock": lock(u3), "src/b.rs": "\n" });
+
+  const queued: { steps: unknown[]; patch: string }[] = [];
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: {
+      queue: async (i) => { queued.push({ steps: i.steps, patch: i.patch }); return 41; },
+      read: async () => ({ state: "passed", locks: new Map([["Cargo.lock", lock(u3)]]) }),
+      cancel: async () => {},
+    },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  const car = built.cars[0]!;
+  assert.deepEqual(car.merged.map((m) => m.number), [1, 2], "the pin conflict does not keep #2 out of the car");
+  assert.ok(car.held, "the car waits for its lockfile before its CI starts");
+  assert.equal(queued.length, 1, "one lockfile rebuild for the car");
+  assert.match(queued[0]!.patch, new RegExp(`rev = "${u3}"`), "the rebuild runs on the car's tree with the pin set");
+
+  const done = await advanceRepin(env, car.tip);
+  assert.equal(done.kind, "done");
+  const tip = (done as { tip: string }).tip;
+  assert.equal((await git.must(["rev-list", "--parents", "-n", "1", tip])).trim(), `${tip} ${car.tip}`, "one repin commit on the car tip");
+  assert.equal(await file(tip, "Cargo.toml"), manifest(u3, "serde = \"1\"\n"), "pinned once at the highest needed commit, #2's other change kept");
+  assert.equal(await file(tip, "Cargo.lock"), lock(u3));
+  for (const c of [a, b]) assert.ok(await isAncestor(c, tip), "contributors' commits stay in");
+});
+
+both("an upstream whose history cannot be read leaves its pins a plain git merge and does not stop the car build", async ({ db }) => {
+  const { git, commit } = await repo();
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const [u1, u2, u3] = ["1", "2", "3"].map((c) => c.repeat(40)) as [string, string, string];
+  const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1) });
+  const a = await commit([main], { "Cargo.toml": manifest(u2), "Cargo.lock": lock(u2) });
+  const b = await commit([main], { "Cargo.toml": manifest(u3), "Cargo.lock": lock(u3) });
+  const queued: unknown[] = [];
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => null },
+    jobs: { queue: async (i) => { queued.push(i); return 41; }, read: async () => ({ state: "running", queuedAt: AT }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  assert.equal(queued.length, 0, "no lockfile rebuild for an upstream that cannot be read");
+  assert.ok(built.cars.length > 0, "the car is built");
+  assert.ok(!built.cars.some((c) => c.held), "the car does not wait for a repin");
+});
+
+both("a merge commit names who queued the PR as its author, with AutoCraft committing it as co-author", async ({ db }) => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "a\n" });
+  const b1 = await commit([main], { "b.txt": "b\n" });
+  const c1 = await commit([main], { "c.txt": "c\n" });
+  const d1 = await commit([main], { "d.txt": "d\n" });
+  const ann = { name: "ann", email: "7+ann@users.noreply.github.com" };
+  // ann queued #3 at another head than the one the car builds.
+  const authors = new Map([[1, { head: b1, ...ann }], [3, { head: main, ...ann }]]);
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, authors, resolution: resolutionLookup(db, "app", git), layers: [[{ number: 1, head: b1 }, { number: 2, head: c1 }, { number: 3, head: d1 }]] });
+  const [queued, ruled, stale] = built.cars[0]!.merged.map((m) => m.commit);
+  const show = async (sha: string) => (await git.must(["show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%(trailers:key=Co-authored-by,valueonly)", sha])).trim().split("\n");
+  assert.deepEqual(await show(queued!), ["ann <7+ann@users.noreply.github.com>", "AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"]);
+  assert.deepEqual(await show(ruled!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "a PR with no queuer stays AutoCraft's alone");
+  assert.deepEqual(await show(stale!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "nor does a head the queuer did not queue");
 });

@@ -12,7 +12,7 @@ import { addInbox } from "../src/data/item/inbox.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { sweep } from "../src/item/sweep.ts";
+import { sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
@@ -219,6 +219,64 @@ test("a PR text the mirror sees saying it depends on another tracked repo's PR l
     const asked = (await q.all(q.k.selectFrom("main.questions").select(["kind", "inbox"]).where("repo", "=", "lib").where("number", "=", 7)))[0];
     assert.equal(asked?.kind, "recommendation");
     assert.deepEqual(JSON.parse(asked!.inbox), ["maint"], "in the inbox of the dependant's starter, who may answer it");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a sweep a restart interrupted goes on after the last item it saved, and its report counts the earlier run", async () => {
+  const items = Array.from({ length: 60 }, (_, i) => key(i + 1));
+  const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
+  const rerun: number[] = [];
+  let stopAt = 40;
+  const deps: Partial<SweepDeps> = {
+    liftMergeBreakers: async () => [], rowsOffMirror: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
+    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    loadItemRow: async (_db, item) => row(item),
+    loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
+    liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
+    recheckItem: async (_db, item) => {
+      if (item.number === stopAt) throw new Error("runner stopped");
+      rerun.push(item.number);
+      const missed = item.number === 3;
+      return { after: missed ? "idle" : "asking", next: missed ? { type: "done", state: "idle" } : { type: "ask" } } as never;
+    },
+  };
+  const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
+  let saved: SweepCursor | null = null;
+  await assert.rejects(sweep(db, at(10), deps, { save: async (c) => { saved = structuredClone(c); } }));
+  assert.ok(saved, "the interrupted run saved how far it got");
+  const from = saved as SweepCursor;
+  stopAt = 0;
+  rerun.length = 0;
+  const r = await sweep(db, at(12), deps, { from, save: async () => {} });
+  assert.ok(rerun.every((n) => n > from.after.number), "nothing before the cursor runs again");
+  assert.deepEqual([...new Set([...Array.from({ length: from.after.number }, (_, i) => i + 1), ...rerun])].length, items.length, "every item is re-run");
+  assert.equal(r.checked, items.length, "the report counts the earlier run's re-runs");
+  assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
+});
+
+test("a PR the mirror sees for the first time links the open PRs whose text already named it, by number and link, and not a longer number", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} }, 2: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    await q.run(q.k.insertInto("main.tracked_repos").values({ name: "lib", added_by: "op", added_at: START, pipeline: 1 }));
+    await q.run(q.k.insertInto("main.repos").values({ name: "lib", owner: TEST_OWNER, default_branch: "main", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER })));
+    await reloadRepoOwners(db);
+    await q.run(q.k.updateTable("main.items").set({ body: `Depends on https://github.com/${TEST_OWNER}/lib/pull/7 for the renderer.` }).where("repo", "=", "app").where("number", "=", 1));
+    await q.run(q.k.updateTable("main.items").set({ body: "Depends on lib#70." }).where("repo", "=", "app").where("number", "=", 2));
+    await q.run(q.k.insertInto("main.items").values({ repo: "lib", number: 7, kind: "pr", state: "OPEN", title: "PR 7", author: "someone", head_oid: "c".repeat(40), head_ref: "b7", head_repo: `${TEST_OWNER}/lib`, base_ref: "main", created_at: START, updated_at: START }));
+    await ensureItemRow(db, { repo: "lib", number: 7 }, "pr", START);
+
+    const { relinkNamers } = await import("../src/deps/links.ts");
+    await db.write(() => relinkNamers(db, [{ repo: "lib", number: 7 }], at(1)));
+    const { loadLinks } = await import("../src/data/deps/index.ts");
+    const from = (await loadLinks(db, [key(1), key(2)])).from;
+    assert.deepEqual(from.get("app#1")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}`), ["lib#7:body"]);
+    assert.equal(from.get("app#2")?.length ?? 0, 0, "lib#70 does not name lib#7");
   } finally {
     await t.close();
   }

@@ -184,6 +184,8 @@ export interface Api {
     setScopes(id: number, scopes: LoginScopes): Promise<unknown>;
     /** Renames one of the user's runners (operators: anyone's); 1 to 64 characters. */
     rename(id: number, label: string): Promise<unknown>;
+    /** Sets one of the user's runners' Max calls at once (1 to 64). */
+    setMaxCalls(id: number, maxCalls: number): Promise<unknown>;
   };
   /** Operator only. */
   access: {

@@ -5,6 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { STATUS_EVERY_S } from "../../remote/protocol.ts";
 import { scaled } from "../../remote/time-scale.ts";
+import { DEFAULT_MAX_CALLS, MAX_CALLS_MAX } from "./calls-shared.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
 import type { HelperInfo, HelperStatus, LowerLogin, Machine, Readiness, Reserve, RunnerRow, Role, Tier } from "./types.ts";
 
@@ -25,10 +26,16 @@ export function runnerCredentials(db: Db, nowMs: number, liveOnly = true) {
   return q.k.selectFrom("main.mcp_tokens as t").leftJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
     .select(["t.id", "t.login", "a.role", "t.label", "t.created_at", "t.expires_at", "t.can_agent", "t.can_answer", "t.last_used_at", "t.machine as token_machine",
       "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.reported_at", "h.slots", "h.busy",
-      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.idle_repos", "h.login_renews_at", "h.interactive_lane"])
+      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls"])
     .where("t.kind", "=", "runner").$if(liveOnly, (s) => s.where("t.expires_at", ">", new Date(nowMs).toISOString()));
 }
 type Credential = Awaited<ReturnType<ReturnType<typeof runnerCredentials>["execute"]>>[number];
+
+/** A stored Max calls at once: DEFAULT_MAX_CALLS when unset or out of range. */
+export const maxCallsOf = (v: number | string | null | undefined): number => {
+  const n = Number(v);
+  return v !== null && v !== undefined && Number.isInteger(n) && n >= 1 && n <= MAX_CALLS_MAX ? n : DEFAULT_MAX_CALLS;
+};
 
 /** A credential row as a `RunnerRow`; the lease counts are filled by the caller. */
 export function runnerRowOf(r: Credential): RunnerRow {
@@ -40,9 +47,9 @@ export function runnerRowOf(r: Credential): RunnerRow {
     readiness: has ? (r.readiness as Readiness) : null, until: has ? r.until : null, reason: has ? r.reason : null, harness: has ? r.harness : null,
     models: has ? json<Partial<Record<Tier, string>>>(r.models, {}) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
     reportedAt: reported, slots: r.slots === null ? null : Number(r.slots), busy: r.busy === null ? null : Number(r.busy), lastError: has ? r.last_error : null,
-    idleClaimAt: r.idle_claim_at === null ? null : Number(r.idle_claim_at), idleTiers: json<Tier[] | null>(r.idle_tiers, null), idleRepos: json<string[] | null>(r.idle_repos, null),
+    idleClaimAt: r.idle_claim_at === null ? null : Number(r.idle_claim_at), idleTiers: json<Tier[] | null>(r.idle_tiers, null),
     loginRenewsAt: r.login_renews_at === null ? null : Number(r.login_renews_at), interactiveLane: has && r.interactive_lane !== null ? Number(r.interactive_lane) === 1 : null,
-    leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null,
+    maxCalls: maxCallsOf(r.max_calls), leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null,
   };
 }
 
@@ -81,6 +88,24 @@ export async function addHelper(db: Db, a: { tokenId: number; login: string; mac
   dropSnapshotCache(db);
 }
 
+/**
+ * Stores a runner credential's Max calls at once; a credential with no helper row yet gets one with no status (as addHelper makes
+ * it). Returns the value it had, or null when `login` has no such live runner credential.
+ */
+export async function saveRunnerMaxCalls(db: Db, a: { tokenId: number; login: string; max: number; now: number }): Promise<{ was: number } | null> {
+  const q = queryDb(db);
+  const out = await db.write(async () => {
+    const r = await q.get(runnerCredentials(db, a.now).where("t.id", "=", a.tokenId).where((eb) => kx.ciEq(db, "t.login", eb.val(a.login))));
+    if (!r) return null;
+    await q.run(q.k.insertInto("main.remote_helpers")
+      .values({ token_id: a.tokenId, login: r.login, readiness: "paused", harness: "claude", models: "{}", reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: 0, max_calls: a.max })
+      .onConflict((oc) => oc.column("token_id").doUpdateSet(kx.excluded(["max_calls"]))));
+    return { was: maxCallsOf(r.max_calls) };
+  });
+  dropSnapshotCache(db);
+  return out;
+}
+
 /** Deletes helper rows; called by `access` when it deletes tokens. */
 export async function removeHelpers(db: Db, tokenIds: number[]): Promise<void> {
   if (!tokenIds.length) return;
@@ -114,7 +139,7 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
       lastSeen: Number.isFinite(seen) ? new Date(seen).toISOString() : null, harness: row.harness, models: row.models, reserve: row.reserve, usage: row.usage, slots: row.slots,
       machine: row.machine, helperVersion: row.helperVersion, createdAt: row.createdAt, expiresAt: row.expiresAt, canAgent: row.canAgent, canAnswer: row.canAnswer,
       cooledUntil: c && row.readiness !== "cooled-off" ? new Date(Number(c.until)).toISOString() : null, cooledReason: c && row.readiness !== "cooled-off" ? c.reason : null,
-      busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null),
+      busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null), maxCalls: row.maxCalls,
     };
     const list = out.get(key);
     if (list) list.push(info);

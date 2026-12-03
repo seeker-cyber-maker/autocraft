@@ -179,7 +179,7 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "close", word: "close", name: "close", usage: "close [as completed | as not planned | as duplicate of <item>]", aliases: [], entry: null,
     summary: tk("Close the item."),
-    does: tk("Closes the issue or pull request on GitHub as you, with a short comment. The reason is optional: completed, not planned, or the item it duplicates. Nothing more runs."),
+    does: tk("Closes the issue or pull request on GitHub as you, with a short comment. The reason is optional: completed, not planned, or the item it duplicates. The words after close: become the closing comment, under your name. Nothing more runs."),
     back: tk("Never."),
     example: "close as duplicate of #12",
     routerHint: "Closes the issue or pull request on GitHub, optionally as completed, as not planned, or as a duplicate of a named item. People say: close it, close as dupe of #12, we won't do this, this is done. Not backlog (which keeps it open) and not hold.",
@@ -249,12 +249,12 @@ export const SKILLS: readonly SkillDef[] = [
     applies: { kinds: PR }, takes: ["item"], steps: [{ task: "repin" }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {
-    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request>", aliases: [], entry: null, more: true,
-    summary: tk("Go on without waiting for a pull request the description names."),
-    does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. A new push that still pins it waits again."),
+    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request> | [owner/]<repo>@<commit>", aliases: [], entry: null, more: true,
+    summary: tk("Go on without waiting for a pull request the description names, or for a pinned commit to reach its default branch."),
+    does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. With <repo>@<commit>, it stops waiting for that pinned commit to reach the repository's default branch, while the head stays as it is. A new push that still pins it waits again."),
     back: tk("As the plan said before."),
     example: "ignore lib#212",
-    routerHint: "Lets this pull request go on without waiting for a named pull request of another repository that it depends on. People say: ignore lib#212, don't wait for lib#212, go on without it. Only for a pull request this one waits on.",
+    routerHint: "Lets this pull request go on without waiting for a named pull request of another repository that it depends on, or for a commit it pins to reach that repository's default branch. People say: ignore lib#212, don't wait for lib#212, go on without it, ignore lib@1a2b3c4, keep the branch pin. Only for a pull request or pin this one waits on.",
     applies: { kinds: PR }, takes: ["item"], steps: [], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
 ];

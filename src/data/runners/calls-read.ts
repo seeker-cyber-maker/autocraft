@@ -5,8 +5,8 @@ import { indexedBy, inList, literal, ref, schemaEb } from "../../db/kx.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { aliveOf, goneCallExpr } from "./calls-expiry.ts";
 import { loadQueueFor } from "./calls-queue-load.ts";
-import { CALLER_STALE_MS, STICKY_LIVE_MS, lostLeaseExpr, onInteractiveLane } from "./calls-shared.ts";
-import type { CallPoll, CallState, CallSummary, LowerLogin, PollRow, QueuedWait, QueueSnapshot, Tier } from "./types.ts";
+import { CALLER_STALE_MS, STATUS_FRESH_MS, STICKY_LIVE_MS, lostLeaseExpr, onInteractiveLane } from "./calls-shared.ts";
+import type { CallPoll, CallState, CallSummary, LowerLogin, PollRow, QueuedWait, QueueSnapshot, SessionParent, Tier } from "./types.ts";
 
 const items = (text: string): ItemRef[] => JSON.parse(text) as ItemRef[];
 
@@ -14,9 +14,23 @@ const items = (text: string): ItemRef[] => JSON.parse(text) as ItemRef[];
 export async function loadCalls(db: Db, ids: number[]): Promise<Map<number, CallSummary>> {
   if (!ids.length) return new Map();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "consumed_at", "job_id"]).where(inList(db, "id", ids, "bigint")));
+  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", ids, "bigint")));
   return new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), state: r.state as CallState, error: r.error, promptId: r.prompt_id, items: items(r.items), userLogin: r.user_login, ownLane: Number(r.own_lane) === 1,
-    runId: r.run_id, since: Number(r.since), consumedAt: r.consumed_at, jobId: r.job_id }]));
+    runId: r.run_id, since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at, jobId: r.job_id,
+    leasedAt: r.leased_at === null ? null : Number(r.leased_at) }]));
+}
+
+/** The parents of follow-up turns by id (SessionParent), with whether the credential that ran each still lives at `nowMs`. 1 statement. */
+export async function loadSessionParents(db: Db, ids: number[], nowMs: number): Promise<Map<number, SessionParent>> {
+  if (!ids.length) return new Map();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.remote_calls as c")
+    .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.expires_at", ">", new Date(nowMs).toISOString()))
+    .select(["c.id", "c.state", "c.session_id", "c.user_login", "c.token_id", "c.ended_at", "t.id as live_token"]).where(inList(db, "c.id", ids, "bigint")));
+  return new Map(rows.map((r) => [Number(r.id), {
+    id: Number(r.id), state: r.state as CallState, sessionId: r.session_id, userLogin: r.user_login, tokenId: r.token_id === null ? null : Number(r.token_id),
+    endedAt: r.ended_at === null ? null : Number(r.ended_at), tokenLive: r.live_token !== null,
+  }]));
 }
 
 /** The prompt version and system prompt a call was queued with, or null; `alone` because the bundle holds the whole stdin. */
@@ -59,10 +73,14 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => goneCallExpr(db, eb, nowMs))),
-    // A queued follow-up: the helper that ran its parent holds a lease that heartbeats.
-    q.all(q.k.selectFrom("main.remote_calls as c").select("c.id").where(inList(db, "c.id", ids, "bigint")).where("c.state", "=", "queued").where("c.parent_id", "is not", null)
-      .where((eb) => eb.exists(schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "l")).select(eb.lit(1).as("one")).where("l.state", "=", literal("leased")).where("l.heartbeat_at", ">=", nowMs - STICKY_LIVE_MS)
-        .where("l.token_id", "=", (e) => schemaEb(e).selectFrom("main.remote_calls as p").select("p.token_id").where("p.id", "=", ref<number>("c.parent_id")))))),
+    // A queued follow-up: the helper that ran its parent holds a lease that heartbeats, or reported a ready status lately (connected,
+    // between calls or catching up after a restart; a paused, held or failing runner does not claim).
+    q.all(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_calls as p", "p.id", "c.parent_id").select("c.id").where(inList(db, "c.id", ids, "bigint")).where("c.state", "=", "queued")
+      .where((eb) => eb.or([
+        eb.exists(schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "l")).select(eb.lit(1).as("one")).where("l.state", "=", literal("leased")).where("l.heartbeat_at", ">=", nowMs - STICKY_LIVE_MS)
+          .where("l.token_id", "=", ref<number>("p.token_id"))),
+        eb.exists(schemaEb(eb).selectFrom("main.remote_helpers as h").select(eb.lit(1).as("one")).where("h.token_id", "=", ref<number>("p.token_id")).where("h.readiness", "=", "ready").where("h.reported_at", ">=", nowMs - STATUS_FRESH_MS)),
+      ]))),
   ]));
   const liveness = aliveOf(stamp, nowMs);
   const lostIds = new Set(lost.map((r) => Number(r.id))), goneIds = new Set(gone.map((r) => Number(r.id))), parentIds = new Set(parentLive.map((r) => Number(r.id)));
@@ -80,11 +98,11 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   return out;
 }
 
-/** Clears the replies of done calls that were read, so each is handed out once and can no longer be adopted. 1 statement. */
+/** Marks the done and failed calls that were read and clears their replies, so each is handed out once, a done one can no longer be adopted, and a failed one no longer wakes a park. 1 statement. */
 export async function takeReplies(db: Db, ids: number[], nowMs: number): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);
-  await q.run(q.k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", ids, "bigint")).where("state", "=", "done").where("consumed_at", "is", null));
+  await q.run(q.k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", ids, "bigint")).where("state", "in", ["done", "failed"]).where("consumed_at", "is", null));
 }
 
 /** `GROUP BY job_id`: whether each job has queued calls (for a caller that polls) and when the last lease was taken. */

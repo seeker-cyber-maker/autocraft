@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { StateFields, ViewLabel } from "../../../api/v2";
 import { STATE_TONE } from "../../../lib/status";
+import { LineText } from "./LineText";
 import { Badge } from "../../../ui/atoms/Badge";
 import { cn } from "../../../ui/cn";
 
@@ -14,11 +15,11 @@ export function StateLabel({ label, className }: { label: ViewLabel; className?:
 }
 
 /** `children` follow the line, as more markers of the item. */
-export function StateLine({ s, className, children }: { s: Pick<StateFields, "label" | "line" | "delayed"> & { heldOutside?: boolean }; className?: string; children?: ReactNode }) {
+export function StateLine({ s, className, children }: { s: Pick<StateFields, "label" | "line" | "delayed"> & { queue?: StateFields["queue"] } & { heldOutside?: boolean }; className?: string; children?: ReactNode }) {
   return (
     <p className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm", className)}>
       <StateLabel label={s.label} />
-      <span className="min-w-0 break-words text-ink/80">{s.line}</span>
+      <span className="min-w-0 break-words text-ink/80"><LineText line={s.line} queue={s.queue} /></span>
       {s.heldOutside && <Badge tone="warn">{t("Held: outside author")}</Badge>}
       {s.delayed && <Badge tone="warn">{t("Delayed")}</Badge>}
       {children}

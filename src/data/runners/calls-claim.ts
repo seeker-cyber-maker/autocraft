@@ -6,19 +6,20 @@ import type { ItemRef } from "../../../web/src/api/types.ts";
 import { loadCooloffs } from "./cooloffs.ts";
 import { goneCallExpr, loadLiveness } from "./calls-expiry.ts";
 import { loadQueueFor, loadQueueSignature } from "./calls-queue-load.ts";
-import { cachedQueue, DEFAULT_MAX_CALLS, onInteractiveSlots, dropQueueCache, lostLeaseExpr } from "./calls-shared.ts";
+import { cachedQueue, onInteractiveSlots, dropQueueCache, lostLeaseExpr } from "./calls-shared.ts";
 import { unlease } from "./calls-unlease.ts";
 import { loadRunnerRole } from "./cross.ts";
+import { maxCallsOf } from "./helpers.ts";
 import { loadRunnerSnapshot } from "./runner-snapshot.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
 import { DEFAULT_RESERVE, loadUserSettings } from "./user-settings.ts";
 import type { ClaimCaller, ClaimFacts, LeaseSource, QueueSnapshot, RunnerSnapshot, UserSettings } from "./types.ts";
 
 /** A login with no stored settings. */
-const NO_SETTINGS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: DEFAULT_MAX_CALLS, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
+const NO_SETTINGS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
 
 /**
- * The facts of a claim: role and idle flag, the runner's cool-off, its user's settings, lease counts, queue signature, and, for the first try (`requestId`), the orphan lease of a
+ * The facts of a claim: role, idle flag and Max calls at once of the runner, its cool-off, its user's settings, lease counts, queue signature, and, for the first try (`requestId`), the orphan lease of a
  * repeated claim and the lost and gone calls of the expiry. About 9 statements in one round trip.
  */
 export async function loadClaimFacts(db: Db, caller: ClaimCaller, opts: { requestId?: string; now: number }): Promise<ClaimFacts> {
@@ -30,8 +31,9 @@ export async function loadClaimFacts(db: Db, caller: ClaimCaller, opts: { reques
     loadRunnerRole(db, caller.tokenId, now),
     loadCooloffs(db, [caller.tokenId], now),
     loadUserSettings(db, [login]),
+    // The runner's leases outside the own lane (its Max calls at once counts them) and the user's interactive ones (Interactive slots).
     q.get(q.k.selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "c")).select((eb) => [
-      eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.own_lane", "=", 1).then(0).else(1).end()), eb.lit(0)).as("leased"),
+      eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.own_lane", "=", 1).then(0).when("c.token_id", "=", caller.tokenId).then(1).else(0).end()), eb.lit(0)).as("leased"),
       eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("c.own_lane", "=", 1), onInteractiveSlots(db, eb, "c")])).then(1).else(0).end()), eb.lit(0)).as("interactive")])
       .where("c.state", "=", literal("leased")).where((eb) => ciEq(db, "c.user_login", eb.val(caller.login)))),
     loadQueueSignature(db),
@@ -42,7 +44,7 @@ export async function loadClaimFacts(db: Db, caller: ClaimCaller, opts: { reques
   ]));
   const c = cooled.get(caller.tokenId);
   return {
-    role: (role?.role as ClaimFacts["role"]) ?? null, idle: role?.idleClaimAt != null, cooled: c ? { until: Date.parse(c.until), reason: c.reason } : null, settings: settings.get(login) ?? NO_SETTINGS,
+    role: (role?.role as ClaimFacts["role"]) ?? null, idle: role?.idleClaimAt != null, maxCalls: role?.maxCalls ?? maxCallsOf(null), cooled: c ? { until: Date.parse(c.until), reason: c.reason } : null, settings: settings.get(login) ?? NO_SETTINGS,
     leased: Number(counts?.leased ?? 0), interactive: Number(counts?.interactive ?? 0), signature,
     orphan: orphan ? { id: Number(orphan.id), runId: orphan.run_id, leaseSecretHash: orphan.lease_secret_hash } : null, liveness,
     lost: lost.map((r) => Number(r.id)), gone: gone.map((r) => Number(r.id)),
@@ -67,15 +69,15 @@ export async function loadLeaseSource(db: Db, id: number): Promise<LeaseSource |
 }
 
 /**
- * Records an idle helper's tiers and repos. A helper that has not reported a status yet gets its row here, with no status
+ * Records an idle helper's tiers. A helper that has not reported a status yet gets its row here, with no status
  * (`reported_at = 0`, as `addHelper` makes it).
  */
-export async function markHelperIdle(db: Db, caller: ClaimCaller, a: { now: number; tiers: string[]; repos: string[] | null }): Promise<void> {
+export async function markHelperIdle(db: Db, caller: ClaimCaller, a: { now: number; tiers: string[] }): Promise<void> {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.remote_helpers")
     .values({
       token_id: caller.tokenId, login: caller.login, readiness: "paused", harness: "claude", models: "{}", reserve: JSON.stringify(DEFAULT_RESERVE), reported_at: 0,
-      idle_claim_at: a.now, idle_tiers: JSON.stringify(a.tiers), idle_repos: a.repos ? JSON.stringify(a.repos) : null, login_renews_at: null,
+      idle_claim_at: a.now, idle_tiers: JSON.stringify(a.tiers), idle_repos: null, login_renews_at: null,
     })
     .onConflict((oc) => oc.column("token_id").doUpdateSet(excluded(["idle_claim_at", "idle_tiers", "idle_repos"]))));
   dropSnapshotCache(db);

@@ -49,7 +49,10 @@ export type Active = { id: number; step: string; state: string; repo: string | n
 const isApproved = (j: { approved?: boolean; params?: string }): boolean => j.approved ?? approvedLane(j.params);
 const isPerItem = (j: { perItem?: boolean; params?: string }): boolean => j.perItem ?? perItemLane(j.params);
 
-export async function activeJobs(db: Db, states: ("queued" | "running")[] = ["queued", "running"]): Promise<Active[]> {
+/** Live jobs in `states`; a parked job (`waiting`) counts as the same work, never as a running one. */
+export type LiveState = "queued" | "running" | "waiting";
+
+export async function activeJobs(db: Db, states: LiveState[] = ["queued", "running", "waiting"]): Promise<Active[]> {
   return (await loadLiveJobs(db)).filter((j) => (states as string[]).includes(j.state)).map((j) => ({ id: j.id, step: j.step, state: j.state, repo: j.repo, number: j.number, params: j.params }));
 }
 
@@ -143,7 +146,7 @@ const taskOf = (p: Params | string | undefined): number | null => {
 };
 
 /**
- * Why the job cannot be queued or started now, or null. `states` are the jobs that count: queued and running for
+ * Why the job cannot be queued or started now, or null. `states` are the jobs that count: queued, running and parked for
  * queueing, running alone for starting. `extra` are proposals of the same pass: they only count as the same work (a duplicate), so a fallback proposal for another repo can still be made. `reserved` are jobs this pass already queued or gated: they count for the same work and for the repo capacity. `mutex` also checks StepDef.exclusive
  * against running jobs. With `precheck` (a planner check before any repo is known) only the repo capacity is checked.
  * A queued job that `untaken` says waits for a Task Runner counts as the same work but takes no repo of the capacity; a
@@ -153,7 +156,7 @@ export async function jobBlock(db: Db, steps: Map<string, StepDef>, want: Want, 
   return blockText(want.step, await jobBlockOf(db, steps, want, o));
 }
 
-export type JobBlockOptions = { states?: ("queued" | "running")[]; extra?: Active[]; reserved?: Active[]; mutex?: boolean; precheck?: boolean; untaken?: UntakenTest; active?: Active[]; cap?: number };
+export type JobBlockOptions = { states?: LiveState[]; extra?: Active[]; reserved?: Active[]; mutex?: boolean; precheck?: boolean; untaken?: UntakenTest; active?: Active[]; cap?: number };
 
 /** What holds a job back (jobBlock): a job doing the same work, the step at its repos at once, or a running job of the same mutex. */
 export type JobBlock = { kind: "same"; job: Active } | { kind: "parallel"; repos: number } | { kind: "mutex"; job: Active; mutex: string };
@@ -167,7 +170,7 @@ const blockText = (step: string, b: JobBlock | null): string | null =>
 /** jobBlock's answer as a value, for a reader that words it itself (src/runner/why-queued.ts). */
 export async function jobBlockOf(db: Db, steps: Map<string, StepDef>, want: Want, o: JobBlockOptions = {}): Promise<JobBlock | null> {
   // `active`: the queued and running jobs, read once by a caller that asks many times while no job changes.
-  const jobsIn = async (states: ("queued" | "running")[] = ["queued", "running"]): Promise<Active[]> => (o.active ? o.active.filter((j) => (states as string[]).includes(j.state)) : await activeJobs(db, states));
+  const jobsIn = async (states: LiveState[] = ["queued", "running", "waiting"]): Promise<Active[]> => (o.active ? o.active.filter((j) => (states as string[]).includes(j.state)) : await activeJobs(db, states));
   const held = [...await jobsIn(o.states), ...(o.reserved ?? [])].filter((j) => j.step === want.step);
   const same = [...held, ...(o.extra ?? []).filter((j) => j.step === want.step)];
   if (!o.precheck) {
@@ -178,7 +181,8 @@ export async function jobBlockOf(db: Db, steps: Map<string, StepDef>, want: Want
   const cap = want.perItem ? Infinity : o.cap ?? await stepParallel(db);
   if (cap !== Infinity) {
     let untaken = o.untaken;
-    const holds = async (j: Active): Promise<boolean> => !isPerItem(j) && (j.state !== "queued" || j.params === undefined || !await (untaken ??= await untakenTest(db, steps))(j));
+    // A parked job holds no process and no repo of the capacity: it only counts as the same work.
+    const holds = async (j: Active): Promise<boolean> => !isPerItem(j) && j.state !== "waiting" && (j.state !== "queued" || j.params === undefined || !await (untaken ??= await untakenTest(db, steps))(j));
     const repos = new Set((await filterSeq(held, holds)).map((j) => j.repo ?? ""));
     if (repos.size >= cap && (o.precheck || !repos.has(want.repo ?? ""))) return { kind: "parallel", repos: repos.size };
   }

@@ -18,6 +18,7 @@ import { LabelPill } from "../../../ui/atoms/LabelPill";
 import { SizeChip } from "../../../ui/atoms/SizeChip";
 import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
+import { LineText } from "./LineText";
 import { labelText } from "./StateLine";
 
 const ICON: Partial<Record<ViewLabel, PhosphorIcon>> = {
@@ -88,7 +89,7 @@ export function RowFacts({ r, narrow, hrefOf }: { r: ItemsRow; narrow: boolean; 
   const f = factsOf(r, narrow, hrefOf);
   const sentence = (
     <p className={cn("text-sm text-ink/80", narrow && "truncate text-xs")} title={narrow ? r.line : undefined}>
-      {r.line}
+      <LineText line={r.line} queue={r.queue} />
       {r.delayed && <> <Badge tone="warn">{t("Delayed")}</Badge></>}
     </p>
   );

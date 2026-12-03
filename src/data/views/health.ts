@@ -31,6 +31,8 @@ export type HealthFacts = {
   tickFailure: { since: string; state: "warn" | "fail"; error: string } | null;
   /** The runner's job cap and its parts as JSON (src/runner/capacity.ts JobCapacity), as it stored them last. */
   jobCapacity: string | null;
+  /** The runner's latest scale reading as JSON (src/runner/scale.ts ScaleMark). */
+  scale: string | null;
   leaders: LeaderFacts[];
   endpoint: EndpointStatus | null;
   envs: HealthEnv[];
@@ -115,6 +117,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const ackAt = ack?.at ?? null;
   return {
     heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null,
+    scale: lanes.get("mark|scale|")?.value ?? null,
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
     syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,

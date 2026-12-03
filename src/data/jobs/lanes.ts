@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { itemsStartedSince, limitResets } from "./cross.ts";
 import { loadHeldLeaseKeys } from "./leases.ts";
 import { PACED_SUMMARY, RUNNER_STOPPED } from "./fragments.ts";
@@ -76,21 +77,28 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
 /** A per-item fingerprint row (`<step>:pr:<n>`), or the name approved-lane jobs kept theirs under before. */
 const itemFp = (db: Db, eb: kx.AnyEb) => eb.or([kx.like(db, eb.ref("step"), eb.val("%:pr:%")), kx.like(db, eb.ref("step"), eb.val("%:approved:%"))]);
 
-/** One upsert for everything a pass or an apply writes: fingerprints, resets, cursors, marks. The last row of a key wins. */
+/**
+ * One upsert for everything a pass or an apply writes: fingerprints, resets, cursors, marks. The last row of a key wins.
+ * Rows go in key order, so two saves lock shared keys in the same order. Marks alone take only their row locks: each is a
+ * status value computed before the write and replaced whole, which no other row depends on; tried again after a deadlock.
+ */
 export async function saveLaneState(db: Db, rows: LaneStatePut[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
   const at = nowIso();
   const byKey = new Map<string, LaneStatePut>();
   for (const r of rows) byKey.set(`${r.kind}\0${r.step}\0${r.repo ?? ""}`, r);
-  const parts = kx.batches([...byKey.values()]);
+  const marks = rows.every((r) => r.kind === "mark");
+  const keys = [...byKey.keys()].sort();
+  const parts = kx.batches(keys.map((k) => byKey.get(k)!));
   const write = async () => {
     for (const part of parts) {
       await q.run(q.k.insertInto("lane_state").values(part.map((r) => ({ kind: r.kind, step: r.step, repo: r.repo ?? "", value: r.value, job_id: r.job_id ?? null, at })))
         .onConflict((oc) => oc.columns(["kind", "step", "repo"]).doUpdateSet(kx.excluded(["value", "job_id", "at"]))));
     }
   };
-  if (parts.length === 1) await write(); else await db.write(write);
+  if (marks) await retryRows(db, () => atomically(db, parts.length, write));
+  else if (parts.length === 1) await write(); else await db.write(write);
 }
 
 /** Deletes state rows. */
@@ -126,4 +134,18 @@ export function sweepMarkOf(value: string | null | undefined): SweepMark | null 
 
 export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
   await saveLaneState(db, [{ kind: "mark", step: CORE_SWEEP_MARK, value: JSON.stringify(mark) }]);
+}
+
+/**
+ * How far a sweep job got (src/item/sweep.ts SweepCursor, as JSON): one lane_state cursor row that names its job, so a sweep a
+ * runner restart interrupted goes on where it stopped and a new sweep job starts from the first item.
+ */
+export async function loadSweepCursor(db: Db, jobId: number): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("lane_state").select(["value", "job_id"]).where("kind", "=", "cursor").where("step", "=", CORE_SWEEP_MARK).where("repo", "=", ""));
+  return r && Number(r.job_id) === jobId ? r.value : null;
+}
+
+export async function saveSweepCursor(db: Db, jobId: number, value: string): Promise<void> {
+  await saveLaneState(db, [{ kind: "cursor", step: CORE_SWEEP_MARK, value, job_id: jobId }]);
 }

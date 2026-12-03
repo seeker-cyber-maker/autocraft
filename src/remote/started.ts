@@ -6,7 +6,7 @@
 // at once when they are shared runners for it themselves, when they picked it, or when no shared runner would take it now
 // (poolHasRoom: one that would claim it and has room); otherwise they pass it over. A busy pool never delays the work; room a shared
 // runner reports but does not use counts for POOL_ROOM_WAIT_MS at most (src/stages/registry.ts). In their own runners started work
-// takes a slot that counts toward their Max calls at once, and a call made for them runs in the own lane where the runner has one,
+// takes a slot that counts toward that runner's own Max calls at once, and a call made for them runs in the own lane where the runner has one,
 // whatever their My repos, tasks, items or Manual only. For the taker rule (takers.ts) an owner's
 // runner counts ready or not while it holds the work (holdsWork: it reported within OWNER_GONE_MS, or its usage limit or cool-off
 // has a known end): the work waits for it rather than being reported as having no taker. An owner's runner silent for longer
@@ -19,7 +19,7 @@ import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/index.ts";
 import { scaled } from "./time-scale.ts";
-import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLACK_MS, settingsOf, takersIn, tiersOf, type RemoteView, type Runner } from "./view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLACK_MS, settingsOf, takersIn, tiersOf, type RemoteView, type Runner } from "./view.ts";
 import { releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { HARNESS_EFFORT, meetsEffort } from "./mode.ts";
 import type { HarnessId } from "./protocol.ts";
@@ -182,7 +182,7 @@ type PoolCall = Pick<Cand, "prompt_id" | "repos" | "step" | "refs" | "tier" | "r
  * Whether runner `r` would claim the call now as a shared runner, its free room apart: the same checks as its claim
  * (src/remote/calls.ts claimOrder, mayTake, leaseOne). Its user's settings take the call as automatic work (not Manual only; role
  * rules, write permission, My repos, tasks and items); it offers the call's tier at the effort floor; its harness runs the call (a
- * workspace session only claude); its last empty claim covered the tier and the repos; it is claiming; the call's give-back wait
+ * workspace session only claude); its last empty claim covered the tier; it is claiming; the call's give-back wait
  * does not keep it away and its model did not decline the call; and its harness login has room for the call before its refresh.
  */
 function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: string, repo: string) => boolean): boolean {
@@ -190,7 +190,7 @@ function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: s
   if (r.manual || !r.tiers.has(c.tier) || r.tokenId === c.refusedToken || harness === null) return false;
   if (c.workspace && harness !== "claude") return false;
   if (!meetsEffort(HARNESS_EFFORT[harness], v.floors?.[c.tier], harness)) return false;
-  if (!row.idleTiers?.includes(c.tier) || (row.idleRepos !== null && c.repos.some((x) => !row.idleRepos!.includes(x)))) return false;
+  if (!row.idleTiers?.includes(c.tier)) return false;
   if (skipsRunner(releaseSkip(c, v.now), r)) return false;
   const renews = row.loginRenewsAt ?? null;
   if (renews !== null && renews > v.now && c.timeoutMs > renews - LOGIN_ROOM_SLACK_MS - v.now) return false;
@@ -199,14 +199,14 @@ function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: s
 
 /**
  * Whether a shared runner has room for a call now: a fresh, ready runner, not cooling off, that would claim it (claimsShared) and
- * has a free slot under its user's Max calls at once; never `exceptToken` (the claiming runner). A call `picker` picked (a pick
+ * has a free slot under its own Max calls at once; never `exceptToken` (the claiming runner). A call `picker` picked (a pick
  * that counts) goes to that user's runners alone, so only theirs are room for it. The same rule core tasks bind by
  * (src/runner/core-route.ts routeTasks).
  */
 export function poolHasRoom(v: RemoteView, c: PoolCall, o: { exceptToken?: number | null; picker?: string | null } = {}): boolean {
   const canWrite = canWriteOf(v.snapshot);
   return takersIn(v).some((r) => r.tokenId !== o.exceptToken && (!o.picker || r.login.toLowerCase() === o.picker)
-    && claimsShared(v, r, c, canWrite) && freeSlotsOf(r.row) > 0 && callsLeftOf(v.snapshot, r.login) > 0);
+    && claimsShared(v, r, c, canWrite) && freeSlotsOf(r.row) > 0);
 }
 
 /**

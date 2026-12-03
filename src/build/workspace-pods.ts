@@ -2,7 +2,7 @@
 // Pod Security `restricted` with nothing added, no credentials and no network (craft.build/network=none). The source
 // arrives over exec stdin; the helper `ws` (deploy/container/ws) is copied from the AutoCraft image by an init container.
 // The labels are not the build tasks': the build launcher's orphan sweep deletes every autocraft-build pod it does not own.
-import { mirrorParts, POD_UID, type KubeSettings } from "./pods.ts";
+import { mirrorParts, POD_UID, preferWorkers, type KubeSettings } from "./pods.ts";
 import { toolchainIdParts, warmCopyParts, warmNodeVolume, warmVerifyVolume, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 import { WS_IMAGE_PATH, WS_POD_PATH } from "./workspace.ts";
@@ -115,14 +115,16 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
     resources: helper.resources, securityContext: SECURITY,
     volumeMounts: [{ name: "work", mountPath: "/work" }],
   }] : [];
-  const copy = ci?.copy ? [{
+  // A copy of CARGO_HOME only does not check the toolchain, so it needs no toolchain-id.
+  const cargoOnly = ci?.copy?.cargoOnly === true;
+  const copy = ci?.copy ? [...(cargoOnly ? [] : [{
     name: TOOLCHAIN_ID_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
     ...toolchainIdParts([{ name: "tmp", mountPath: "/tmp" }]),
     resources: helper.resources, securityContext: SECURITY,
-  }, {
+  }]), {
     name: WARM_COPY_CONTAINER, image: c.appImage, imagePullPolicy: "IfNotPresent",
     ...warmCopyParts(ci.copy, {
-      checkout: ci.checkout, image: c.toolchainImage, envHash: workspaceEnvHash(ci.prepared), targetVolume: target!, tmpVolume: "tmp",
+      checkout: ci.checkout, image: c.toolchainImage, envHash: workspaceEnvHash(ci.prepared), targetVolume: target!, tmpVolume: "tmp", cargoOnly,
       env: { ...(ci.prepared.cargoLock ? { AUTOCRAFT_WARM_CARGO_LOCK: ci.prepared.cargoLock } : {}), AUTOCRAFT_WARM_MTIMES: "later" },
     }),
     resources: {
@@ -143,14 +145,14 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
       // A parked workspace's next pod lands on its volume's node by itself: local-path pins the volume there. A pod that
       // copies a warm version mounts that node's warm claim, which pins it to that node.
-      affinity: {
+      affinity: preferWorkers({
         podAntiAffinity: {
           preferredDuringSchedulingIgnoredDuringExecution: [{
             weight: 50,
             podAffinityTerm: { labelSelector: { matchLabels: { "app.kubernetes.io/name": WORKSPACE_APP } }, topologyKey: "kubernetes.io/hostname" },
           }],
         },
-      },
+      }),
       volumes: [
         { name: "work", persistentVolumeClaim: { claimName: c.pvc ?? workspaceName(c.id) } },
         { name: "ws-bin", emptyDir: { sizeLimit: "16Mi" } },
@@ -284,6 +286,7 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
       activeDeadlineSeconds: FETCH_DEADLINE_SEC, terminationGracePeriodSeconds: 5,
       priorityClassName: "craft-workspace-shared",
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
+      affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
       volumes: [{ name: "work", persistentVolumeClaim: { claimName: c.pvc } }, { name: "tmp", emptyDir: { sizeLimit: "2Gi" } }, ...(m.volume ? [m.volume] : [])],

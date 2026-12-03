@@ -286,10 +286,11 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
 
 /**
  * `memory`: the repository's step memory (src/build/sizing.ts); absent, the environment's. `cpu`: the cores the repository's plan
- * steps typically use (stepCpu). `node`: the node the run was placed on; the pod may run only there (its volume binds or is bound
- * there).
+ * steps typically use (stepCpu). `node`: the node the run is placed on. A later stage's pod may run only there (its volume is
+ * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than (a pod that
+ * shrank its request because its node had no room for more).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number };
 
 /**
  * Each step copies the pristine tree into its own /src (the container runtime's "writes are dropped after the step") and runs
@@ -516,8 +517,9 @@ export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: 
  * A step container's resources; `extraMemory` bytes (the in-memory warm target) are added to its memory request and limit.
  * `cpuM`: its CPU request in millicores (stepCpu); the environment's cpuRequest without one.
  */
-function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpuM?: number): Resources {
+function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpuM?: number, cap?: number): Resources {
   const mem = stepMemory(s, m);
+  if (cap !== undefined) cpuM = Math.min(cap, cpuM ?? Math.ceil(quantity(s.cpuRequest) * 1000));
   const memory = (q: string) => (extraMemory ? String(Math.ceil(quantity(q) + extraMemory)) : q);
   return {
     requests: { cpu: cpuM === undefined ? s.cpuRequest : `${cpuM}m`, memory: memory(mem.request), "ephemeral-storage": s.ephemeralRequest },
@@ -584,6 +586,34 @@ export const HEAVY_LABEL = { "craft.build/heavy": "true" } as const;
  * An unplaced task pod (no capacity view, so the scheduler picks its node, and its volume binds there for every later stage)
  * prefers nodes without other runs' heavy step pods, in any namespace. A preference: a node that has them still takes it.
  */
+export const CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane";
+/**
+ * Control-plane nodes run etcd, which heavy pods stall: pods the scheduler places prefer workers, and a control-plane
+ * node takes one only when no worker has room. Merge this into a pod's affinity with `preferWorkers`.
+ */
+export const PREFER_WORKERS = {
+  weight: 100,
+  preference: { matchExpressions: [{ key: CONTROL_PLANE_LABEL, operator: "DoesNotExist" }] },
+};
+
+/** `affinity` (any existing node, pod and anti-affinity terms kept) plus the preference for worker nodes. */
+export function preferWorkers(affinity: { nodeAffinity?: Record<string, unknown>; [k: string]: unknown } = {}) {
+  const node = affinity.nodeAffinity ?? {};
+  const prefs = (node.preferredDuringSchedulingIgnoredDuringExecution as unknown[] | undefined) ?? [];
+  return { ...affinity, nodeAffinity: { ...node, preferredDuringSchedulingIgnoredDuringExecution: [...prefs, PREFER_WORKERS] } };
+}
+
+/**
+ * Where a pod with a node goes. A task pod's volume binds where the pod lands (WaitForFirstConsumer; a volume bound by an
+ * earlier task pod holds a recreated one on its node by itself), so the runner's choice is a preference: the runner sees
+ * only the build namespace's pods, and the scheduler, which sees every pod, has the final say; the run's reservation
+ * follows the node it picks. A later stage's volume is on its node, so the node is required.
+ */
+const hostname = (node: string) => ({ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [node] }] });
+const nodeAffinity = (stage: number, node: string) => stage === STAGE_TASK
+  ? { nodeAffinity: { preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference: hostname(node) }] } }
+  : { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [hostname(node)] } } };
+
 const AWAY_FROM_HEAVY = {
   podAntiAffinity: {
     preferredDuringSchedulingIgnoredDuringExecution: [{
@@ -604,8 +634,7 @@ function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[],
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false, activeDeadlineSeconds: Math.max(60, Math.round(c.deadlineSec)),
       terminationGracePeriodSeconds: 5,
       nodeSelector: { "kubernetes.io/arch": ARCH_LABEL[c.s.arch] },
-      ...(c.node ? { affinity: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [c.node] }] }] } } } }
-        : c.stage === STAGE_TASK ? { affinity: AWAY_FROM_HEAVY } : {}),
+      affinity: preferWorkers(c.node ? nodeAffinity(c.stage, c.node) : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
       ...(c.s.priorityClassName ? { priorityClassName: c.s.priorityClassName } : {}),
       ...(c.s.runtimeClassName ? { runtimeClassName: c.s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
@@ -795,7 +824,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, POSTGRES_ENV);
-    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step.name)), {
+    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step.name), c.cpuCap), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
       env: [...envList(env), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],
@@ -822,7 +851,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     const copy = starting || seeding
       ? [
         container(TOOLCHAIN_ID_CONTAINER, image, appResources(c.s), toolchainIdParts([{ name: "check-tmp", mountPath: "/tmp" }])),
-        container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp", cargoOnly: seeding })),
+        container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0, undefined, c.cpuCap), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp", cargoOnly: seeding })),
       ]
       : [];
     return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...run.slice(0, -1)], run.slice(-1), labels, spec);

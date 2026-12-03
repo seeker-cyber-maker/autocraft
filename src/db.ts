@@ -18,6 +18,7 @@ import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
 import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
+import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
@@ -191,6 +192,11 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "run_ids", "TEXT"],
   ["merge_batches", "burst_id", "INTEGER"],
   ["merge_batches", "split_of", "INTEGER"],
+  // A red car's triage (a ci-fix of the car that judges the failure and fixes it where clear): when it was asked, and its task.
+  ["merge_batches", "fix_at", "TEXT"],
+  ["merge_batches", "fix_task", "INTEGER"],
+  // The car CI fixes a car was built with (JSON [car_fixes.id]).
+  ["merge_batches", "car_fixes", "TEXT"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
@@ -351,6 +357,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspaces", "fail_kind", "TEXT"],
   // The toolchain image a workspace was made with (src/build/toolchain-choice.ts); rows from before held rust-stable.
   ["workspaces", "toolchain", "TEXT NOT NULL DEFAULT 'rust-stable'"],
+  // The serve lease of a workspace's tool calls (src/build/workspace-host.ts): the holder process and when its lease runs out.
+  ["workspaces", "served_by", "TEXT"],
+  ["workspaces", "served_until", "TEXT"],
   ["remote_calls", "base_stdin", "TEXT"],
   // A call only this user's own Task Runners take: a maintainer's conversation turn runs on their own inference.
   ["remote_calls", "for_login", "TEXT COLLATE NOCASE"],
@@ -422,6 +431,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_workflows", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["item_workflows", "accepted_head", "TEXT"],
   // Why a merge leg ended, as a code with what it names (src/core/codes.ts StopCode).
+  // How many drop cool-offs a Task Runner credential had in a row, and when the last one started: the next one lasts twice as long within a day.
+  ["remote_runner_cooloffs", "drop_cooloffs", "INTEGER NOT NULL DEFAULT 0"],
+  ["remote_runner_cooloffs", "drop_cooloff_at", "INTEGER"],
   ["preapprovals", "reason_code", "TEXT"],
   ["preapprovals", "reason_params", "TEXT"],
   // A review a person asked for of a PR that merges without one, and when the question an answer is for was asked.
@@ -454,6 +466,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["pr_commits", "seen_at", "TEXT"],
   // The AutoCraft image every pod of a build pod run uses, fixed when its first pod is created (src/build/launcher.ts).
   ["build_pod_runs", "image", "TEXT"],
+  // Restarts of a build pod run from its first stage on a new volume when its volume's node stayed full (src/build/launcher.ts).
+  ["build_pod_runs", "restarts", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
@@ -469,6 +483,9 @@ const BASE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.remote_calls_workspace ON remote_calls(workspace_id) WHERE workspace_id IS NOT NULL",
   // The runner's agent server polls the queued calls of agent workspaces every second (src/build/agent-workspaces.ts).
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_agent_queued ON workspace_calls(id) WHERE state = 'queued' AND agent_login IS NOT NULL",
+  // The workspace tool hosts look for queued tool calls, and for running ones under another holder's lease (src/build/workspace-host.ts).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_queued ON workspace_calls(workspace_id) WHERE state = 'queued'",
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_running ON workspace_calls(workspace_id) WHERE state = 'running'",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.
   // remote_calls_queued, the same index without the pick columns, stays while the previous release may still read it
   // (INDEXED BY) during a rollout: the deploy migrates the database before the old processes restart. The next release drops it.
@@ -608,6 +625,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "dropped_work", "TEXT"],
   // 1 while the row's weight is the automatic rule's default, not a number a person gave (src/item/contract.ts ItemRow.weightAuto).
   ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
+  // 1 when a person's `weight` command set the row's weight, so the automatic rule keeps it (src/item/contract.ts ItemRow.weightGiven).
+  ["item_state", "weight_given", "INTEGER NOT NULL DEFAULT 0"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
@@ -618,9 +637,30 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "fallback_login", "TEXT COLLATE NOCASE"],
   // Whether the Task Runner runs an interactive lane, as its status reports it (HelperStatus.interactiveLane); NULL: not reported.
   ["remote_helpers", "interactive_lane", "INTEGER"],
+  // The Task Runner's Max calls at once (1 to 64; NULL: DEFAULT_MAX_CALLS), set on the Connect page (src/remote/max-calls.ts).
+  ["remote_helpers", "max_calls", "INTEGER"],
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],
+  // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.
+  ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
+  // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
+  ["effects", "leased_until", "TEXT"],
+  // A parked job (state `waiting`, src/runner/park.ts): the keys whose events wake it (`|call:5|task:9|`), the time the runner
+  // tick wakes it anyway, and how many times it parked (each park is also a resume: `resumes` counts it).
+  ["jobs", "wake_key", "TEXT"],
+  ["jobs", "wake_at", "TEXT"],
+  ["jobs", "waits", "INTEGER NOT NULL DEFAULT 0"],
+  // The workspace a task run requested (src/task/session.ts), noted at the request so the run's next job (after a park or a
+  // restart) goes on in it while it starts; workspace_id stays the workspace the run works in once it is ready.
+  ["task_runs", "requested_workspace_id", "TEXT"],
+  // The process running a workspace call (src/build/holder.ts, `<machine>:<pid>`): a takeover takes only rows whose holder exited.
+  ["workspace_calls", "held_by", "TEXT"],
+  // A gate build task's input (src/build/tasks.ts inputKeyOf): a run that asks again for the same input gets this task back.
+  ["build_tasks", "input_key", "TEXT"],
+  // The task run stage that read a gate build task's result (src/task/build-check.ts, `<run id>/<stage>`): only that stage,
+  // resumed, gets the ended task back.
+  ["build_tasks", "read_by", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -647,6 +687,9 @@ const STATE_INDEXES = [
   // before the fault column.
   "CREATE INDEX IF NOT EXISTS main.task_runs_fault ON task_runs(ended_at) WHERE fault IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.task_runs_layer_harness ON task_runs(id) WHERE layer = 'harness'",
+  // A gate build task's earlier tasks of the same input (createTaskOnce), and at most one open task per input.
+  "CREATE INDEX IF NOT EXISTS main.build_tasks_input ON build_tasks(input_key, id) WHERE input_key IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
@@ -857,6 +900,8 @@ function migrateValues(db: DatabaseSync): void {
   // The owner directions and their proposals, replaced by owner statements.
   db.exec("DROP TABLE IF EXISTS main.repo_directions; DROP TABLE IF EXISTS main.direction_proposals");
   db.prepare("DELETE FROM main.settings WHERE key = 'direction_proposals_since'").run();
+  // A user's Max calls at once becomes each of their Task Runners' own.
+  runnerMaxCallsSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {

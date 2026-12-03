@@ -20,7 +20,7 @@
 //   autocraft service install | uninstall | status  runs `work` as a systemd user unit or launchd agent
 //   autocraft runner status | logs | pause | resume | reserve  readiness and plan usage, the service log, pausing, the usage reserve
 //   autocraft queue | calls | settings | repos ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
-//   autocraft work [--no-auto-update]  claims, runs and submits in a loop, up to the user's Max calls at once; updates itself when the server has a newer runner
+//   autocraft work [--no-auto-update]  claims, runs and submits in a loop, up to its Max calls at once; updates itself when the server has a newer runner
 //   autocraft claim                   claims one call; prints its lease id
 //   autocraft run [--detach] [<lease>]  runs a claimed lease (claims one when none is given)
 //   autocraft wait <lease>            waits for a detached run (at most 9 minutes)
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.12.0";
+export const HELPER_VERSION = "1.14.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -84,7 +84,6 @@ export const ROUTES = {
  * @property {string} harnessVersion
  * @property {Partial<Record<Tier, string>>} tiers
  * @property {Partial<Record<Tier, "low" | "medium" | "high" | "xhigh" | "max">>} [efforts]
- * @property {string[]} [repos]
  * @property {number[]} [sessions]
  * @property {string} [root]
  * @property {string} requestId
@@ -1412,6 +1411,11 @@ const MAC_MAX_SLOTS = MAX_CALLS_MAX + 6;
 const MAC_SYSTEM = ["/usr/lib", "/usr/share", "/usr/libexec", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes", "/System/iOSSupport", "/Library/Apple", "/Library/Preferences", "/Library/Filesystems/NetFSPlugins", "/private/etc", "/private/var/db"];
 /** Software installed for all users (Homebrew, MacPorts, Nix): a Node-based harness and the libraries it links. Not Homebrew's etc or var, which may hold user data. */
 const MAC_SOFTWARE = [...["/opt/homebrew", "/usr/local"].flatMap((p) => ["Cellar", "Caskroom", "opt", "lib", "libexec", "bin"].map((d) => `${p}/${d}`)), "/opt/local/lib", "/opt/local/libexec", "/opt/local/bin", "/nix/store"];
+/**
+ * Homebrew OpenSSL's configuration and CA bundle, read-only: a Homebrew-built Node opens openssl.cnf at start and exits
+ * when it can't. The rest of etc, and openssl@N/private where keys go, stay closed.
+ */
+const MAC_OPENSSL = ["/opt/homebrew", "/usr/local"].map((p) => `(regex #"^${p}/etc/(openssl@[0-9.]+/((openssl|ct_log_list)\\.cnf$|cert\\.pem$|certs/)|ca-certificates/)")`);
 /** Code the loader maps. */
 const MAC_EXEC = ["/usr/lib", "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes", "/System/iOSSupport", "/Library/Apple"];
 /** Mach services: directory and user lookups, logging, power, TLS trust, network configuration and DNS. */
@@ -1472,7 +1476,7 @@ export function macProfile(p) {
     '(allow file-read* file-test-existence (literal "/"))',
     '(allow file-read-metadata file-test-existence (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/System") (literal "/System/Volumes") (literal "/System/Volumes/Data") (literal "/Users") (subpath "/private/var"))',
     "; system files and software installed for all users",
-    ...list("allow file-read* file-test-existence", [...MAC_SYSTEM, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`)),
+    ...list("allow file-read* file-test-existence", [...[...MAC_SYSTEM, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`), ...MAC_OPENSSL]),
     ...list("allow file-map-executable", [...MAC_EXEC, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`)),
     "; network: outbound only, DNS through mDNSResponder",
     '(allow network-outbound (remote ip "*:*"))',
@@ -1840,7 +1844,7 @@ const ADAPTERS = { claude: claudeAdapter, codex: codexAdapter };
  * @property {string} [claudeBin]
  * @property {string} [codexBin]
  * @property {Partial<Record<Tier, string>>} [tiers]  model per tier; defaults are the adapter's
- * @property {string[]} [repos]
+ * @property {string[]} [repos]  not read: the dashboard's My repos decide which repos the runner takes (`work` says so once)
  * @property {Reserve} [reserve]  the local usage reserve: it only raises the server's, window by window
  * @property {number} [treeCacheGb]  the cap of the cached trees in GB (default TREE_CACHE_GB)
  * @property {boolean} [autoUpdate]  false: `work` never replaces this file by itself (default true)
@@ -3145,7 +3149,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
   const root = n === undefined ? undefined : slotRoot(slotBase(), n);
-  const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.keys(tiers).map((t) => [t, adapter.maxEffort])), ...(cfg.repos && { repos: cfg.repos }), sessions: heldSessions(n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }) };
+  const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.keys(tiers).map((t) => [t, adapter.maxEffort])), sessions: heldSessions(n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }) };
   /** @type {ClaimReply} */
   let reply;
   try {
@@ -4061,12 +4065,12 @@ const REVOKED_RETRY_MS = scaled(10 * 60_000);
 
 /**
  * `argv` without `--parallel N`, which services installed by runners before 1.12.0 still pass: the calls a runner runs at once
- * follow the user's Max calls at once. Says so when it drops one. @param {string[]} argv
+ * follow its Max calls at once. Says so when it drops one. @param {string[]} argv
  */
 function dropParallel(argv) {
   const i = argv.indexOf("--parallel");
   if (i < 0) return argv;
-  console.log("--parallel is ignored: the runner runs up to your Max calls at once (Connect page, or autocraft settings set --max-calls N)");
+  console.log("--parallel is ignored: the runner runs up to its Max calls at once (its row on the Connect page, or autocraft runners settings <runner> --max-calls N)");
   return [...argv.slice(0, i), ...argv.slice(i + 2)];
 }
 
@@ -4120,7 +4124,9 @@ async function cmdWork(argv) {
     console.log(`the ${LEGACY_SERVICE} service did not stop; claiming as it is`);
   }
   // A harness whose login refreshes in place runs one call at a time: parallel calls must not share it.
-  const exclusive = adapterOf(loadConfig());
+  const startCfg = loadConfig();
+  const exclusive = adapterOf(startCfg);
+  if (startCfg.repos) console.log(`the "repos" list in ${join(configDir(), "config.json")} is ignored: My repos on the Connect page (My settings) decide which repos this Task Runner takes`);
   const problem = platformProblem();
   if (problem) throw new Error(problem);
   // A failed canary holds the helper (sandbox-failed, see checkReady) and runs again after a while; the process stays up.
@@ -4187,7 +4193,7 @@ async function cmdWork(argv) {
   // A hold of an earlier process (its pid may be ours now) ends with it.
   updateHelperStatus(({ hold, ...s }) => (hold && hold.pid !== process.pid && alive(hold.pid) ? { ...s, hold } : s));
   for (const id of await releaseOrphans()) console.log(`gave back lease ${id}: the helper process that ran it stopped`);
-  // The slots run up to the user's Max calls at once together, as the latest claim reply of any lane gave it (ClaimReply.maxCalls).
+  // The slots run up to this runner's Max calls at once together, as the latest claim reply of any lane gave it (ClaimReply.maxCalls).
   // One until a reply says, and with a server that leaves it out. A lowered limit lets running calls finish.
   let maxCalls = 1;
   const slotLimit = () => (exclusive.exclusive ? 1 : maxCalls);
@@ -5349,9 +5355,10 @@ const N_LOCAL = "a server in the user-local inference mode";
 /**
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
  * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
- * `why`: one line on why the credential is not offered the tool; `needs`: who may use it, when not everyone; `example`: a copyable line.
+ * `why`: one line on why the credential is not offered the tool; `needs`: who may use it, when not everyone; `example`: a copyable line;
+ * `lists`: the command that lists the valid values, which a usage error prints.
  * Options not named here pass through as `--<argument>`. Help is built from these entries (see COMMAND_DOCS).
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, args?: string[], rest?: string, images?: boolean, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], rest?: string, images?: boolean, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
@@ -5361,8 +5368,8 @@ export const CLI_COMMANDS = [
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy, needs: N_MAINT, example: `autocraft calls pick 123` },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy, needs: N_MAINT },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode", needs: N_LOCAL },
-  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
-  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --max-calls 4 --manual-only off` },
+  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
+  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --manual-only off` },
   { path: ["workspace"], tool: "list_workspaces", usage: "[--repo R] [--all] [--all-users] [--limit N]", summary: "your live workspaces (--all adds ended ones; --all-users: an operator sees every user's, audited)", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "base"], tool: "workspace_base", args: ["repo"], usage: "<repo>", summary: "the default-branch commit a workspace checks out by default", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "open"], tool: "workspace_open", args: ["repo"], files: { "patch-file": "patch" }, usage: "<repo> [--base SHA] [--patch-file F] [--hours N] [--env ID]", summary: "open a workspace on a default-branch commit; --patch-file: a git diff against it, applied first", why: workspaceWhy, needs: N_WORKSPACE, example: `autocraft workspace open designcraft --hours 4` },
@@ -5383,9 +5390,9 @@ export const CLI_COMMANDS = [
   { path: ["workspace", "status"], tool: "workspace_status", args: ["workspace"], usage: "<id>", summary: "a workspace's state, patch and last calls", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "diff"], tool: "workspace_diff", args: ["workspace"], usage: "<id> [--format json]", summary: "its changes against the base, as a patch", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "close"], tool: "workspace_close", args: ["workspace"], usage: "<id>", summary: "end it; what workspace diff did not save is lost", why: workspaceWhy, needs: N_WORKSPACE },
-  { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing", why: commandWhy, needs: N_COMMAND, example: `autocraft do designcraft#1557 "review and merge"` },
-  { path: ["skill"], tool: "run_skill", args: ["item", "skill"], flags: { merge: "approveMerge" }, usage: "<item> <skill> [--instructions T] [--parts 1,3] [--merge]", summary: "start one skill on an item without free text, with its instructions, part numbers and merge approval; `commands` lists the skills", why: commandWhy, needs: N_COMMAND, example: `autocraft skill designcraft#1557 fix-up --parts 1,3 --merge` },
-  { path: ["withdraw"], tool: "withdraw_message", args: ["item"], usage: "<item> [--message K]", summary: "withdraw your message on an item while its work still waits for a Task Runner (--message: its key from `history`; default your newest such message)", why: commandWhy, needs: N_COMMAND, example: `autocraft withdraw designcraft#1557` },
+  { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q] [--dry-run]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing; --dry-run: show what it would run and send nothing", why: commandWhy, needs: N_COMMAND, example: `autocraft do designcraft#1557 "review and merge"`, lists: "`autocraft commands` lists the commands; `autocraft item <item>` shows the question id for --asked" },
+  { path: ["skill"], tool: "run_skill", args: ["item", "skill"], flags: { merge: "approveMerge" }, usage: "<item> [<skill>] [--instructions T] [--parts 1,3] [--merge] [--dry-run]", summary: "start one skill on an item without free text, with its instructions, part numbers and merge approval; without a skill, list the skills that fit the item now; --dry-run: show what it would run and send nothing", why: commandWhy, needs: N_COMMAND, example: `autocraft skill designcraft#1557 fix-up --parts 1,3 --merge`, lists: "`autocraft skill <item>` lists the skills that fit it; `autocraft commands` lists every command" },
+  { path: ["withdraw"], tool: "withdraw_message", args: ["item"], usage: "<item> [--message K]", summary: "withdraw your message on an item while its work still waits for a Task Runner (--message: its key; without it, your one such message, and with several it lists them and withdraws nothing)", why: commandWhy, needs: N_COMMAND, example: `autocraft withdraw designcraft#1557`, lists: "`autocraft withdraw <item>` lists your waiting messages with their keys; `autocraft history <item>` shows each message's key" },
   { path: ["item"], tool: "get_item", args: ["item"], usage: "<item>", summary: "an item's workflow: state, open recommendation, who started and approved it", example: `autocraft item designcraft#1557` },
   { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI", example: `autocraft history designcraft#1557 --github` },
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read", example: `autocraft notes read designcraft#1557` },
@@ -5405,8 +5412,9 @@ export const CLI_COMMANDS = [
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
   { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
-  { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen" },
+  { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen, Max calls at once" },
   { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one", example: `autocraft runners rename 3 "laptop"` },
+  { path: ["runners", "settings"], tool: "set_runner_settings", args: ["runner"], usage: "<id|name> --max-calls N", summary: "set one's Max calls at once: the most calls it runs together (1 to 64)", example: `autocraft runners settings laptop --max-calls 6` },
   { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
   { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page", example: `autocraft jobs --state failed --limit 20` },
   { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy, needs: N_REPO, example: `autocraft jobs cancel 4711` },
@@ -5606,7 +5614,7 @@ export function parseToolArgs(tool, argv, cmd) {
       } else if (st === "object" || st === "array") {
         try { out = JSON.parse(v); } catch { throw bad("not valid JSON"); }
       }
-      if (spec?.enum && !spec.enum.includes(out)) throw bad(`${JSON.stringify(v)} is not one of ${spec.enum.join(", ")}`);
+      if (spec?.enum && !spec.enum.includes(out)) throw bad(`${JSON.stringify(v)} is not one of ${spec.enum.join(", ")}${cmd?.lists ? `\n${cmd.lists}` : ""}`);
       return out;
     };
     if (t === "array") {
@@ -5681,6 +5689,8 @@ export function parseToolArgs(tool, argv, cmd) {
     args[pos] = positional[0];
   }
   const missing = (tool.inputSchema?.required ?? []).filter((/** @type {string} */ k) => args[k] === undefined);
+  // `item` or `items` is one of the two: neither is required alone, so the item a command names first is missing when both are.
+  if (cmd?.args?.[0] === "item" && props.items && args.item === undefined && args.items === undefined) missing.unshift("item");
   if (missing.length && cmd) throw new UsageError(usageHint(`${name} needs ${missing.map((/** @type {string} */ k) => (cmd.args?.includes(k) ? `<${k}>` : flagOf(k))).join(", ")}`, cmd.path));
   if (missing.length) throw new UsageError(usage ?? `${tool.name} needs ${missing.map((/** @type {string} */ k) => `--${k.replace(/_/g, "-")}`).join(", ")}; see \`autocraft call ${tool.name} --help\``);
   return { args, json };
@@ -5718,7 +5728,7 @@ export function queueSummary(text) {
   for (const [repo, { prs, cars }] of byRepo) {
     out.push(repo, "  queued PRs:");
     if (!prs.length) out.push("    none");
-    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car})` : ""}`);
+    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car}${p.carPr ? ` (#${p.carPr})` : ""})` : ""}`);
     out.push("  cars, bottom first:");
     if (!cars.length) out.push("    none");
     for (const c of cars) {
@@ -5871,7 +5881,7 @@ const LOCAL_SETUP = [
 /** @type {readonly LocalCommand[]} */
 const LOCAL_TAIL = [
   { topic: "admin", path: ["call"], line: "call [<tool> [args] | --guide]", summary: "raw access to any server tool: alone it lists them; `call <tool> --help` shows its arguments; --guide prints the server's instructions", example: "autocraft call get_item --item designcraft#1557" },
-  { topic: "task", path: ["work"], line: "work [--no-auto-update]", summary: "claim, run and submit in a loop (what the service runs), up to your Max calls at once together (settings set --max-calls N); updates itself when the server has a newer runner" },
+  { topic: "task", path: ["work"], line: "work [--no-auto-update]", summary: "claim, run and submit in a loop (what the service runs), up to this runner's Max calls at once (runners settings <runner> --max-calls N); updates itself when the server has a newer runner" },
   { topic: "task", path: ["claim"], line: "claim", summary: "claim one call; prints its lease id" },
   { topic: "task", path: ["run"], line: "run [--detach] [<lease>]", summary: "run a claimed lease, or claim and run one" },
   { topic: "task", path: ["wait"], line: "wait <lease>", summary: "wait for a detached run (returns after at most 9 minutes)" },
@@ -6116,7 +6126,8 @@ function nearestCommand(word) {
 function usageHint(what, words) {
   const { docs } = findCommandDocs(words);
   const near = docs[0] ? usageOf(docs[0]) : words[0] ? nearestCommand(words[0]) : null;
-  return [what, ...(near ? [`nearest: ${near}`] : []), "`autocraft help` lists the commands"].join("\n");
+  const lists = CLI_COMMANDS.find((c) => c.path.join(" ") === words.join(" "))?.lists;
+  return [what, ...(near ? [`nearest: ${near}`] : []), ...(lists ? [lists] : []), "`autocraft help` lists the commands"].join("\n");
 }
 
 /** `<command> --help` and `help <command>`: usage, what it does, who may use it, an example. @param {string[]} words */

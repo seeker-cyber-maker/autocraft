@@ -5,6 +5,7 @@
 // per repository); a checkout of a new head is built then, and a call waits
 // for it only briefly: it mounts the previous checkout when the new one is
 // not ready.
+import { outsideJob } from "../runner/job-scope.ts";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { loadTrackedRepos, readConfig, saveSettings } from "../data/control/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
@@ -106,7 +107,8 @@ export class WorkspaceCache {
     const s = this.repos.get(repo) ?? {};
     this.repos.set(repo, s);
     if (s.dir && s.checkedAt !== undefined && d.now() - s.checkedAt < d.headTtlMs && existsSync(s.dir)) { touchCheckout(s.dir); return s.dir; }
-    const job = (s.job ??= this.lane(() => this.refresh(repo, branch, s, d, log)));
+    // Shared by every caller of the process: as no job's (src/runner/job-scope.ts), so a job's end neither refuses nor stops it.
+    const job = (s.job ??= outsideJob(() => this.lane(() => this.refresh(repo, branch, s, d, log))));
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([job, new Promise<void>((r) => { timer = setTimeout(r, d.boundMs); })]);
     clearTimeout(timer);

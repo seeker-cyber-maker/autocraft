@@ -122,6 +122,51 @@ export function cargoPins(manifest: string | undefined, lock: string | undefined
   return [...byKey.values()];
 }
 
+/**
+ * `text` (a Cargo.toml) with the `rev` of every git dependency on `slug` set to `commit`: dependencies of every kind and target,
+ * [workspace.dependencies] and [patch], in one-line inline tables and in crate tables. A source on `slug` by branch, tag or the
+ * default branch stays as it is. The rest of the text is kept byte for byte.
+ */
+export function setCargoRev(text: string, slug: string, commit: string): string {
+  const want = slug.toLowerCase();
+  const lines = text.split("\n");
+  const setRev = (line: string): string => line.replace(/(^|[{,\s])(rev\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')/, (_m, pre: string, key: string) => `${pre}${key}"${commit}"`);
+  // A crate table (`[dependencies.foo]`, `[patch.x.foo]`) is read whole before its `rev` line is set: `git` may come after it.
+  let table: number[] | null = null;
+  const closeTable = (): void => {
+    if (!table) return;
+    const f = fieldsOf(table.map((i) => stripComment(lines[i]!)).join(" "));
+    if (f.git && f.rev !== undefined && repoOfUrl(f.git) === want) {
+      for (const i of table) if (/^\s*rev\s*=/.test(stripComment(lines[i]!))) lines[i] = setRev(lines[i]!);
+    }
+    table = null;
+  };
+  let inDeps = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = stripComment(lines[i]!).trim();
+    const header = /^\[\[?([^\]]+)\]\]?$/.exec(line);
+    if (header) {
+      closeTable();
+      const parts = headerParts(header[1]!);
+      const depAt = parts.findIndex((p) => DEP_TABLES.has(p));
+      const deps = depAt >= 0 && depAt >= parts.length - 2;
+      const patch = parts[0] === "patch" && parts.length >= 2 && parts.length <= 3;
+      const crate = deps ? parts[depAt + 1] : patch ? parts[2] : undefined;
+      inDeps = (deps || patch) && !crate;
+      if (crate) table = [];
+      continue;
+    }
+    if (table) { table.push(i); continue; }
+    if (!inDeps) continue;
+    const entry = /^("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*(\{.*\})\s*$/.exec(line);
+    if (!entry) continue;
+    const f = fieldsOf(entry[2]!);
+    if (f.git && f.rev !== undefined && repoOfUrl(f.git) === want) lines[i] = setRev(lines[i]!);
+  }
+  closeTable();
+  return lines.join("\n");
+}
+
 export const cargoReader: DepReader = {
   ecosystem: "cargo",
   files: ["Cargo.toml", "Cargo.lock"],
@@ -129,5 +174,12 @@ export const cargoReader: DepReader = {
     const manifest = files.get("Cargo.toml"), lock = files.get("Cargo.lock");
     if (manifest === undefined && lock === undefined) return null;
     return cargoPins(manifest, lock);
+  },
+  repin: {
+    lock: "Cargo.lock",
+    manifest: (path) => path === "Cargo.toml" || path.endsWith("/Cargo.toml"),
+    setPin: setCargoRev,
+    // Only the moved packages are updated; cargo adds what the new commit brings with them.
+    lockCommand: (names) => ["cargo", "update", ...[...new Set(names)].sort().flatMap((n) => ["-p", n])],
   },
 };

@@ -8,6 +8,7 @@
 // its result; the runner's AgentWorkspaceServer, which has the cluster's API, claims those rows and runs them on a
 // WorkspaceSession, the same code a model session's calls run through. The launcher creates, parks, resumes and ends the
 // pod as for any workspace: an idle one parks after IDLE_PARK_MS and the next call resumes it.
+import { WORKSPACE_SLOTS } from "../db/domains.ts";
 import type { Db } from "../db/index.ts";
 import { audit } from "../dash/audit.ts";
 import {
@@ -26,6 +27,7 @@ import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./worksp
 import { isToolName, SESSION_IMAGES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
 import { SESSION_LIMITS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { capJson, createWorkspace, endWorkspace, getWorkspace, LIVE_STATES, type WorkspaceRow } from "./workspaces.ts";
+import { section } from "../loop-sections.ts";
 
 export const OWNER_PREFIX = "agent:";
 export const ownerOf = (login: string): string => `${OWNER_PREFIX}${login}`;
@@ -105,7 +107,7 @@ export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
   if (!i.envId && envs.length > 1) throw new BuildError(400, `give env: ${envs.join(", ")} take workspaces`);
   const envId = i.envId ?? envs[0]!;
   const share = agentShare(slots.get(envId)!);
-  // Both counts and the insert are one write, so the caps hold under parallel calls.
+  // Both counts and the insert are one write under the workspace slots' domain, so the caps hold under parallel calls.
   return await db.write(async () => {
     const mine = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(i.by), live: true });
     if (mine.length >= MAX_PER_LOGIN) throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.toReversed().join(", ")}); close one with workspace_close`);
@@ -115,7 +117,7 @@ export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
     if (i.patch) await queueCall(db, id, SETUP_TOOL, { patch: i.patch }, i.by);
     await audit(db, i.by, "mcp-workspace-open", i.repo, { workspace: id, base, patchBytes: i.patch ? Buffer.byteLength(i.patch) : 0, hours: i.hours, via: "mcp" });
     return id;
-  });
+  }, { locks: [WORKSPACE_SLOTS] });
 }
 
 /** An agent workspace by id; 404 for any other workspace, so these tools reach nothing else. */
@@ -606,7 +608,7 @@ export function startAgentWorkspaces(db: Db, signal: AbortSignal, log: (line: st
     }
     while (!signal.aborted) {
       try {
-        await server.serve();
+        await section("agent-workspaces", () => server.serve());
       } catch (e) {
         log(`agent workspaces: ${(e as Error).stack ?? e}`);
       }

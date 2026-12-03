@@ -1,10 +1,11 @@
 // Build tasks: created by pipeline steps, claimed by workers that pull, run
 // on the worker, and reported back. Everything a worker sends is stored as
 // data; nothing here executes it, renders it or puts it in a prompt.
+import { createHash } from "node:crypto";
 import { currentJobId } from "../agents/call.ts";
 import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import {
-  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTasks, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
+  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
@@ -137,6 +138,55 @@ export async function createTaskSet(db: Db, ts: NewTask[]): Promise<number[]> {
 /** Queues a task. Used by pipeline steps and the CLI. */
 export async function createTask(db: Db, t: NewTask): Promise<number> {
   return (await createTaskSet(db, [t]))[0]!;
+}
+
+/**
+ * A finished task stays reusable this long after its end (createTaskOnce): long enough for a restarted run to come back to it,
+ * well inside ARTIFACT_KEEP_MS, so its artifacts and logs are still there to read.
+ */
+export const REUSE_ENDED_MS = 24 * 3600_000;
+
+/**
+ * A task's whole input, hashed: step, repo, item, head and base commits, requirements, plan, warm role and the patch. Two tasks
+ * with one key run the same steps on the same tree. Of a checked task (checked), so equal inputs written differently match.
+ */
+export function inputKeyOf(t: NewTask): string {
+  const h = createHash("sha256").update(JSON.stringify([t.step, t.repo, t.number ?? null, t.headSha, t.baseSha ?? null, t.requires ?? {}, t.plan, t.warm ?? null]));
+  return h.update("\0").update(t.patch ?? "").digest("hex");
+}
+
+/**
+ * Queues a task unless one of the same input (inputKeyOf) is there to wait for, and returns that task's id instead:
+ * - one the running job queued or took over whose input differs at most in the default-branch head (the environment's
+ *   definition, which moves while the job waits): while it is open; and with `own`, after it ended (done, failed or lost, within
+ *   REUSE_ENDED_MS) before `own.endedBefore`, is not in `own.read`, and no one read it but `own.stage` (build_tasks.read_by):
+ *   the job's run resumed from its park on the task (src/runner/park.ts), or from a restart, and reads the result it waited for,
+ *   as the wait in its process would have, also when the gate stage it resumes had read it before;
+ * - else one that is open, which becomes the running job's;
+ * - else one that finished its steps within REUSE_ENDED_MS and that `passed` reads as a clear pass.
+ * A cancelled task, a task whose result the run read, and another job's failed or lost task are never reused. Finding a task
+ * takes only row locks; a full queue refuses (429) only a new task.
+ */
+export async function createTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>, own?: { endedBefore: string; read: ReadonlySet<number>; stage: string | null }): Promise<{ id: number; reused: boolean }> {
+  const row = checked(t);
+  const inputKey = inputKeyOf(row);
+  const since = new Date(Date.now() - REUSE_ENDED_MS).toISOString();
+  const jobId = row.jobId ?? null;
+  if (jobId !== null) {
+    for (const e of await loadJobStepTasks(db, jobId, row, since)) {
+      if (e.inputKey === null || (e.inputKey !== inputKey && e.inputKey !== inputKeyOf({ ...row, baseSha: e.baseSha }))) continue;
+      const unread = own && !own.read.has(e.id) && (e.readBy === null || (own.stage !== null && e.readBy === own.stage));
+      if (e.open || (own && unread && e.state !== "cancelled" && e.endedAt !== null && e.endedAt < own.endedBefore)) return { id: e.id, reused: true };
+    }
+  }
+  const earlier = await loadInputTasks(db, inputKey, since);
+  const open = earlier.find((e) => e.open);
+  if (open) {
+    if (jobId !== null && open.jobId !== jobId) await moveTaskToJob(db, open.id, jobId);
+    return { id: open.id, reused: true };
+  }
+  for (const e of earlier) if (await passed(e.id)) return { id: e.id, reused: true };
+  return await createTaskRowOnce(db, { ...row, inputKey }).catch(mapped);
 }
 
 /** Queues a copy of each task under the running job; the whole set is refused (429) when the queue is full. Returns the new id per source id. */

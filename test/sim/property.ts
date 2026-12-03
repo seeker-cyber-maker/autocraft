@@ -190,9 +190,11 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
     // with the simulated GitHub, which changes before the mirror writes and emits (an implementation PR the task step opens,
     // an item an act closes), so it is checked only when no other act or step is in flight; a row that stays missing or
     // wrong is still found at the next quiet check.
-    let busy = 0, tasking = 0;
+    // `tasking`: the processes of the task steps in flight; a step of a process a restart stopped never ends and is not counted.
+    let busy = 0;
+    const tasking: number[] = [];
     const crossCheck = (): void => {
-      const quiet = busy + tasking <= 1;
+      const quiet = busy + tasking.filter((p) => p === s.state.process).length <= 1;
       const rows = rdb.prepare(`SELECT ${ROW_COLS.join(", ")} FROM item_state`).all() as Row[];
       const byId = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
       const live = rdb.prepare("SELECT id, repo, number, pushes FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; pushes: number }[];
@@ -232,15 +234,16 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
     // commit and the reducer's (GitHub closed an item the mirror has not read yet, events.ts emit), so the task step's end is
     // checked only when none is; the act or step checks once it ends.
     const wrap = (k: keyof CoreSteps): CoreSteps[typeof k] => async (...a: Parameters<CoreSteps["item"]>) => {
+      const process = s.state.process;
       if (k !== "task") busy++;
-      else tasking++;
+      else tasking.push(process);
       try {
         const r = await (realSteps[k] as CoreSteps["item"])(...a);
         if (k !== "task" || busy === 0) crossCheck();
         return r;
       } finally {
         if (k !== "task") busy--;
-        else tasking--;
+        else tasking.splice(tasking.indexOf(process), 1);
       }
     };
     const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), effects: wrap("effects"), sweep: wrap("sweep") as CoreSteps["sweep"] };

@@ -3,6 +3,7 @@
 import type { Db, Subscription } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { freshConfig } from "../control/settings.ts";
+import { outsideJob } from "../../runner/job-scope.ts";
 
 const SAFETY_MS = 10_000;
 
@@ -59,7 +60,8 @@ export async function readsUseApp(db?: Db): Promise<boolean> {
   if (!watched) return held?.app ?? false;
   const stale = watched.dialect === "postgres" ? !held || held.at === 0 || Date.now() - held.at >= SAFETY_MS : true;
   if (stale) {
-    const p = (inflight ??= refresh(watched).finally(() => { inflight = null; }));
+    const w = watched;
+    const p = (inflight ??= outsideJob(() => refresh(w)).finally(() => { inflight = null; }));
     await p;
   }
   return held?.app ?? false;

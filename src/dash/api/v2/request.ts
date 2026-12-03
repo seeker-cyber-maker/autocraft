@@ -15,7 +15,7 @@ import type { RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
 import { withdraw as withdrawSaid } from "../../../commands/withdraw.ts";
 
 /** Selected rows in one request. */
-const ITEMS_MAX = 100;
+export const ITEMS_MAX = 200;
 
 export async function enabled(db: Db): Promise<V2Enabled> {
   return { on: SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name)) };

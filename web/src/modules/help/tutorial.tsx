@@ -101,12 +101,11 @@ function RunnerStep({ done }: { done?: boolean }) {
               <Term term={t("Manual only")}>{t("only what you start or pick")}</Term>
               <Term term={t("My repos, task kinds")}>{t("narrow the other work")}</Term>
               <Term term={t("Keep free")}>{t("plan usage it leaves unused, 5-hour and weekly")}</Term>
-              <Term term={t("Max calls at once")}>{t("calls all your runners run together")}</Term>
             </Bullets>
           </div>
         </li>
         <li>
-          {t("Rename it on its row on the")} <A to="/connect">{t("Connect page")}</A>.
+          {t("Rename it and set its Max calls at once on its row on the")} <A to="/connect">{t("Connect page")}</A>.
         </li>
       </Steps>
       <Bullets>

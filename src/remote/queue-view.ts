@@ -19,7 +19,7 @@ import { scaled } from "./time-scale.ts";
 import { interactive } from "./interactive-slots.ts";
 import { POOL_ROOM_WAIT_MS } from "../stages/registry.ts";
 
-/** A fresh, ready Task Runner of a user who is not cooled off. `free`: slots without the fast lane its token does not use, within the user's Max calls at once. */
+/** A fresh, ready Task Runner of a user who is not cooled off. `free`: slots without the fast lane its token does not use, within its Max calls at once. */
 export type ReadyRunner = { tokenId: number; login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string>; items?: ItemFilter };
 
 export async function readyRunners(db: Db, nowMs: number): Promise<ReadyRunner[]> {

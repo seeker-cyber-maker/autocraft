@@ -19,8 +19,8 @@ import { ItemRef } from "../../ui/molecules/ItemRef";
 
 // ---- helpers -------------------------------------------------------------------
 
-const STATE_TONE: Record<JobState, Tone> = { queued: "neutral", running: "accent", done: "ok", failed: "bad", cancelled: "warn" };
-const STATE_LABEL: Record<JobState, string> = { queued: "Queued", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+const STATE_TONE: Record<JobState, Tone> = { queued: "neutral", running: "accent", waiting: "neutral", done: "ok", failed: "bad", cancelled: "warn" };
+const STATE_LABEL: Record<JobState, string> = { queued: "Queued", running: "Running", waiting: "Waiting", done: "Done", failed: "Failed", cancelled: "Cancelled" };
 export const JobBadge = ({ j }: { j: Job }) => (
   <Badge tone={STATE_TONE[j.state]}>{j.state === "running" && j.cancelRequested ? "Stopping" : STATE_LABEL[j.state]}</Badge>
 );
@@ -81,7 +81,7 @@ function SyncRuns({ runs, last }: { runs: SyncRun[]; last: string | null }) {
 
 // ---- jobs ----------------------------------------------------------------------
 
-const FILTERS: (JobState | "")[] = ["", "queued", "running", "done", "failed", "cancelled"];
+const FILTERS: (JobState | "")[] = ["", "queued", "running", "waiting", "done", "failed", "cancelled"];
 
 function Jobs({ selected }: { selected?: number }) {
   const navigate = useNavigate();
@@ -178,7 +178,7 @@ function RunnerLine({ o }: { o: PipelineOverview }) {
       <span className={cn("size-2 rounded-full", o.runner.alive ? "bg-ok" : "bg-bad")} aria-hidden />
       {o.runner.alive ? "Runner running" : o.runner.lastSeen ? `Runner not running since ${eventTime(o.runner.lastSeen)}: jobs wait until it starts` : "Runner not started: jobs wait until it starts"}
       {" · "}
-      {o.counts.running} running, {o.counts.queued} queued
+      {o.counts.running} running, {o.counts.queued} queued{o.counts.waiting ? `, ${o.counts.waiting} waiting` : ""}
     </span>
   );
 }
@@ -246,7 +246,7 @@ export function JobPanel({ params }: ViewProps) {
 function JobDetailView({ id, back }: { id: number; back?: boolean }) {
   const api = useApi();
   // The log tail is read from a file the job writes, which raises no change event: poll while the job runs.
-  const q = useQuery(`pipeline-job:${id}`, (a) => a.pipeline.job(id), { pollMs: (d) => (!d || d.state === "queued" || d.state === "running" ? 2000 : false) });
+  const q = useQuery(`pipeline-job:${id}`, (a) => a.pipeline.job(id), { pollMs: (d) => (!d || d.state === "queued" || d.state === "running" || d.state === "waiting" ? 2000 : false) });
   const j = q.data;
   useNow(j && (j.state === "queued" || j.state === "running") ? 1000 : undefined);
   const write = useWrite();
@@ -267,8 +267,8 @@ function JobDetailView({ id, back }: { id: number; back?: boolean }) {
           <h2 className="text-base font-semibold">Job #{id}</h2>
           {j && <span className="code text-sm text-ink/70">{j.step}</span>}
           {j && <JobBadge j={j} />}
-          {j && j.canCancel && (j.state === "queued" || j.state === "running") && !j.cancelRequested && (
-            <ConfirmButton className="ml-auto" label={j.state === "queued" ? "Cancel" : "Stop"} confirmLabel={j.state === "queued" ? "Cancel this job" : "Stop this job"} loading={write.busy === "cancel"} onConfirm={() => void write.run("cancel", () => api.pipeline.cancel(id))} />
+          {j && j.canCancel && (j.state === "queued" || j.state === "waiting" || j.state === "running") && !j.cancelRequested && (
+            <ConfirmButton className="ml-auto" label={j.state === "running" ? "Stop" : "Cancel"} confirmLabel={j.state === "running" ? "Stop this job" : "Cancel this job"} loading={write.busy === "cancel"} onConfirm={() => void write.run("cancel", () => api.pipeline.cancel(id))} />
           )}
         </div>
         <ErrorLine error={write.error ?? q.error?.message} className="mt-2" />

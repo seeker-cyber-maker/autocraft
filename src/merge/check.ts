@@ -113,7 +113,7 @@ export function queueText(v: Pick<View, "headline" | "label"> & { queue: View["q
   const q = v.queue;
   if (!q) return clip(v.headline || v.label);
   if (q.car) {
-    const car = t("Car {index} of {of} in the merge train", { index: q.car.index, of: q.car.of });
+    const car = t("Car {index} in the merge train", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
     if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
     return q.car.minutesLeft > 0 ? t("{car}: about {minutes} minutes of CI left", { car, minutes: q.car.minutesLeft }) : t("{car}: CI ends soon", { car });
   }

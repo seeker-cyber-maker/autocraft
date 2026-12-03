@@ -46,6 +46,8 @@ const readinessBadge = (h: RunnerInfo): { text: string; tone: Tone } => {
 const used = (w: UsageWindow | null | undefined) => (w ? `${Math.round(w.usedPercent)}%` : "–");
 
 const AGENT = "Agent access";
+/** The highest Max calls at once (MAX_CALLS_MAX on the server). */
+const MAX_CALLS = 64;
 const ANSWER = "Can send commands and approve merges";
 /** Answering works only through agent access: ticking it ticks agent access, and unticking agent access unticks it. */
 const withAgent = (s: LoginScopes, agent: boolean): LoginScopes => ({ agent, answer: agent && s.answer });
@@ -98,6 +100,61 @@ const dotted = (parts: ReactNode[]) =>
 /** The Agents page narrowed to one of the user's runners; a runner without a label narrows to the user. */
 const agentsOf = (login: string, r: RunnerInfo) => `/agents?${new URLSearchParams({ person: login, ...(r.label && { runner: r.label }) })}`;
 
+/** The runner's Max calls at once: a number from 1 to 64, saved on Enter or when the field loses focus. */
+function MaxCallsField({ r, name, onSaved }: { r: RunnerInfo; name: string; onSaved: (n: number) => void }) {
+  const api = useApi();
+  const write = useWrite({ latestOnly: true });
+  const [text, setText] = useState(String(r.maxCalls));
+  const [problem, setProblem] = useState<string | null>(null);
+  // A change from elsewhere (another tab, the CLI) shows while the field is not being edited.
+  const editing = useRef(false);
+  useEffect(() => {
+    if (!editing.current) setText(String(r.maxCalls));
+  }, [r.maxCalls]);
+  const valid = (v: string) => /^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= MAX_CALLS;
+  const save = () => {
+    editing.current = false;
+    if (!valid(text)) {
+      setProblem(t("Enter a whole number from 1 to {max}.", { max: MAX_CALLS }));
+      return;
+    }
+    setProblem(null);
+    const next = Number(text);
+    if (next === r.maxCalls) return;
+    void write.run("max-calls", async () => {
+      await api.runners.setMaxCalls(r.tokenId, next);
+      onSaved(next);
+    });
+  };
+  return (
+    <div className="flex flex-col gap-1">
+      <label className="flex items-center gap-3 text-sm text-ink/80 max-sm:justify-between">
+        <span>{t("Max calls at once")}</span>
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={MAX_CALLS}
+          step={1}
+          value={text}
+          invalid={!valid(text)}
+          onChange={(e) => {
+            editing.current = true;
+            setText(e.target.value);
+          }}
+          onBlur={save}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") save();
+          }}
+          aria-label={t("Max calls at once of {name}", { name })}
+          className="w-20 text-right"
+        />
+      </label>
+      <ErrorLine error={problem ?? write.error} />
+    </div>
+  );
+}
+
 /** Inline rename: the name in an input with Save and Cancel; 1 to 64 characters. */
 function RenameForm({ r, name, onDone }: { r: RunnerInfo; name: string; onDone: (renamed?: string) => void }) {
   const api = useApi();
@@ -144,6 +201,7 @@ function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renamed, setRenamed] = useState<string | null>(null);
+  const [maxSaved, setMaxSaved] = useState<number | null>(null);
   const renameButton = useRef<HTMLButtonElement>(null);
   const b = readinessBadge(r);
   const isNew = nowMs() - Date.parse(r.createdAt) < NEW_MS;
@@ -196,6 +254,7 @@ function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
           </>
         )}
         {renamed && <span className="sr-only">{t("Renamed to {name}", { name: renamed })}</span>}
+        {maxSaved !== null && <span className="sr-only">{t("Max calls at once saved: {n}", { n: maxSaved })}</span>}
       </p>
       {open && (
         <div className="space-y-3 border-t border-line px-3 py-3">
@@ -212,6 +271,7 @@ function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
               </span>
             )}
           </div>
+          <MaxCallsField r={r} name={name} onSaved={setMaxSaved} />
           <div className="text-xs text-ink/55">
             {dotted([
               r.harness && `${r.harness}${r.models.top ? ` · ${r.models.top}` : ""}`,

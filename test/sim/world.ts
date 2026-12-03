@@ -14,6 +14,7 @@ import type { SimWorld } from "./contract.ts";
 import { fakeGithub, type SimGithub } from "./github.ts";
 import { fakeRunners, type SimRunners } from "./runners.ts";
 import { fakePods, type SimPods } from "./pods.ts";
+import { forgetExecutingForTests } from "../../src/runner/core-steps.ts";
 
 /** The app's GitHub login, the author of its comments and the mention that addresses it. */
 export const SIM_APP = "autocraft-sim[bot]";
@@ -152,6 +153,11 @@ export type SimState = {
   runs: Map<string, SimRun[]>;
   /** The merge train's invariants broken where the fakes saw it: (a) in the default branch's push, (b) at every move of it. */
   trainFindings: TrainFinding[];
+  /**
+   * The runner process the core steps run in: a restart moves it. What a stopped process awaited at a seam never returns to it,
+   * as its job's process exited; the Task Runners finish its calls all the same.
+   */
+  process: number;
 };
 
 /**
@@ -234,7 +240,26 @@ export function holdsOf(state: SimState, sha: string): Set<ItemId> {
 export const pairKey = (a: ItemId, b: ItemId): string => (a < b ? `${a}|${b}` : `${b}|${a}`);
 
 /** The world with the simulator's own controls beside the contract's fakes. */
-export type Sim = SimWorld & { github: SimGithub; runners: SimRunners; pods: SimPods; clock: Clock; state: SimState };
+export type Sim = SimWorld & {
+  github: SimGithub; runners: SimRunners; pods: SimPods; clock: Clock; state: SimState;
+  /** The runner restarts (a deploy): the task step in flight stops where it waits, and the next one goes on from what it left. */
+  restart(): void;
+};
+
+/** `fns` whose calls made by a process that a restart stopped meanwhile never return (SimState.process). */
+function ofProcess<T extends object>(state: SimState, fns: T): T {
+  const never = (): Promise<never> => new Promise<never>(() => {});
+  return Object.fromEntries(Object.entries(fns).map(([k, f]) => [k, typeof f !== "function" ? f : async (...a: unknown[]) => {
+    const process = state.process;
+    try {
+      const r: unknown = await f(...a);
+      return process === state.process ? r : await never();
+    } catch (e) {
+      if (process !== state.process) return await never();
+      throw e;
+    }
+  }])) as T;
+}
 
 const sims = new WeakMap<SimWorld, Sim>();
 
@@ -269,14 +294,21 @@ export function simWorld(db: Db, start: string, o: SimOptions = {}): Sim {
   const state: SimState = {
     db, q: queryDb(db), clock: simClock(start), core: o.core ?? realCore,
     repos: new Map(), items: new Map(), writes: [], outsideI8: [], commanded: new Map(), seq: 0, emitted: 0,
-    semantic: new Set(), textual: new Set(), resolutions: new Map(), classEvents: [], graph: new Map(), runs: new Map(), trainFindings: [],
+    semantic: new Set(), textual: new Set(), resolutions: new Map(), classEvents: [], graph: new Map(), runs: new Map(), trainFindings: [], process: 0,
   };
   const pods = fakePods(state);
   const runners = fakeRunners(state, pods);
   const github = fakeGithub(state, o.ciMs ?? DEFAULT_CI_MS);
   const world: Sim = {
     db, clock: state.clock, github, runners, pods, state,
-    deps: { session: { turn: runners.turn, workspace: pods.workspace }, gate: { ...pods.gate, push: github.gatePush }, send: github.sendEffect, merge: github.mergeAdapter },
+    deps: {
+      session: { turn: runners.turn, earlierCall: runners.earlierCall, workspace: ofProcess(state, pods.workspace) },
+      gate: ofProcess(state, { ...pods.gate, push: github.gatePush }), send: github.sendEffect, merge: github.mergeAdapter,
+    },
+    restart() {
+      state.process++;
+      forgetExecutingForTests();
+    },
   };
   sims.set(world, world);
   return world;

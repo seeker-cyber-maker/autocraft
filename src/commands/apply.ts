@@ -1,9 +1,11 @@
 // Commands to intent (design 7.1): a command sets intent on the item row, queues a task, or both. An answer is the same
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
-import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
-import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manifest.ts";
+import { trackedDep } from "../owners.ts";
+import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
+import { ownedBy } from "../owners.ts";
 import { pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
@@ -43,6 +45,8 @@ export type ApplyContext = {
   said?: string;
   /** The links the item waits on (LinkFacts.waitsOn), with the head a pin was read at: what an `ignore` names. */
   linked?: readonly Linked[];
+  /** The pins not on their repo's default branch (LinkFacts.offDefault): what an `ignore <repo>@<commit>` names. */
+  offDefault?: readonly OffDefaultPin[];
   /** The tracked repos: an autorepin's target is read against them (TaskTrigger.upstream). Without them it names no upstream. */
   tracked?: readonly string[];
   /** The item's review since it was started, as the facts read it (reviewedOf). Absent: none has ended. */
@@ -168,6 +172,12 @@ const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
 /** A link the item waits on: the other item, and the head a pin was read at (null: a text link). */
 export type Linked = { item: ItemKey; head: string | null };
 
+/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
+function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
+  const m = parsePinRef(target);
+  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && (m.owner === null || ownedBy(p.upstream, m.owner)) && p.commit.startsWith(m.commit)) : [];
+}
+
 /** The links among `linked` to the pull request a target as written names. */
 function linkedNamed(linked: readonly Linked[], target: string): Linked[] {
   const ref = parsePrRef(target);
@@ -195,7 +205,7 @@ function partNamed(row: ItemRow, part: number | string): Part[] {
  * item does not wait on, update on a PR into another branch than the default one). `linked`: the items the item waits on
  * (LinkFacts.waitsOn). `branches`: a PR's base and its repo's default branch, as the mirror has them. Pure.
  */
-export function applicable(row: ItemRow, commands: Command[], linked: readonly Linked[] = [], branches?: { base: string; defaultBranch: string } | null): { ok: true } | { ok: false; line: string } {
+export function applicable(row: ItemRow, commands: Command[], linked: readonly Linked[] = [], branches?: { base: string; defaultBranch: string } | null, offDefault: readonly OffDefaultPin[] = []): { ok: true } | { ok: false; line: string } {
   const no = (line: string): { ok: false; line: string } => ({ ok: false, line });
   const ref = refText(row);
   if (row.state === "merged" || row.state === "closed") {
@@ -225,8 +235,8 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         break;
       case "ignore": {
         if (row.kind === "issue") return no(t("{ref} is an issue; ignore is for pull requests.", { ref }));
-        if (!linkedNamed(linked, c.target).length) {
-          return no(t("{ref} does not wait on {target}: ignore names a pull request of a tracked repository that it waits on.", { ref, target: c.target }));
+        if (!linkedNamed(linked, c.target).length && !pinsNamed(offDefault, c.target).length) {
+          return no(t("{ref} does not wait on {target}: ignore names a pull request of a tracked repository that it waits on, or a pin as <repo>@<commit> that is not on that repository's default branch.", { ref, target: c.target }));
         }
         break;
       }
@@ -583,6 +593,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         effects.push({
           item: row.item, as: by.login, key: `close:${itemId(row.item)}:${by.login}:${by.at}`, kind: "close", reason,
           ...(c.reason?.as === "duplicate" ? { duplicateOf: c.reason.of } : {}),
+          ...(c.comment ? { comment: `${by.login}: ${c.comment}` } : {}),
         });
         clearWork();
         lines.push(c.reason?.as === "duplicate"
@@ -593,7 +604,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "ignore": {
         // The ignore names the head the link was read at, so it holds for that link whatever the PR's head is now.
         for (const l of linkedNamed(o.linked ?? [], c.target)) {
-          if (!r.ignored.some((x) => x.item.repo === l.item.repo && x.item.number === l.item.number && x.head === l.head)) r.ignored = [...r.ignored, { item: l.item, head: l.head }];
+          if (!r.ignored.some((x) => x.item?.repo === l.item.repo && x.item?.number === l.item.number && x.head === l.head)) r.ignored = [...r.ignored, { item: l.item, head: l.head }];
+        }
+        for (const p of pinsNamed(o.offDefault ?? [], c.target)) {
+          if (!r.ignored.some((x) => x.pin?.repo === p.upstream && x.pin?.commit === p.commit && x.head === p.head)) r.ignored = [...r.ignored, { pin: { repo: p.upstream, commit: p.commit }, head: p.head }];
         }
         lines.push(t("Goes on without waiting for {target}.", { target: c.target }));
         break;
@@ -601,6 +615,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "weight":
         r.weight = Math.min(WEIGHT_MAX, Math.max(WEIGHT_MIN, Math.round(c.weight)));
         r.weightAuto = false;
+        r.weightGiven = true;
         lines.push(t("Weight {n}.", { n: r.weight }));
         break;
       case "take":

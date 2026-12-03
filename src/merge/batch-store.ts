@@ -11,6 +11,6 @@ export async function getBatch(db: Db, id: number): Promise<BatchView> {
   return (await loadBatch(db, id))!;
 }
 
-export async function updateBatch(db: Db, id: number, at: string, set: BatchPatch): Promise<void> {
-  await updateBatches(db, [{ id, at, set }]);
+export async function updateBatch(db: Db, repo: string, id: number, at: string, set: BatchPatch): Promise<void> {
+  await updateBatches(db, repo, [{ id, at, set }]);
 }

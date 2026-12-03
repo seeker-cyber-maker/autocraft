@@ -1,9 +1,10 @@
 // The environment claim and launcher pass (package build-a).
 import type { Db } from "../../db/index.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { loadTrackedRepos } from "../control/index.ts";
-import { loadBatchesByTask } from "../merge/index.ts";
+import { loadBatchesByTask, loadRepinMoversByTask } from "../merge/index.ts";
 import { loadStartedRefs } from "../control/started.ts";
 import { ENV_COLUMNS, hasPatchExpr, TASK_COLUMNS, toEnv, toEnvTask, toTask, type EnvDbRow, type RunningRow, type TaskDbRow } from "./rows.ts";
 import { loadSizings, loadWarmFacts } from "./sizes.ts";
@@ -19,7 +20,7 @@ export const CLAIM_CANDIDATES = 500;
  * candidates (without patches: `hasPatch` tells, `loadTasks` with `patch` reads the picked ones), the other enabled environments, the
  * tracked repos and the pending worker update; wave 2 what depends on the candidates: sizings, the warm
  * facts of the warm candidates' repos (when `warm` names the writer's image), the refs started in the candidates' repos and the merge
- * batches of the candidate tasks. Feature switches come from `config(db)`. 13 statements at most.
+ * batches and car repins of the candidate tasks. Feature switches come from `config(db)`. 14 statements at most.
  */
 export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm?: { version: string; rev: number; image: string | null }): Promise<ClaimInputs> {
   const q = queryDb(db);
@@ -34,15 +35,16 @@ export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm
   const candidates = (queued as TaskDbRow[]).map(toTask);
   const repos = [...new Set(candidates.map((t) => t.repo))];
   const warmRepos = [...new Set(candidates.filter((t) => t.step === WARM_STEP).map((t) => t.repo))];
-  const [sizings, warmFacts, started, batches] = await db.together(async () => await Promise.all([
+  const [sizings, warmFacts, started, batches, repinMovers] = await db.together(async () => await Promise.all([
     repos.length ? loadSizings(db, repos) : Promise.resolve(new Map()),
     warm?.image && warmRepos.length ? loadWarmFacts(db, warmRepos, { version: warm.version, rev: warm.rev, image: warm.image }) : Promise.resolve(new Map()),
     repos.length ? loadStartedRefs(db, { repos }) : Promise.resolve(new Set<string>()),
     candidates.length ? loadBatchesByTask(db, candidates.map((t) => t.id)) : Promise.resolve(new Map()),
+    candidates.length ? loadRepinMoversByTask(db, candidates.filter((t) => t.step === "merge-repin").map((t) => t.id)) : Promise.resolve(new Map<number, number[]>()),
   ]));
   return {
     env: envRows[0] ? toEnv(envRows[0] as EnvDbRow, [], nowMs) : null, running: Number(running?.n ?? 0), candidates, otherEnvs: (others as EnvDbRow[]).map((r) => toEnv(r, [], nowMs)),
-    sizings, warm: warmFacts, startedRefs: started, batches, tracked, pendingUpdate: update.pending,
+    sizings, warm: warmFacts, startedRefs: started, batches, repinMovers, tracked, pendingUpdate: update.pending,
   };
 }
 
@@ -99,7 +101,8 @@ export async function savePodRuns(db: Db, rows: { taskId: number; patch: PodRunP
     const k = cols.join(",");
     (groups.get(k) ?? groups.set(k, []).get(k)!).push({ taskId: r.taskId, patch: r.patch as Record<string, unknown> });
   }
-  return await db.write(async () => {
+  // Values computed before the write, set on the tasks' own rows: a row write.
+  return await retryRows(db, () => atomically(db, groups.size, async () => {
     let changed = 0;
     for (const [k, group] of groups) {
       const cols = k.split(",");
@@ -108,7 +111,7 @@ export async function savePodRuns(db: Db, rows: { taskId: number; patch: PodRunP
       else changed += await kx.updateFrom(db, "build_pod_runs", ["task_id"], group.map((g) => ({ task_id: g.taskId, ...g.patch }) as unknown as Record<string, never>), cols);
     }
     return changed;
-  });
+  }));
 }
 
 /** Deletes the pod runs of tasks; returns how many. 1 statement. */

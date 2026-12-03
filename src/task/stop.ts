@@ -50,11 +50,14 @@ async function endSessionWork(db: Db, s: ItemSession, at: string, reason: string
  * The work of tasks the reducer just cancelled: the model calls bound to the workspaces their open runs and sessions work in,
  * and a pushing task's push-check call, are withdrawn; a read-only task's session ends with its workspace (it served only that
  * task); a pushing task's gate build tasks are cancelled once the caller's transaction commits. A pushing session stays for the item's next task, which reseeds it; it
- * ends with the item (endItemSessions). Tasks that are not cancelled, or gone, are left alone.
+ * ends with the item (endItemSessions). A task that ended `done` (its last run lost with no try left, or any outcome) has only
+ * its gate build tasks cancelled: a lost run leaves them for the next try (src/runner/core-steps.ts lose). Live or gone tasks
+ * are left alone.
  */
 export async function stopTasks(db: Db, ids: readonly number[], at: string): Promise<void> {
   for (const id of new Set(ids)) {
     const task = await loadTask(db, id);
+    if (task?.state === "done" && task.pushes) db.afterCommit(async () => { await cancelGateBuildTasks(db, task); });
     if (!task || task.state !== "cancelled") continue;
     const reason = `withdrawn: task ${task.id} (${task.kind}) was cancelled`;
     const sessions = task.sessionId === null ? [] : (await sessionsOf(db, task.item)).filter((s) => s.id === task.sessionId && s.state === "live");

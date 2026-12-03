@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { mergeDomain } from "../../db/domains.ts";
 import { addAudit } from "../control/index.ts";
 import { batchViews, refOf, toBatchView } from "./read.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON } from "./types.ts";
@@ -70,7 +71,7 @@ export async function loadBatchesByTask(db: Db, taskIds: number[]): Promise<Map<
   return out;
 }
 
-/** Opens a batch in one `db.write`: branch name, batch row, member rows and the `batch-start` audit row. */
+/** Opens a batch in one `db.write` under the repo's merge domain, as the train's car openings: branch name, batch row, member rows and the `batch-start` audit row. */
 export async function openBatch(db: Db, b: NewBatch): Promise<{ id: number; branch: string }> {
   const q = queryDb(db);
   return await db.write(async () => {
@@ -88,7 +89,7 @@ export async function openBatch(db: Db, b: NewBatch): Promise<{ id: number; bran
       await q.run(q.k.insertInto("merge_batch_prs").values(values));
     await addAudit(db, [{ login: "batch", action: "batch-start", target: `${b.repo}:${branch}`, at: b.at, details: { run: b.runId, base: b.baseSha, prs: b.prs } }]);
     return { id, branch };
-  });
+  }, { locks: [mergeDomain(b.repo)] });
 }
 
 const COLUMN_TYPE = {
@@ -99,7 +100,7 @@ const COLUMN_TYPE = {
 type Changed = { id: number; repo: string; branch: string };
 
 /** The updates of `updateBatches`, returning each changed batch's repo and branch. */
-async function applyUpdates(db: Db, rows: BatchUpdate[]): Promise<Changed[]> {
+async function applyUpdates(db: Db, repo: string, rows: BatchUpdate[]): Promise<Changed[]> {
   if (rows.length === 0) return [];
   const q = queryDb(db);
   const k = q.k as any;
@@ -122,17 +123,17 @@ async function applyUpdates(db: Db, rows: BatchUpdate[]): Promise<Changed[]> {
         { id: "bigint", at: "text", ...Object.fromEntries(cols.map((c) => [c, COLUMN_TYPE[c]])) }, "v");
       changed.push(...(await q.all(k.updateTable("merge_batches").from(v)
         .set((eb: any) => ({ ...Object.fromEntries(cols.map((c) => [c, eb.ref(`v.${c}`)])), updated_at: eb.ref("v.at") }))
-        .where((eb: any) => eb.and([eb("merge_batches.id", "=", eb.ref("v.id")), ...(only ? [eb("merge_batches.state", "in", only)] : [])]))
+        .where((eb: any) => eb.and([eb("merge_batches.id", "=", eb.ref("v.id")), eb("merge_batches.repo", "=", repo), ...(only ? [eb("merge_batches.state", "in", only)] : [])]))
         .returning(["merge_batches.id as id", "merge_batches.repo as repo", "merge_batches.branch as branch"])) as Changed[]));
     }
   }
   return changed;
 }
 
-/** Updates batches with `kx.updateFrom`; `onlyIf` is the compare-and-set. Returns the ids changed. */
-export async function updateBatches(db: Db, rows: BatchUpdate[]): Promise<number[]> {
+/** Updates batches of `repo` with `kx.updateFrom`, under the repo's merge domain; `onlyIf` is the compare-and-set. Returns the ids changed. */
+export async function updateBatches(db: Db, repo: string, rows: BatchUpdate[]): Promise<number[]> {
   if (rows.length === 0) return [];
-  return (await db.write(async () => await applyUpdates(db, rows))).map((c) => c.id);
+  return (await db.write(async () => await applyUpdates(db, repo, rows), { locks: [mergeDomain(repo)] })).map((c) => c.id);
 }
 
 

@@ -239,7 +239,8 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         branches.set(`${repo}:${to}`, from);
         return ok();
       }
-      case "diff": return ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+      // The simulated trees hold none of the files a dependency reader reads: a name-only diff limited to paths lists none.
+      case "diff": return a.includes("--name-only") && a.includes("--") ? ok("") : ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
       default: return miss(`git ${a[0]}`);
     }
   };
@@ -306,11 +307,11 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         if (!car.members.every((m) => rows.get(`${repo}#${m.number}`)?.mergeQueued?.head === m.head)) return { ok: false, error: NOT_GRANTED };
         const fork = `sim/${repo}`;
         branches.set(`${repo}:${car.branch}`, car.tip);
-        await updateCars(db, [{ id: car.id, at: stamp(), set: { fork } }]);
+        await updateCars(db, repo, [{ id: car.id, at: stamp(), set: { fork } }]);
         const key = await gh.openOwnPr({ repo, branch: car.branch, head: car.tip, title: `Integration batch ${car.branch}`, failing: null, car: car.id });
         const opened = { number: key.number, url: `https://github.com/${fork}/pull/${key.number}` };
         const prAt = stamp();
-        const changed = await updateCars(db, [{ id: car.id, at: prAt, set: { state: "open", pr: opened, prAt }, onlyIf: ["checking"] }]);
+        const changed = await updateCars(db, repo, [{ id: car.id, at: prAt, set: { state: "open", pr: opened, prAt }, onlyIf: ["checking"] }]);
         if (!changed.length) {
           await gh.close(key, SIM_APP);
           return { ok: false, error: CAR_ENDED };
@@ -328,7 +329,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         const set: CarPatch = {};
         if (ids.join() !== [...car.runIds].sort((x, y) => x - y).join()) set.runIds = ids;
         if (r.first && car.firstFailedAt === null) { set.firstFailedAt = r.first.at; set.failedJob = r.first.job; }
-        if (Object.keys(set).length) await updateCars(db, [{ id: car.id, at: stamp(), set }]);
+        if (Object.keys(set).length) await updateCars(db, repo, [{ id: car.id, at: stamp(), set }]);
         return { state: r.state, runs, first: r.first, at: stamp(), ended: runs.length > 0 && runs.every((x) => x.conclusion !== null) };
       },
       async failing(car) {
@@ -337,7 +338,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
       async rerunFailed(car, runIds) {
         if (!runIds.length) return false;
         const at = stamp();
-        await updateCars(db, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null } }]);
+        await updateCars(db, repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null } }]);
         let all = true;
         for (const id of runIds) all = (await gh.rerunFailed(id)) && all;
         return all;

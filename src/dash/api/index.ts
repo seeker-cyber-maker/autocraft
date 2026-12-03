@@ -203,6 +203,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/runners/revoke", runners.revoke),
     post("/api/runners/scopes", runners.scopes),
     post("/api/runners/rename", runners.rename),
+    post("/api/runners/settings", runners.settings),
     get("/api/model-queue", modelQueue.get),
     post("/api/model-queue/:id/pick", modelQueue.pick),
     post("/api/model-queue/:id/unpick", modelQueue.unpick),

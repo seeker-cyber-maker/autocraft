@@ -1,20 +1,19 @@
-// Per-person Task Runner settings: the keys `repos`, `skip_tasks`, `task_items`, `manual_only`, `max_calls`, `reserve_five_hour`,
+// Per-person Task Runner settings: the keys `repos`, `skip_tasks`, `task_items`, `manual_only`, `reserve_five_hour`,
 // `reserve_weekly`, `interactive_slots`, `runner_private`, `fix_red_main`, `fix_red_main_repos` of `user_settings` (package runners-b).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { addAudit, type NewAudit } from "../control/index.ts";
-import { DEFAULT_MAX_CALLS, FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, MAX_CALLS_MAX } from "./calls-shared.ts";
+import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY } from "./calls-shared.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
 import type { LowerLogin, Reserve, UserSettings } from "./types.ts";
 
 export const DEFAULT_RESERVE: Reserve = { fiveHour: 20, weekly: 20 };
 export const MAX_RESERVE = 90;
-export { DEFAULT_MAX_CALLS, MAX_CALLS_MAX };
 export const INTERACTIVE_SLOTS_MAX = 4;
 
 const KEY = {
-  repos: "repos", skipTasks: "skip_tasks", taskItems: "task_items", manualOnly: "manual_only", maxCalls: "max_calls",
+  repos: "repos", skipTasks: "skip_tasks", taskItems: "task_items", manualOnly: "manual_only",
   fiveHour: "reserve_five_hour", weekly: "reserve_weekly", interactiveSlots: "interactive_slots", runnerPrivate: "runner_private",
   fixRedMain: FIX_RED_MAIN_KEY, fixRedMainRepos: FIX_RED_MAIN_REPOS_KEY,
 } as const;
@@ -43,7 +42,6 @@ export function settingsFrom(rows: readonly { key: string; value: string }[]): U
   return {
     reserve: { fiveHour: intIn(v.get(KEY.fiveHour), 0, MAX_RESERVE) ?? DEFAULT_RESERVE.fiveHour, weekly: intIn(v.get(KEY.weekly), 0, MAX_RESERVE) ?? DEFAULT_RESERVE.weekly },
     repos: stringList(v.get(KEY.repos)).sort(),
-    maxCalls: intIn(v.get(KEY.maxCalls), 1, MAX_CALLS_MAX) ?? DEFAULT_MAX_CALLS,
     interactiveSlots: intIn(v.get(KEY.interactiveSlots), 0, INTERACTIVE_SLOTS_MAX),
     manualOnly: v.get(KEY.manualOnly) === "1",
     skipTasks: stringList(v.get(KEY.skipTasks)),
@@ -99,7 +97,6 @@ function storedOf(s: UserSettings): Stored[] {
     { key: KEY.skipTasks, value: s.skipTasks.length ? JSON.stringify(s.skipTasks) : null },
     { key: KEY.taskItems, value: s.taskItems === "all" ? null : s.taskItems },
     { key: KEY.manualOnly, value: s.manualOnly ? "1" : null },
-    { key: KEY.maxCalls, value: s.maxCalls === DEFAULT_MAX_CALLS ? null : String(s.maxCalls) },
     { key: KEY.fiveHour, value: s.reserve.fiveHour === dflt.reserve.fiveHour ? null : String(s.reserve.fiveHour) },
     { key: KEY.weekly, value: s.reserve.weekly === dflt.reserve.weekly ? null : String(s.reserve.weekly) },
     // The default of an unset value depends on the person's role, so an explicit value is always kept.
@@ -134,7 +131,6 @@ export async function saveUserSettings(db: Db, login: string, patch: Partial<Use
     if (!same(was.skipTasks, next.skipTasks)) rows.push(audit("my-tasks", { skipTasks: next.skipTasks, was: was.skipTasks }));
     if (was.taskItems !== next.taskItems) rows.push(audit("task-items", { items: next.taskItems, was: was.taskItems }));
     if (was.manualOnly !== next.manualOnly) rows.push(audit("manual-only", { manualOnly: next.manualOnly }));
-    if (was.maxCalls !== next.maxCalls) rows.push(audit("max-calls", { maxCalls: next.maxCalls, was: was.maxCalls }));
     if (!same(was.reserve, next.reserve)) rows.push(audit("usage-reserve", { reserve: next.reserve, was: was.reserve }));
     if (was.interactiveSlots !== next.interactiveSlots) rows.push(audit("interactive-slots", { interactiveSlots: next.interactiveSlots, was: was.interactiveSlots }));
     if (was.runnerPrivate !== next.runnerPrivate) rows.push(audit("runner-private", { runnerPrivate: next.runnerPrivate }));

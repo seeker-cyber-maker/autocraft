@@ -64,8 +64,8 @@ both("updateBatches: compare-and-set holds", async (db) => {
   await seed(db, 2);
   const id = (await loadActiveBatches(db)).find((b) => b.repo === "app")!.id;
   // The batch is open, so a row that expects it checking changes nothing.
-  assert.deepEqual(await updateBatches(db, [{ id, at: T0, set: { state: "failed", summary: "x" }, onlyIf: ["checking"] }]), []);
-  assert.deepEqual(await updateBatches(db, [{ id, at: T0, set: { state: "failed", summary: "x", retries: 2 }, onlyIf: ["open"] }]), [id]);
+  assert.deepEqual(await updateBatches(db, "app", [{ id, at: T0, set: { state: "failed", summary: "x" }, onlyIf: ["checking"] }]), []);
+  assert.deepEqual(await updateBatches(db, "app", [{ id, at: T0, set: { state: "failed", summary: "x", retries: 2 }, onlyIf: ["open"] }]), [id]);
   const b = (await loadBatches(db, [id])).get(id)!;
   assert.equal(b.state, "failed");
   assert.equal(b.retries, 2);

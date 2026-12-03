@@ -3,13 +3,15 @@
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically } from "../../db/rows.ts";
 import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
 import { NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import { DEFAULT_MAX_CALLS, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
+import { DEFAULT_MAX_CALLS, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
+import { maxCallsOf } from "./helpers.ts";
 import { unlease } from "./calls-unlease.ts";
 
 /**
@@ -68,11 +70,11 @@ export function credentialLive(eb: Eb, tokenIdRef: string, nowIso: string): Expr
 }
 
 /** The role of a live Task Runner credential's user and whether its helper marked itself idle; null when the credential is gone or expired. */
-export async function loadRunnerRole(db: Db, tokenId: number, now: number): Promise<{ role: string; idleClaimAt: number | null } | null> {
+export async function loadRunnerRole(db: Db, tokenId: number, now: number): Promise<{ role: string; idleClaimAt: number | null; maxCalls: number } | null> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.access as a", "a.login", "t.login").leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
-    .select(["a.role", "h.idle_claim_at"]).where("t.id", "=", tokenId).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()));
-  return r ? { role: r.role, idleClaimAt: r.idle_claim_at } : null;
+    .select(["a.role", "h.idle_claim_at", "h.max_calls"]).where("t.id", "=", tokenId).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()));
+  return r ? { role: r.role, idleClaimAt: r.idle_claim_at, maxCalls: maxCallsOf(r.max_calls) } : null;
 }
 
 const LEASE_COLS = ["c.id", "c.job_id", "c.run_id", "c.user_login", "c.prompt_id", "c.items", "c.repo", "c.root", "c.lease_secret_hash", "c.token_id", "c.tier", "c.model", "c.asked_model", "c.step", "c.attempt", "c.max_attempts", "c.leased_at", "c.parent_id", "c.for_login", "c.refusals", "c.setup_retries", "c.lease_timeout_ms", "c.started_at"] as const;
@@ -125,16 +127,20 @@ export async function loadLeaseBundle(db: Db, secret: string, now: number): Prom
   return f ? { lease: f.lease, bundle: f.bundle!, harness: f.harness, harnessVersion: f.harnessVersion, referenceRepo: f.referenceRepo } : null;
 }
 
-/** Fast path of a heartbeat: one compare-and-set update guarded by the lease, the lost test and a valid credential. */
+/**
+ * Fast path of a heartbeat: one compare-and-set update guarded by the lease, the lost test and a valid credential. It
+ * takes only row locks: it writes the leased call's own heartbeat, progress and start time, and its guard reads rows whose
+ * change it races with anyway (a lease that ends a moment later is found by the next heartbeat).
+ */
 export async function heartbeatLease(db: Db, secret: string, h: { progress: string | null; phase: string | null }, now: number): Promise<{ runId: number | null } | null> {
   if (!validSecret(secret)) return null;
   const q = queryDb(db);
-  const r = await q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
+  const r = await atomically(db, 1, () => q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
     heartbeat_at: now, ...(h.progress !== null && { progress: h.progress }),
     ...(h.phase === "running" && { started_at: eb.case().when("started_at", "is", null).then(now).else(eb.ref("started_at")).end() }),
   })).where("lease_secret_hash", "=", sha256hex(secret)).where("state", "=", "leased")
     .where((eb) => eb.not(lostLeaseExpr(db, eb, now))).where((eb) => credentialLive(eb, "remote_calls.token_id", new Date(now).toISOString()))
-    .returning(["id", "run_id"]));
+    .returning(["id", "run_id"])));
   if (!r) {
     // No row: the lease is lost, ended or its credential gone; the slow path ends it as needed and the route answers 410.
     await findLease(db, secret, now);
@@ -151,30 +157,31 @@ export async function deleteOrphanHelpers(db: Db): Promise<number> {
   return Number(r.changes);
 }
 
-/** The leases `loginExpr` holds outside the own lane, as a scalar subquery (the count `Max calls at once` limits). */
-export function leasedCountExpr(db: Db, eb: Eb, loginExpr: Ex): Expression<number> {
+/** The leases the runner credential `tokenExpr` holds outside the own lane, as a scalar subquery (the count its Max calls at once limits). */
+export function leasedCountExpr(db: Db, eb: Eb, tokenExpr: Ex): Expression<number> {
   const w = schemaEb(eb) as any;
   return w.selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "pl")).select((e: any) => e.fn.coalesce(e.fn.sum(e.case().when("pl.own_lane", "=", 1).then(0).else(1).end()), e.lit(0)).as("n"))
-    .where("pl.state", "=", literal("leased")).where(ciEq(db, "pl.user_login", loginExpr));
+    .where("pl.state", "=", literal("leased")).where("pl.token_id", "=", tokenExpr);
+}
+
+/** A runner's Max calls at once from its `remote_helpers` row (`h`): the stored value, else DEFAULT_MAX_CALLS. */
+export function maxCallsExpr(eb: Eb, h: string): Expression<number> {
+  const w = eb as any;
+  const v = w.ref(`${h}.max_calls`);
+  return w.case().when(w.between(v, 1, MAX_CALLS_MAX)).then(v).else(w.lit(DEFAULT_MAX_CALLS)).end();
 }
 
 /**
  * On a `remote_calls` row that has a pick: the pick no longer counts at `now`, as its time is up or its picker cannot take it now: no fresh Task Runner
- * credential that is not cooling off, or already at its Max calls at once.
+ * credential that is not cooling off and is below its Max calls at once.
  */
 export function pickLapsedExpr(db: Db, eb: Eb, now: number): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
   const one = w.lit(1).as("one");
   const login = ref<string>("remote_calls.picked_by");
-  // The picker's Max calls at once: its stored row, else DEFAULT_MAX_CALLS.
-  const value = w.cast(w.case().when("ps.key", "=", MAX_CALLS_KEY).then(w.ref("ps.value")).end(), "bigint");
-  const max = w.fn.coalesce(schemaEb(w).selectFrom("main.user_settings as ps").select(value.as("v")).where("ps.login", "=", login).where("ps.key", "=", MAX_CALLS_KEY)
-    .where(w.between(value, 1, MAX_CALLS_MAX)), w.lit(DEFAULT_MAX_CALLS));
-  const picker = w.and([
-    w.exists(schemaEb(w).selectFrom("main.remote_helpers as ph").innerJoin("main.mcp_tokens as pt", "pt.id", "ph.token_id").select(one)
-      .where("ph.login", "=", login).where("pt.kind", "=", "runner").where("pt.expires_at", ">", new Date(now).toISOString()).where("ph.reported_at", ">=", now - STATUS_FRESH_MS)
-      .where((e: any) => e.not(e.exists(schemaEb(e).selectFrom("main.remote_runner_cooloffs as pc").select(one).where("pc.token_id", "=", e.ref("ph.token_id")).where("pc.until", ">", now))))),
-    w(leasedCountExpr(db, w, login), "<", max),
-  ]);
+  const picker = w.exists(schemaEb(w).selectFrom("main.remote_helpers as ph").innerJoin("main.mcp_tokens as pt", "pt.id", "ph.token_id").select(one)
+    .where("ph.login", "=", login).where("pt.kind", "=", "runner").where("pt.expires_at", ">", new Date(now).toISOString()).where("ph.reported_at", ">=", now - STATUS_FRESH_MS)
+    .where((e: any) => e.not(e.exists(schemaEb(e).selectFrom("main.remote_runner_cooloffs as pc").select(one).where("pc.token_id", "=", e.ref("ph.token_id")).where("pc.until", ">", now))))
+    .where((e: any) => e(leasedCountExpr(db, e, e.ref("ph.token_id")), "<", maxCallsExpr(e, "ph"))));
   return w.or([w("pick_until", "<", now), w.not(picker)]);
 }

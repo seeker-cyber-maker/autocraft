@@ -18,6 +18,8 @@ cd "$(dirname "$0")/.."
 IMAGE="${AUTOCRAFT_TEST_PG_IMAGE:-postgres:18}"
 # Size limit of the tmpfs the data lives on. The suite's databases, 20 MB each, are dropped when their test file ends.
 TMPFS_SIZE="${AUTOCRAFT_TEST_PG_TMPFS:-12g}"
+# The server's max_connections (the load test runs at production's 200).
+MAX_CONNECTIONS="${AUTOCRAFT_TEST_PG_MAX_CONNECTIONS:-400}"
 DEFAULT_TESTS=(test/pg-db.test.ts test/itemtools-pg.test.ts test/pg-copy.test.ts test/kx.test.ts test/portable.test.ts test/pg-upgrade.test.ts)
 
 # Rootless Docker listens on a per-user socket; use it when DOCKER_HOST is unset and it exists.
@@ -46,7 +48,7 @@ start() {
     --tmpfs "/var/lib/postgresql:rw,size=${TMPFS_SIZE}" "$IMAGE" \
     -c unix_socket_directories=/var/run/postgresql,/socket \
     -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c wal_level=minimal -c max_wal_senders=0 \
-    -c autovacuum=off -c jit=off -c checkpoint_timeout=1d -c max_wal_size=2GB -c shared_buffers=512MB -c max_connections=400)
+    -c autovacuum=off -c jit=off -c checkpoint_timeout=1d -c max_wal_size=2GB -c shared_buffers=512MB -c max_connections=${MAX_CONNECTIONS})
   # The image's init runs a server on the Unix socket only, then restarts it on TCP: ready means ready over TCP.
   for _ in $(seq 1 120); do
     if docker exec "$id" pg_isready -q -h 127.0.0.1 -U postgres 2>/dev/null; then

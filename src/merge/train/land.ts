@@ -86,7 +86,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
   const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
   if (!stale.length || ctx.dryRun) return train;
   const at = ctx.now.toISOString();
-  await updateCars(ctx.db, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land" }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land" }, onlyIf: ACTIVE_BATCH })));
   for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
   return { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
 }
@@ -146,7 +146,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
         // A read that failed fewer than REVIEW_READ_FAILURES times skips the pass and leaves the car as it is.
         if (!out.length) return train;
         const why = out[0]![1];
-        await updateCars(ctx.db, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+        await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
         return train;
       }
@@ -160,8 +160,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     if (r.code !== 0) {
       const why = (r.stderr || r.stdout).replace(/\s+/g, " ").trim().slice(0, 300) || `exit code ${r.code}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
-      if (plan.kind === "single") await updateCars(ctx.db, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
-      else await updateCars(ctx.db, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+      if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+      else await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
       // A push the rules refuse waits for a person; any other refusal (the default branch moved, GitHub or the network) is read
       // again by the next pass, which sees the new head as an outside push if it moved.
       const person = PERSON_REFUSAL.test(why);
@@ -227,7 +227,7 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
   const runId = `train:${repo}:${at}`;
   for (const c of landing) {
     await recordCarLanded(ctx.db, {
-      car: c.id, at, mainSha: sha, runId, by: ACTOR,
+      repo, car: c.id, at, mainSha: sha, runId, by: ACTOR,
       members: c.members.filter((m) => !moved.has(m.number)).map((m) => ({ number: m.number, head: m.head, path: approver.get(m.number) === null ? "rule" : "maintainer" })),
     });
   }

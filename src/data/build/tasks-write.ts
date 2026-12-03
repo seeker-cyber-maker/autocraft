@@ -1,9 +1,11 @@
 // Task writers (package build-a).
+import { envDomain } from "../../db/domains.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
-import { removeArtifactRows } from "./artifacts.ts";
+import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
 import { taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
 import { loadCancelIds, loadCloneSources, loadTasks } from "./tasks-load.ts";
@@ -11,6 +13,8 @@ import { ARTIFACT_KEEP_MS, KEEP_MS, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_LOG_BYTES, 
 import type { CancelOutcome, NewTask, PodRun, SandboxEnv, TaskRecord, TaskResult, TaskState } from "./types.ts";
 
 const OPEN = ["claimed", "running"];
+/** Tasks of one input loadInputTasks reads: an open one and a few that finished. */
+const REUSE_CANDIDATES = 5;
 
 /**
  * One multi-row insert returning the ids in order, after the queue cap check: the whole set is refused (`QueueFullError`) when
@@ -30,12 +34,63 @@ export async function createTasks(db: Db, rows: NewTask[]): Promise<number[]> {
         job_id: t.jobId ?? null, step: t.step, repo: t.repo, number: t.number ?? null, head_sha: t.headSha, base_sha: t.baseSha ?? null,
         requires: JSON.stringify(t.requires ?? {}), priority: t.priority ?? 0, plan: JSON.stringify(t.plan), state: "queued", queued_at: at,
         patch: t.patch ?? null, warm_key: t.warm?.key ?? null, warm_role: t.warm?.role ?? null, warm_image: t.warmImage ?? null,
-        warm_version: t.warmVersion ?? null, warm_rev: t.warmRev ?? null,
+        warm_version: t.warmVersion ?? null, warm_rev: t.warmRev ?? null, input_key: t.inputKey ?? null,
       }))).returning("id"));
       ids.push(...out.map((r) => r.id));
     }
     return ids;
   });
+}
+
+/**
+ * The open task of `row.inputKey`, now a task of `row.jobId` (the run that waits for it), else a new task (createTasks, so a
+ * full queue refuses it). The lookup and the insert share one write under the writer lock, so two callers with one key get one
+ * task; the unique index build_tasks_input_open holds one open task per key as well. 2 statements when a task is found, 3 when
+ * one is queued.
+ */
+export async function createTaskOnce(db: Db, row: NewTask & { inputKey: string }): Promise<{ id: number; reused: boolean }> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const open = await q.get(q.k.selectFrom("build_tasks").select(["id", "job_id"]).where("input_key", "=", row.inputKey).where("state", "in", ["queued", ...OPEN]).limit(1));
+    if (open) {
+      if (row.jobId != null && open.job_id !== row.jobId) await q.run(q.k.updateTable("build_tasks").set({ job_id: row.jobId }).where("id", "=", open.id));
+      return { id: open.id, reused: true };
+    }
+    return { id: (await createTasks(db, [row]))[0]!, reused: false };
+  });
+}
+
+/** The tasks of input `key` that are open or finished their steps (`done`) at or after `endedSince`, newest first: id, whether it is open, and its job. 1 statement. */
+export async function loadInputTasks(db: Db, key: string, endedSince: string): Promise<{ id: number; open: boolean; jobId: number | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks").select(["id", "state", "job_id"]).where("input_key", "=", key)
+    .where((eb) => eb.or([eb("state", "in", ["queued", ...OPEN]), eb.and([eb("state", "=", "done"), eb("ended_at", ">=", endedSince)])])).orderBy("id", "desc").limit(REUSE_CANDIDATES), { label: "build.loadInputTasks" });
+  return rows.map((r) => ({ id: r.id, open: r.state !== "done", jobId: r.job_id }));
+}
+
+/**
+ * Job `jobId`'s tasks of `step` at `headSha` in `repo` (on item `number`) that are open or ended (in any way) at or after `endedSince`, newest first:
+ * id, state, end, whether it is open, its default-branch head and its input key. 1 statement.
+ */
+export async function loadJobStepTasks(db: Db, jobId: number, at: { repo: string; number?: number | null; step: string; headSha: string }, endedSince: string): Promise<{ id: number; state: TaskState; endedAt: string | null; open: boolean; baseSha: string | null; inputKey: string | null; readBy: string | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks").select(["id", "state", "ended_at", "base_sha", "input_key", "read_by"]).where("job_id", "=", jobId)
+    .where("repo", "=", at.repo).$if(at.number != null, (b) => b.where("number", "=", at.number!)).where("step", "=", at.step).where("head_sha", "=", at.headSha)
+    .where((eb) => eb.or([eb("state", "not in", [...TERMINAL]), eb("ended_at", ">=", endedSince)])).orderBy("id", "desc").limit(REUSE_CANDIDATES), { label: "build.loadJobStepTasks" });
+  return rows.map((r) => ({ id: r.id, state: r.state as TaskState, endedAt: r.ended_at, open: !(TERMINAL as readonly string[]).includes(r.state), baseSha: r.base_sha, inputKey: r.input_key, readBy: r.read_by }));
+}
+
+/** Marks ended task `id` read by `by` (a task run's stage, or a job), with its row lock only. 1 statement. */
+export async function markTaskRead(db: Db, id: number, by: string): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("build_tasks").set({ read_by: by }).where("id", "=", id))));
+}
+
+/** Makes open task `id` a task of job `jobId` (the run that now waits for it), with its row lock only. 1 statement. */
+export async function moveTaskToJob(db: Db, id: number, jobId: number): Promise<void> {
+  const q = queryDb(db);
+  await atomically(db, 1, () => q.run(q.k.updateTable("build_tasks").set({ job_id: jobId }).where("id", "=", id)
+    .where((eb) => eb.or([eb("job_id", "is", null), eb("job_id", "!=", jobId)]))));
 }
 
 /** Queues a copy of each task (same step, commits, requirements, plan, patch and warm role) as a task of job `jobId`; returns the new id per source id. 3 statements. */
@@ -94,7 +149,8 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
 /**
  * Compare-and-set claim of a queued task for a pod environment: the task goes to `running` in the same transaction that inserts
  * its pod run (`claimed_at` and `started_at` are equal). Null when the task was no longer queued. A warm task's `heads` replace its
- * head, base and plan; `image` is the AutoCraft image all of the run's pods use. 3 statements.
+ * head, base and plan; `image` is the AutoCraft image all of the run's pods use. Under the environment's domain (envDomain):
+ * the compare-and-set keeps a task to one claim, also across environments. 3 statements.
  */
 export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHash: string; pvc: string | null; stage: number; at: string; image?: string | null; heads?: { head: string; base: string | null; plan: unknown } }): Promise<{ task: TaskRecord; run: PodRun } | null> {
   const q = queryDb(db);
@@ -107,7 +163,7 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
     const run = await q.get(q.k.insertInto("build_pod_runs").values({ task_id: a.taskId, env_id: a.envId, key_hash: a.keyHash, pvc: a.pvc ?? "", stage: a.stage, started_at: a.at, image: a.image ?? null }).returningAll());
     const task = (await loadTasks(db, [a.taskId])).get(a.taskId)!;
     return { task, run: run! };
-  });
+  }, { locks: [envDomain(a.envId)] });
 }
 
 /** Compare-and-set claim for worker environments (`claimed`); returns the ids that won, in pick order. A warm task's heads replace its head, base and plan. 2 statements. */
@@ -120,7 +176,7 @@ export async function claimTasks(db: Db, envId: string, picks: { id: number; hea
     const heads = picks.filter((p) => won.has(p.id) && p.head !== undefined).map((p) => ({ id: p.id, head_sha: p.head!, base_sha: p.base ?? null, plan: JSON.stringify(p.plan) }));
     if (heads.length) await kx.updateFrom(db, "build_tasks", ["id"], heads);
     return picks.map((p) => p.id).filter((id) => won.has(id));
-  });
+  }, { locks: [envDomain(envId)] });
 }
 
 /** Fails queued tasks no environment can run, each with its own summary (cut to 300 characters); returns how many were still queued. 1 statement. */
@@ -138,6 +194,9 @@ export async function releaseClaims(db: Db, envId: string, ids: number[]): Promi
   if (ids.length === 0) return 0;
   const q = queryDb(db);
   return await db.write(async () => {
+    // The task rows first, as a log append's row write takes them: an append in flight commits before the logs go, a later one
+    // finds the task queued.
+    await lockTaskRows(db, ids);
     const mine = (eb: kx.Eb) => eb.and([idsIn(db, eb, "id", ids), eb("env_id", "=", envId), eb("state", "in", OPEN)]);
     await q.run(q.k.deleteFrom("build_task_logs").where("task_id", "in", (eb) => eb.selectFrom("build_tasks").select("id").where(mine(eb))));
     return (await q.run(q.k.updateTable("build_tasks").set((eb) => ({
@@ -194,7 +253,9 @@ export async function appendTaskLogs(db: Db, envId: string, id: number, step: st
   const q = queryDb(db);
   const sizes = chunks.map((c) => Buffer.byteLength(c));
   const total = sizes.reduce((a, b) => a + b, 0);
-  return await db.write(async () => {
+  // A row write: the update of the task's row comes first and holds it to the commit, so appends to one task take their
+  // sequence numbers one after another and commit in that order.
+  return await retryRows(db, () => atomically(db, 3, async () => {
     const claim = await q.get(q.k.updateTable("build_tasks").set((eb) => ({ log_bytes: eb("log_bytes", "+", total), heartbeat_at: new Date().toISOString() }))
       .where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN).where("log_bytes", "<", MAX_LOG_BYTES).returning("log_bytes"));
     if (!claim) {
@@ -223,7 +284,7 @@ export async function appendTaskLogs(db: Db, envId: string, id: number, step: st
     }
     if (truncated) await q.run(q.k.updateTable("build_tasks").set({ log_bytes: MAX_LOG_BYTES }).where("id", "=", id).where("log_bytes", ">", MAX_LOG_BYTES));
     return { truncated, logBytes: truncated ? MAX_LOG_BYTES : Number(claim.log_bytes) };
-  });
+  }));
 }
 
 /**
@@ -236,6 +297,9 @@ export async function loseTasks(db: Db, rows: { id: number; reason: string; canc
   const q = queryDb(db);
   let ended: number[] = [];
   const out = await db.write(async () => {
+    // The task rows first, as the row writes that add logs and artifacts take them: those in flight commit before the removals,
+    // later ones find the task's new state.
+    await lockTaskRows(db, rows.map((r) => r.id));
     const live = await q.all(q.k.selectFrom("build_tasks").select(["id", "attempts", "cancel_requested_at"]).where(kx.inList(db, "id", rows.map((r) => r.id), "bigint")).where("state", "in", OPEN));
     if (live.length === 0) return { lost: 0, files: [] };
     const files = await removeArtifactRows(db, live.map((t) => t.id));

@@ -172,6 +172,7 @@ export function createHttpApi(): Api {
       revoke: (id) => post("/api/runners/revoke", { id }),
       setScopes: (id, scopes) => post("/api/runners/scopes", { id, ...scopes }),
       rename: (id, label) => post("/api/runners/rename", { id, label }),
+      setMaxCalls: (id, maxCalls) => post("/api/runners/settings", { id, maxCalls }),
     },
     access: {
       overview: () => get("/api/access"),

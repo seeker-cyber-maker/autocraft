@@ -28,6 +28,12 @@ export const takesEverything = (s: SharedSettings): boolean => !s.manualOnly && 
 export const slotsOf = (s: SharedSettings & Pick<UserSettings, "interactiveSlots">, role: string): number =>
   s.interactiveSlots ?? (role === "operator" || takesEverything(s) ? 1 : 0);
 
+/**
+ * The slots that take other people's questions (a read-only `do`, src/runner/core-route.ts): the stored number, else 1 for a shared
+ * runner. An operator's default slot serves Discord calls alone.
+ */
+export const questionSlotsOf = (s: SharedSettings & Pick<UserSettings, "interactiveSlots">): number => s.interactiveSlots ?? (takesEverything(s) ? 1 : 0);
+
 export async function userInteractiveSlots(db: Db, login: string, role: string): Promise<number> {
   return slotsOf((await loadUserSettings(db, [login])).get(login.toLowerCase())!, role);
 }

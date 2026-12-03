@@ -17,6 +17,8 @@ import type { Db } from "./db/index.ts";
 import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
 import { capacityOf, capacityText } from "./runner/capacity.ts";
+import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
+import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
@@ -101,6 +103,43 @@ async function runnerCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   }
   const text = Number.isNaN(beat) ? "The runner has not reported" : `The runner has not reported for ${minutes(nowMs - beat)}`;
   return [{ id: "runner", state: "fail", text, brief: text, since: hb, to: "/pipeline" }];
+}
+
+/**
+ * The runner's scale reading (src/runner/scale.ts): warns when more than SCALE_WAITERS_WARN sessions have waited for the
+ * writer lock at every reading for SCALE_WAITERS_MS, or the server's client connections pass SCALE_CONNECTIONS_SHARE of its
+ * max_connections; ok otherwise, with the reading as its text. No reading or a stale one: ok without text (the runner check
+ * covers a runner that stopped reporting).
+ */
+async function scaleCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const m = scaleOf(f.scale);
+  if (!m || nowMs - Date.parse(m.at) > THRESHOLDS.runnerStaleMs) return [ok("scale", "/pipeline")];
+  const s = m.lock;
+  const out: Check[] = [];
+  if (s && m.waitersHighSince && nowMs - Date.parse(m.waitersHighSince) >= SCALE_WAITERS_MS) {
+    const holder = s.oldestHolder ? `; the oldest holder is ${s.oldestHolder.app}, for ${Math.round(s.oldestHolder.ageMs / 100) / 10} s` : "";
+    out.push({ id: "scale", state: "warn", since: m.waitersHighSince, count: s.waiters, to: "/pipeline", brief: "Database writes are waiting for each other",
+      text: `More than ${SCALE_WAITERS_WARN} sessions have waited for the writer lock for ${minutes(nowMs - Date.parse(m.waitersHighSince))} (${s.waiters} now)${holder}` });
+  } else if (s && s.maxConnections > 0 && s.connections > SCALE_CONNECTIONS_SHARE * s.maxConnections) {
+    out.push({ id: "scale", state: "warn", since: m.at, count: s.connections, of: s.maxConnections, to: "/pipeline", brief: "The database is close to its connection limit",
+      text: `The database is close to its connection limit: ${connectionsText(s)}` });
+  }
+  return out.length ? out : [ok("scale", "/pipeline", { text: scaleText(m) })];
+}
+
+/**
+ * Free capacity idle while work waits for it (src/sched/idle.ts, read with the scale mark): warns when a resource has had a free
+ * unit and a request that waited over a minute on it alone at every reading for IDLE_WARN_MS; the text names the resources, how
+ * many wait and the rules that kept them from the free units. No reading or a stale one: ok without text.
+ */
+async function idleCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const m = scaleOf(f.scale);
+  if (!m?.idle || nowMs - Date.parse(m.at) > THRESHOLDS.runnerStaleMs) return [ok("scale-idle", "/pipeline")];
+  const warn = idleWarnings(m.idle, nowMs);
+  if (!warn.length) return [ok("scale-idle", "/pipeline", { text: idleText(m.idle) })];
+  const since = warn[0]!.entry.since!;
+  return [{ id: "scale-idle", state: "warn", since, count: warn.reduce((n, w) => n + w.entry.waiting, 0), to: "/pipeline", brief: "Free capacity sits idle while work waits for it",
+    text: `Free capacity has sat idle while work waited for it for ${minutes(nowMs - Date.parse(since))}: ${warn.map((w) => entryText(w.resource, w.entry)).join("; ")}` }];
 }
 
 /**
@@ -608,7 +647,7 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

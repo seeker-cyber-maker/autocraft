@@ -40,7 +40,7 @@ function parse(args: string[]): Args {
 
 export const commands = {
   merge: {
-    summary: "merge queue --repo R: the repo's queued PRs in merge order, its cars (car n of m, CI minutes left) and what the next car waits for; "
+    summary: "merge queue --repo R: the repo's queued PRs in merge order, its cars (car n, its integration PR, CI minutes left) and what the next car waits for; "
       + "merge report --repo R [--days N] [--json]: its merge report per day with the train's CI time, approval rate, ejection share, runner queue time, CI minutes, culprit accuracy and known flakes; "
       + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B]: show or set its train settings; "
       + "merge dry-run --repo R [on|off]: show or set its dry run; merge flakes --repo R forget E: forget one known flake",
@@ -93,12 +93,12 @@ async function queueText(db: Db, repo: string, now: Date): Promise<string> {
   const lines = [`${repo}: ${queue.entries.length} PR${queue.entries.length === 1 ? "" : "s"} queued, ${cars.length} car${cars.length === 1 ? "" : "s"}; next car: ${closeWaitText(wait)}`];
   queue.entries.forEach((e, i) => {
     const car = carOf.get(e.item.number);
-    const where = car ? `car ${car.index} of ${car.of}` : "waiting";
+    const where = car ? `car ${car.index}${car.pr === null ? "" : ` (#${car.pr})`}` : "waiting";
     lines.push(`  ${i + 1}. #${e.item.number} ${e.redMain ? "red main, " : ""}${where}: ${vs.get(itemId(e.item))?.line ?? ""}`);
   });
   for (const c of cars) {
-    const ci = c.pr === null ? "no PR yet" : `PR #${c.pr}${c.minutesLeft === null ? "" : `, about ${c.minutesLeft} min of CI left`}`;
-    lines.push(`  car ${c.index} of ${c.of}: ${c.branch} (${c.state}, ${ci}): ${c.members.map((n) => `#${n}`).join(", ")}`);
+    const ci = c.minutesLeft === null ? "no CI yet" : `about ${c.minutesLeft} min of CI left`;
+    lines.push(`  car ${c.index}${c.pr === null ? "" : ` (#${c.pr})`}: ${c.branch} (${c.state}, ${ci}): ${c.members.map((n) => `#${n}`).join(", ")}`);
     lines.push(`    waits on: ${waitText(c.wait)}; checks: ${checksSummary(c.checks)}`);
   }
   return lines.join("\n");

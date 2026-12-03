@@ -10,6 +10,7 @@ import { sniff } from "../src/build/artifacts.ts";
 import { authenticate, BuildError, createEnv, hello, listEnvs, rotateKey, updateEnv } from "../src/build/envs.ts";
 import { setCallContext } from "../src/agents/call.ts";
 import { loadClaimInputs } from "../src/data/build/index.ts";
+import { addCarRepin } from "../src/data/merge/index.ts";
 import { appendLog, MAX_LOG_BYTES, cancelTask, claim, cloneTask, createTask, finishTask, getTask, pickTasks } from "../src/build/tasks.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { useRunnerClient } from "../src/remote/runner-client.ts";
@@ -114,6 +115,18 @@ describe("worker API", () => {
     assert.equal(await pick([1, 2]), 0);
     assert.equal(await pick([1]), 1);
     assert.equal(await pick([]), 0);
+  });
+
+  test("a car repin's lockfile task in a repo that is off is claimed only when a person started the members that moved the pins", async () => {
+    await clear();
+    const e = await env();
+    const id = await task({ repo: "vault", step: "merge-repin" });
+    const target = { ecosystem: "cargo", upstream: "lib", slug: "o/lib", commit: "b".repeat(40), crates: ["lib"] };
+    await addCarRepin(db, { repo: "vault", from: SHA, plan: { targets: [target], movers: [1, 2] }, taskId: id, state: "pending", at: "2026-01-01T00:00:00Z" });
+    const read = await loadClaimInputs(db, e.id, Date.now());
+    const pick = async (started: string[]) => (await pickTasks(db, e.id, 1, Date.now(), { inputs: { ...read, startedRefs: new Set(started) as typeof read.startedRefs } })).picks.length;
+    assert.equal(await pick(["vault#1"]), 0);
+    assert.equal(await pick(["vault#1", "vault#2"]), 1);
   });
 
   test("a task queued again belongs to the job that queues it, and a full queue refuses it as a status error", async () => {

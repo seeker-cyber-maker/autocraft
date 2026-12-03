@@ -57,11 +57,13 @@ function bufferOf(jobId: number): ItemBuffer {
 }
 
 /**
- * Logs the tagged line at once and queues the row in a per-process buffer keyed by `jobId` (null outside a job: nothing is
+ * Logs the tagged line at once (inside a write transaction, once it commits) and queues the row in a per-process buffer keyed by `jobId` (null outside a job: nothing is
  * stored). The buffer flushes through `addJobItems` at 50 rows, within 2 s of a note, and at the job's end or stop
  * (`JobPulse.end`).
  */
 export async function noteJobItem(db: Db, jobId: number | null, repo: string, number: number, outcome: string, log: (line: string) => void): Promise<void> {
+  // Inside a write transaction, once it commits: a try that rolls back and runs again (src/db/write-mode.ts) notes nothing.
+  if (db.inTransaction("write")) return db.afterCommit(() => noteJobItem(db, jobId, repo, number, outcome, log));
   const line = outcome.replace(/\s+/g, " ").trim().slice(0, 300);
   log(`[${repo}#${number}] ${line}`);
   if (jobId === null) return;

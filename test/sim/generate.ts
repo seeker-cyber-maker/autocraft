@@ -70,6 +70,8 @@ export type Move =
    * a car holding both fails and one of them is its culprit.
    */
   | { kind: "culprit"; by: string }
+  /** The runner restarts (a deploy): the task step in flight stops where it waits, and the next one goes on from the calls it left. */
+  | { kind: "restart" }
   | { kind: "wait"; ms: number };
 export type MoveKind = Move["kind"];
 
@@ -90,10 +92,14 @@ export const ENDS: Record<WaitKind, readonly MoveKind[]> = {
   infra: ["pod", "wait"],
 };
 
+const ITEM_MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "sign-out", "breaker", "close", "merge-by-hand", "land-over", "fails-with-main", "login", "fix-red-main", "wait"];
 /** The move kinds `randomHistory` can produce. */
-export const MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "sign-out", "breaker", "close", "merge-by-hand", "land-over", "fails-with-main", "login", "fix-red-main", "wait"];
-/** The move kinds of a history run on the merge train: the train's own moves beside the others. */
-export const TRAIN_MOVE_KINDS: readonly MoveKind[] = [...MOVE_KINDS, "outside-push", "flaky", "culprit"];
+export const MOVE_KINDS: readonly MoveKind[] = [...ITEM_MOVE_KINDS, "restart"];
+/**
+ * The move kinds of a history run on the merge train: the train's own moves beside the item moves. The list stays as it is, so the
+ * seeds core-property.test.ts keeps (TRAIN_SEEDS) draw the same histories.
+ */
+export const TRAIN_MOVE_KINDS: readonly MoveKind[] = [...ITEM_MOVE_KINDS, "outside-push", "flaky", "culprit"];
 
 export const HISTORY_REPO = "app";
 export const HISTORY_MAINTAINERS = ["mira", "tomas"] as const;
@@ -163,6 +169,7 @@ function randomMove(r: Rng, items: number, kinds: readonly MoveKind[]): Move {
     case "flaky": return { kind: "flaky" };
     // At most one culprit partner per history most of the time: the rest of the draws wait.
     case "culprit": return r.chance(0.5) ? { kind: "culprit", by: r.pick(HISTORY_MAINTAINERS) } : { kind: "wait", ms: 5 * MIN };
+    case "restart": return { kind: "restart" };
     case "wait": return { kind: "wait", ms: r.pick([MIN, 5 * MIN, 20 * MIN, HOUR, 3 * HOUR]) };
   }
 }
@@ -207,6 +214,7 @@ export async function applyMove(w: SimWorld, items: ItemKey[], m: Move): Promise
       await w.github.comment(partner, m.by, `${SIM_MENTION} merge`);
       return;
     }
+    case "restart": s.restart(); return;
     case "wait": return;
   }
 }

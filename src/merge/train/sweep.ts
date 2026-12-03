@@ -3,7 +3,7 @@
 import { loadCars, loadEndedCarBranches, markCarBranchesGone } from "../../data/merge/index.ts";
 import { guardRepo } from "../../github/guard.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
-import { ghDeleteOwnBranch, type Writer } from "../../github/write.ts";
+import { ghDeleteOwnBranch, refusedForGood, WritePacedError, type Writer } from "../../github/write.ts";
 import type { PassCtx, Train } from "./types.ts";
 
 /** Most integration branches one pass deletes; the rest go in the next passes. */
@@ -12,7 +12,8 @@ export const BRANCH_SWEEP = 10;
 /**
  * Closes the PR of each ended car that is still open (a close that failed when the car ended is tried again here; a merged car's PR
  * GitHub marks merged once its tip is on the default branch, so it is left to that), then deletes the integration branches of ended
- * cars whose PR is merged or closed, or that never opened one. A delete that fails is tried again in the next pass. Cleanup of
+ * cars whose PR is merged or closed, or that never opened one. A delete GitHub refuses for good (a branch on a fork the app cannot write to, 403/404/422) ends the attempt: the branch is left in place and
+ * recorded as gone. A transient failure (5xx, network, rate limit, paced) is tried again in the next pass. Cleanup of
  * AutoCraft's own branches passes whatever the switches say (close-own).
  */
 export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
@@ -42,11 +43,21 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
   if ("refused" in g) { ctx.log(`  ${g.refused}`); return; }
   const w: Writer = { db: ctx.db, login: "merge", ...ctx.deps.writer };
   const gone: number[] = [];
+  const left: string[] = [];
   for (const b of due) {
-    const r = await ghDeleteOwnBranch(w, g, ctx.deps.exec, { repo, remote: b.fork, branch: b.branch }, { car: b.id });
+    let r;
+    try {
+      // Its own action name: cleanup is bulk for pacing, so it never uses the budget the writes that move PRs need.
+      r = await ghDeleteOwnBranch(w, g, ctx.deps.exec, { repo, remote: b.fork, branch: b.branch }, { car: b.id }, "car-branch-delete");
+    } catch (e) {
+      if (e instanceof WritePacedError) { ctx.log(`  branch cleanup paced; tried again next pass`); break; }
+      throw e;
+    }
     if (r.code === 0) gone.push(b.id);
+    else if (refusedForGood(r)) { gone.push(b.id); left.push(b.branch); }
     else ctx.log(`  ${b.branch}: could not delete the branch: ${(r.stderr || r.stdout).replace(/\s+/g, " ").slice(0, 120)}; tried again next pass`);
   }
-  await markCarBranchesGone(ctx.db, gone);
-  if (gone.length) ctx.log(`  deleted ${gone.length} integration branch${gone.length === 1 ? "" : "es"} of ended cars`);
+  await markCarBranchesGone(ctx.db, ctx.repo, gone);
+  if (left.length) ctx.log(`  left ${left.length} integration branch${left.length === 1 ? "" : "es"} in place, AutoCraft cannot delete ${left.length === 1 ? "it" : "them"}: ${left.join(", ")}`);
+  if (gone.length > left.length) ctx.log(`  deleted ${gone.length - left.length} integration branch${gone.length - left.length === 1 ? "" : "es"} of ended cars`);
 }

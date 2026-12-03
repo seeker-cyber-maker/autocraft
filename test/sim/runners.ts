@@ -7,7 +7,7 @@ import { saveUserSettings } from "../../src/data/runners/user-settings.ts";
 import { taskChoiceOf } from "../../src/remote/my-tasks.ts";
 
 const CORE_TASK_CHOICES = ["review", "fixup", "fix", "postmerge"];
-import type { SessionDeps } from "../../src/task/session.ts";
+import type { EarlierCall, SessionDeps, TurnReply, TurnRequest } from "../../src/task/session.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { FakeRunners, SessionWork, SimEnd } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
@@ -25,6 +25,8 @@ export type RunnerSim = { login: string; tokenId: number; slots: number; online:
 
 export type SimRunners = FakeRunners & {
   turn: SessionDeps["turn"];
+  /** Where a call is (SessionDeps.earlierCall): open until a live caller reads its reply, ended when its work failed. */
+  earlierCall: NonNullable<SessionDeps["earlierCall"]>;
   runner(login: string): RunnerSim | undefined;
   /** Turns taken, by kind. */
   turns(): Partial<Record<TaskKind, number>>;
@@ -64,7 +66,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     // `slots` are its calls at once, and a real runner reports one more for its fast lane.
     const row = {
       token_id: r.tokenId, login: r.login, readiness: r.online ? "ready" : "paused", reason: r.online ? null : "offline", harness: "claude",
-      models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: clock.ms(), slots: r.slots + 1, busy: 0,
+      models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: clock.ms(), slots: r.slots + 1, busy: 0, max_calls: r.slots,
       idle_claim_at: r.online ? clock.ms() + 365 * 24 * 3_600_000 : null,
     };
     const { token_id: _t, ...set } = row;
@@ -133,6 +135,26 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     return left > cap ? { limit: "cap", error: "timed out at the cap", lastText: "Running the tests again." } : null;
   };
 
+  /**
+   * The calls the turns queued: the Task Runner works on each to its end whatever becomes of the process that asked (a restart moves
+   * `state.process`). A caller of a stopped process never gets the reply; the task's next run takes it (`adopt`).
+   */
+  const calls = new Map<string, { work: Promise<TurnReply>; state: EarlierCall }>();
+  let callSeq = 0;
+  const never = (): Promise<never> => new Promise<never>(() => {});
+  const take = async (c: { work: Promise<TurnReply>; state: EarlierCall }, process: number): Promise<TurnReply> => {
+    let r: TurnReply;
+    try {
+      r = await c.work;
+    } catch (e) {
+      if (process !== state.process) return await never();
+      throw e;
+    }
+    if (process !== state.process) return await never();
+    c.state = "read";
+    return r;
+  };
+
   const sim: SimRunners = {
     async connect(login, o = {}) {
       let r = runners.get(login);
@@ -150,7 +172,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
       const kinds = r.optIn?.kinds, ticked = new Set(kinds?.map((k) => taskChoiceOf(k, null)) ?? []);
       if (ticked.has("review")) ticked.add("postmerge");
       const skipTasks = kinds ? CORE_TASK_CHOICES.filter((c) => !ticked.has(c)) : [];
-      await saveUserSettings(state.db, login, { repos, manualOnly: r.optIn === null, maxCalls: r.slots, skipTasks }, login);
+      await saveUserSettings(state.db, login, { repos, manualOnly: r.optIn === null, skipTasks }, login);
       await writeHelper(r);
       await send(state, { kind: "runner-changed", at: clock.now(), login, keys: keysOf(r) });
     },
@@ -180,56 +202,79 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     runner: (login) => runners.get(login),
     turns: () => ({ ...taken }),
 
-    async turn({ session, readOnly, workspace }) {
-      const k = session.item;
-      const task = await q.get(q.k.selectFrom("main.tasks").select(["id", "kind"]).where("repo", "=", k.repo).where("number", "=", k.number).where("state", "=", "running").where("pushes", "=", readOnly ? 0 : 1).orderBy("id", "desc"));
-      if (!task) throw new Error(`sim: a turn on ${itemId(k)} with no running ${readOnly ? "read-only" : "pushing"} task`);
-      const kind = task.kind as TaskKind;
-      const run = await q.get(q.k.selectFrom("main.task_runs").select("runner_login").where("task_id", "=", task.id).where("ended_at", "is", null).orderBy("id", "desc"));
-      const login = run?.runner_login ?? null;
-      const r = login ? runners.get(login) : undefined;
-      if (r?.claude) await loginWait(r, k);
-      if (r) r.busy++;
-      try {
-        await clock.sleep(latencyMs);
-      } finally {
-        if (r) r.busy--;
+    async earlierCall(_db, id) {
+      return calls.get(id)?.state ?? "ended";
+    },
+
+    async turn(o) {
+      const process = state.process;
+      if (o.adopt !== undefined) {
+        const c = calls.get(o.adopt);
+        if (!c) throw new InfraError("call", `sim: no call ${o.adopt}`);
+        return await take(c, process);
       }
-      if (login && !runners.get(login)?.online) throw new InfraError("runner", `${login}'s Task Runner went offline`);
-      taken[kind] = (taken[kind] ?? 0) + 1;
-      const queue = scripts.get(scriptKey(k, kind));
-      const first = queue?.[0];
-      let end: SessionReport | InfraLayer | undefined;
-      if (first !== undefined && typeof first === "object" && "minutes" in first) {
-        const stop = await sessionWork(first, workspace.id);
-        if (stop) return { callId: `sim-call-${state.seq++}`, report: null, cost: null, stopped: stop };
-        queue!.shift();
-        end = defaultReport(kind, readOnly);
-      } else end = queue?.shift() as SessionReport | InfraLayer | undefined;
-      if (typeof end === "string") throw new InfraError(end, `simulated ${end} failure`);
-      const it = state.items.get(itemId(k));
-      // A failure that shows only merged with the default branch (G12) reproduces only in a workspace seeded at that merge.
-      let fixes = false;
-      if (kind === "ci-fix" && it?.mergeOnly) {
-        const seed = pods.seedOf(k);
-        fixes = seed?.at === "merge-commit";
-        state.classEvents.push({ kind: "seed", at: clock.now(), item: k, seed: seed?.at ?? "none", reproduces: fixes });
-      }
-      const report = end ?? (kind === "ci-fix" && it?.mergeOnly && !fixes
-        ? { outcome: "nothing-to-do", summary: "At this head the check passes; the tree has no cause for the failure.", notThePrs: true }
-        : defaultReport(kind, readOnly));
-      if (report.outcome === "pushed") {
-        if (fixes && it) it.mergeOnly = null;
-        // A push whose CI the simulator runs green at the new head, after a partner it fails with landed (G9): the push fixed the
-        // combination, since that run tests the PR merged with the default branch holding the partner.
-        if (it) {
-          const id = itemId(k);
-          for (const x of state.repos.get(k.repo)?.landed.keys() ?? []) state.semantic.delete(pairKey(id, x));
-        }
-        pods.change(k);
-      }
-      return { callId: `sim-call-${state.seq++}`, report, cost: 0.01 };
+      const id = `sim-call-${++callSeq}`;
+      await o.queued?.(id);
+      if (process !== state.process) return await never();
+      const c = { work: work(o, id), state: "open" as EarlierCall };
+      void c.work.catch(() => { c.state = "ended"; });
+      calls.set(id, c);
+      return await take(c, process);
     },
   };
+
+  /** One call's work on its Task Runner: the scripted report after the scripted latency, or the layer's InfraError. */
+  async function work({ session, readOnly, workspace }: TurnRequest, callId: string): Promise<TurnReply> {
+    const k = session.item;
+    const task = await q.get(q.k.selectFrom("main.tasks").select(["id", "kind"]).where("repo", "=", k.repo).where("number", "=", k.number).where("state", "=", "running").where("pushes", "=", readOnly ? 0 : 1).orderBy("id", "desc"));
+    if (!task) throw new Error(`sim: a turn on ${itemId(k)} with no running ${readOnly ? "read-only" : "pushing"} task`);
+    const kind = task.kind as TaskKind;
+    const run = await q.get(q.k.selectFrom("main.task_runs").select("runner_login").where("task_id", "=", task.id).where("ended_at", "is", null).orderBy("id", "desc"));
+    const login = run?.runner_login ?? null;
+    const r = login ? runners.get(login) : undefined;
+    if (r?.claude) await loginWait(r, k);
+    if (r) r.busy++;
+    try {
+      await clock.sleep(latencyMs);
+    } finally {
+      if (r) r.busy--;
+    }
+    if (login && !runners.get(login)?.online) throw new InfraError("runner", `${login}'s Task Runner went offline`);
+    taken[kind] = (taken[kind] ?? 0) + 1;
+    const queue = scripts.get(scriptKey(k, kind));
+    const first = queue?.[0];
+    let end: SessionReport | InfraLayer | undefined;
+    if (first !== undefined && typeof first === "object" && "minutes" in first) {
+      const stop = await sessionWork(first, workspace.id);
+      // A turn's end advances the commit sequence, so a seed's history keeps its commit ids.
+      if (stop) return (state.seq++, { callId, report: null, cost: null, stopped: stop });
+      queue!.shift();
+      end = defaultReport(kind, readOnly);
+    } else end = queue?.shift() as SessionReport | InfraLayer | undefined;
+    if (typeof end === "string") throw new InfraError(end, `simulated ${end} failure`);
+    const it = state.items.get(itemId(k));
+    // A failure that shows only merged with the default branch (G12) reproduces only in a workspace seeded at that merge.
+    let fixes = false;
+    if (kind === "ci-fix" && it?.mergeOnly) {
+      const seed = pods.seedOf(k);
+      fixes = seed?.at === "merge-commit";
+      state.classEvents.push({ kind: "seed", at: clock.now(), item: k, seed: seed?.at ?? "none", reproduces: fixes });
+    }
+    const report = end ?? (kind === "ci-fix" && it?.mergeOnly && !fixes
+      ? { outcome: "nothing-to-do", summary: "At this head the check passes; the tree has no cause for the failure.", notThePrs: true }
+      : defaultReport(kind, readOnly));
+    if (report.outcome === "pushed") {
+      if (fixes && it) it.mergeOnly = null;
+      // A push whose CI the simulator runs green at the new head, after a partner it fails with landed (G9): the push fixed the
+      // combination, since that run tests the PR merged with the default branch holding the partner.
+      if (it) {
+        const id = itemId(k);
+        for (const x of state.repos.get(k.repo)?.landed.keys() ?? []) state.semantic.delete(pairKey(id, x));
+      }
+      pods.change(k);
+    }
+    state.seq++;
+    return { callId, report, cost: 0.01 };
+  }
   return sim;
 }

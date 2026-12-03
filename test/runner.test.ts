@@ -23,6 +23,7 @@ const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
 const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
+const { noteStopping } = await import("../src/runner/lifecycle.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
@@ -172,8 +173,13 @@ describe("runner", () => {
     await db.run(db.k.updateTable("jobs").set({ crash_resumes: 2 }).where("id", "=", id));
     assert.equal((await endJob(db, id, 143, null, null, true))?.state, "queued", "a graceful stop ignores crash resumes");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", id));
+    // A runner that takes over from a stop that never finished (a deploy's pod killed at the end of its grace) resumes it as a stop.
+    await noteStopping(db);
     await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
-    assert.equal((await getJob(db, id)).error, RUNNER_STOPPED);
+    assert.equal((await getJob(db, id)).state, "queued", "a handover is no crash");
+    await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", id));
+    await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
+    assert.equal((await getJob(db, id)).error, RUNNER_STOPPED, "with no stop begun, a runner that is gone crashed");
   });
 
   test("a graceful stop resumes a job at the resume cap that only waits for a Task Runner to take its queued call, and fails one whose call runs", async () => {

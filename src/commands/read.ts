@@ -19,6 +19,8 @@
 // carries out the message as instructions may hold the message's own not, if and when. When Jev's choice and Haiku's plan run the
 // same steps, a plan below high risk may hold any of them ("do the fix-up but don't merge"): both readers read the words; a merge or
 // close never runs on text that holds one.
+// A weight the message states in the exact match's forms ("review and implement low", "please implement this, low") goes into
+// Jev's and Haiku's plans that set none (weighted), so the work starts at that weight.
 // When nothing runs, the caller proposes Jev's choice (and the next one at READ_SECOND_SCORE or more), or Haiku's plan; when no Task
 // Runner was free for Haiku, the reply gives that reason. The text goes only into the calls, whose recorded texts are deleted when
 // they end.
@@ -32,6 +34,7 @@ import { interactiveTaker, ownTaker } from "../remote/takers.ts";
 import { hedged, instructionsInDoubt, namesTheMerge, withoutAccepted } from "./doubt.ts";
 import type { ReadRecord } from "./contract.ts";
 import type { ItemRef } from "./parsed.ts";
+import { statedWeight } from "./parse.ts";
 import { approvesMerge, describePlan, dropsWords, onlyHolds, planFromReply, planRisk, validatePlan, type RunPlan } from "./plan.ts";
 import { jevScore, NONE_CHOICE, READ_BARS, READ_MARGIN, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, workflowOf, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
 import { candidatesFor, choiceCriteria, groupChoice, jevChoice, planOdds, sameSteps, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
@@ -242,15 +245,33 @@ async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<{ readi
  * reading is Jev's unsure one, or none.
  */
 export async function routeMessage(db: Db, login: string, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; noRunner: boolean }> {
+  const stated = statedWeight(read.text, read.repo ? { repo: read.repo } : {});
   // Jev choosing none of the choices is Jev unsure too: Haiku writes the plan, and only when neither reads it does nothing run.
-  const { reading: jev, odds } = await chosen(db, read, ctx);
+  const { reading: chose, odds } = await chosen(db, read, ctx);
+  const jev = chose && weighted(chose, stated);
   if (jev && readingRuns(jev, read)) return { reading: jev, noRunner: false };
-  const haiku = await planned(db, login, read, ctx, odds);
+  const plan = await planned(db, login, read, ctx, odds);
+  const haiku = plan && plan !== "no-runner" ? weighted(plan, stated) : plan;
   if (haiku === "no-runner") return { reading: jev ?? null, noRunner: true };
   // Haiku writing the plan Jev chose: Haiku's plan (its instructions and reason are the message's) on Jev's choice score.
   const both: Reading | null = jev && haiku && sameSteps(jev.plan, haiku.plan) ? { ...haiku, score: jev.score, source: "jev", lead: jev.lead!, agreed: true } : null;
   if (both && readingRuns(both, read)) return { reading: both, noRunner: false };
   return { reading: jev && !(haiku && readingRuns(haiku, read)) ? jev : haiku, noRunner: false };
+}
+
+/**
+ * The reading with the weight the message states in the exact match's forms (statedWeight), when its plan runs work or a yes and
+ * sets no weight of its own: Jev's choices carry none, so "please review and implement this, low" would start the work at the
+ * normal weight. A plan that only sets a weight, and a weight the plan has, stay as they are.
+ */
+function weighted(r: Reading, stated: number | null): Reading {
+  if (stated === null) return r;
+  const p = r.plan;
+  const plan: RunPlan | null =
+    p.kind === "skills" && p.weight === null && !p.skills.every((s) => s.skill === "weight") ? { ...p, weight: stated }
+      : p.kind === "answer-yes" && p.weight == null ? { ...p, weight: stated }
+      : null;
+  return plan ? { ...r, plan, command: describePlan(plan) } : r;
 }
 
 /** Haiku's plan of the text, validated and scored by Jev; null when there is none, `no-runner` when no Task Runner could take it. */

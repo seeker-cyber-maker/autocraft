@@ -6,7 +6,9 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { REFERENCE_SERVER } from "../remote/bundle.ts";
-import { enqueueCall } from "../remote/calls.ts";
+import { enqueueCall, enqueueDomain } from "../remote/calls.ts";
+import { domainWrite } from "../db/domain-write.ts";
+import { workspaceDomain } from "../db/domains.ts";
 import { callLevel } from "../remote/level.ts";
 import { bindWorkspaceCall, callWorkspaceId, loadWorkspaces, loadWorkspaceCallSince, WorkspaceError } from "../data/build/index.ts";
 import type { TaskBundle, Tier } from "../remote/protocol.ts";
@@ -105,7 +107,9 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
   if (r.sibling && (!r.tools || r.tools.some((t) => WRITING_TOOLS.includes(t)))) throw new BuildError(400, "a sibling call must be read-only");
   const { bundle, referenceRepo } = workspaceCallBundle(r);
   const level = r.level ?? await callLevel(db, r.items[0]);
-  return await db.write(async () => {
+  // Under the job's calls domain, which the insert takes, and the workspace's, so two calls queued for one workspace check its
+  // bound calls one after the other.
+  return await domainWrite(db, [enqueueDomain(r.promptId), workspaceDomain(r.workspaceId)], "another workspace's calls", async () => {
     const id = await enqueueCall(db, {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
       ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),

@@ -10,6 +10,7 @@ import { GIT_ENV, HARDENING, gitDirEnv } from "../github/git.ts";
 import { envVar } from "../env.ts";
 import { limiter } from "../async-seq.ts";
 import { isInstructionPath } from "./instruction-paths.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 export { isInstructionPath };
 
@@ -150,7 +151,8 @@ export async function buildCheckout(gitDir: string, sha: string, dest: string, c
   const key = resolve(dest);
   const running = inflight.get(key);
   if (running) return running;
-  const build = oneBuild(async (): Promise<CheckoutResult> => {
+  // Others may await it: built as no job's (src/runner/job-scope.ts), so the end of the job that started it does not stop it.
+  const build = outsideJob(() => oneBuild(async (): Promise<CheckoutResult> => {
     if (existsSync(dest)) {
       touch(dest);
       return { ok: true, dir: dest, files: 0, bytes: 0 };
@@ -178,7 +180,7 @@ export async function buildCheckout(gitDir: string, sha: string, dest: string, c
     }
     sizes.set(key, bytes);
     return { ok: true, dir: dest, files: entries.length, bytes };
-  }).finally(() => inflight.delete(key));
+  })).finally(() => inflight.delete(key));
   inflight.set(key, build);
   return build;
 }

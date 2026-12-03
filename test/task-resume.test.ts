@@ -2,17 +2,27 @@
 // in the same session and tree, with no reseed and no second call; a call whose reply was read and lost asks the same harness
 // session for the report again; a call that ended starts the try again in the same session. A read-only try cut off before its
 // workspace was noted goes on in the session it had started, so that session does not stay live. A restart is a process that stops
-// mid-await (its job's process exits, so no finally runs): here a promise that never settles.
+// mid-await (its job's process exits, so no finally runs): here a promise that never settles. A call leased on a Task Runner outlives
+// the job that queued it: the task's next job takes its reply.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { insertRun, insertTask, loadRun, loadTask, sessionsOf, updateSession } from "../src/data/task/index.ts";
+import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
-import { LOST_REPLY_MESSAGE, runTask } from "../src/task/session.ts";
+import { LOST_REPLY_MESSAGE, runTask, sessionDeps } from "../src/task/session.ts";
 import type { KindModule, SessionReport, Task } from "../src/task/contract.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { reviewPasses } from "../src/task/review/variant.ts";
 import { testDatabase } from "./test-db.ts";
+import { moveTask } from "../src/data/task/index.ts";
+import { saveSettings } from "../src/data/control/settings.ts";
+import { adoptCall, SESSION_FALLBACK_PREFIX } from "../src/data/runners/index.ts";
+import { allocation } from "../src/agents/call.ts";
+import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
+import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
+import { createToken } from "../src/dash/mcp/tokens.ts";
+import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
+import { taskStep } from "../src/runner/core-steps.ts";
 
 const item = { repo: "demo", number: 9 };
 const HEAD = "1".repeat(40), PUSHED = "3".repeat(40);
@@ -26,7 +36,7 @@ const kind: KindModule = {
   end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
 };
 
-test("a try cut off by a restart takes its open call, asks again for a lost reply, and starts again after an ended call", async () => {
+test("a try cut off by a restart takes its open call, goes on from its gate stage, asks again for a lost reply, and starts again after an ended call", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const seeds: { session: number; seed: Seed }[] = [];
@@ -91,8 +101,14 @@ test("a try cut off by a restart takes its open call, asks again for a lost repl
   assert.equal(seeds.length, 1, "the workspace is not reseeded under the call");
   assert.equal(placed, 1, "the inputs are not placed again");
 
-  // Resumed again, the reply read and lost: the same harness session is asked for the report.
+  // Resumed again, the reply read: the run's journal holds its gate stage, which goes on without asking the session.
   earlier = "read";
+  const journaled = await runTask(db, await running(), (await loadRun(db, run.id))!, kind, deps);
+  assert.equal(journaled.end === "outcome" && journaled.outcome, "pushed");
+  assert.equal(turns.length, 2, "the session is not asked again");
+
+  // The reply read and lost before its report reached the journal: the same harness session is asked for the report.
+  await db.run(db.k.deleteFrom("task_run_stages"));
   const asked = await runTask(db, await running(), (await loadRun(db, run.id))!, kind, deps);
   assert.equal(asked.end === "outcome" && asked.outcome, "pushed");
   assert.equal(turns[2]!.adopt, undefined);
@@ -274,3 +290,178 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   await t.close();
 });
 
+
+/**
+ * A review task whose run, in a job of `job` (inserted running), queued a call that Bob's Task Runner leased; the job's process is
+ * then gone. `next(jobId)` runs the task step of the task's next job, whose turns take the run's call (`asked` records them).
+ */
+async function leasedRunCall(job: { resumes: number; crashResumes: number; cancelled?: boolean }) {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  allocation.pollMs = 10;
+  await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+  await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
+  const review: KindModule = {
+    kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
+    end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
+  };
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref ?? HEAD });
+      s.workspaceId = "5";
+      s.head = seed.ref ?? HEAD;
+      return { id: "5", repo: s.item.repo, head: s.head };
+    },
+    async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async placeInputs() {},
+    async readChange() { return null; },
+    async releaseWorkspace() {},
+  };
+  const inputs: SessionDeps["inputs"] = {
+    item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+    reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+  };
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
+  const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  const insertJob = async (o: { resumes: number; crashResumes: number; cancelled?: boolean }) => Number((await db.get(db.k.insertInto("jobs").values({
+    step: "task", params: JSON.stringify({ task: task.id }), requested_by: "autopilot", requested_at: new Date().toISOString(), state: "running",
+    started_at: new Date().toISOString(), resumes: o.resumes, crash_resumes: o.crashResumes, ...(o.cancelled && { cancel_requested_at: new Date().toISOString(), cancel_requested_by: "mira" }),
+  }).returning("id")))!.id);
+  const first = await insertJob(job);
+
+  // The job's run queues its call, which the Task Runner leases; then the job's process is gone.
+  let callId = 0;
+  const running = (await loadTask(db, task.id))!;
+  await new Promise<void>((queued) => {
+    void runTask(db, running, run, review, {
+      async turn(o) {
+        const now = Date.now();
+        callId = Number((await db.get(db.k.insertInto("remote_calls").values({
+          job_id: first, step: "task", stage: 7, prompt_id: "task.review", prompt_version: "v", tier: "top", effort: "medium", asked_model: "opus",
+          bundle: JSON.stringify({ promptId: "task.review", stdin: "review", system: null, mcpServers: [], hints: {}, maxTurns: null }), state: "queued",
+          items: "[]", repo: item.repo, since: now, seen_at: now, queued_since: now, max_attempts: 2, timeout_ms: 1_200_000,
+        }).returning("id")))!.id);
+        await o.queued?.(String(callId));
+        queued();
+        return await new Promise<never>(() => {});
+      },
+      workspace, inputs, taskState: async () => "running",
+    });
+  });
+  const lease = (await claimCall(db, bob, { requestId: "kill-1", protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
+  assert.equal(lease?.id, callId, "the Task Runner leased the run's call");
+
+  const asked: TurnRequest[] = [];
+  const next = async (): Promise<void> => {
+    await taskStep(db, new Date().toISOString(), { kinds: { review }, session: {
+      async turn(o) {
+        asked.push(o);
+        if (o.adopt === undefined) throw new Error("the call was asked again");
+        const id = Number(o.adopt);
+        assert.ok(await adoptCall(db, id));
+        const out = await awaitCall(db, id);
+        assert.equal(out.state, "done");
+        return { callId: o.adopt, report: JSON.parse((out as { text: string }).text) as SessionReport, cost: 0 };
+      },
+      workspace, inputs, taskState: async () => "running",
+    } }, { taskId: task.id, job: { id: await insertJob({ resumes: 0, crashResumes: 0 }), resumes: 0 } });
+  };
+  const call = async () => (await db.get(db.k.selectFrom("remote_calls").select(["state", "error", "consumed_at"]).where("id", "=", callId)))!;
+  return { t, db, run, first, callId, lease: lease!, asked, next, call };
+}
+
+test("a call leased on a Task Runner outlives a runner killed past its job's crash limit: the task's next job takes the reply sent meanwhile", async () => {
+  // The job has crash-resumed as often as it may: the next unclean stop ends it.
+  const { t, db, run, first, callId, lease, asked, next, call } = await leasedRunCall({ resumes: 2, crashResumes: 2 });
+
+  // A new leader recovers the job (no stop mark: a kill): past its crash limit it fails, and the call its task's open run waits on stays leased.
+  await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await call()).state, "leased");
+  // The Task Runner answers while no job runs the task.
+  const report = { outcome: "replied", summary: "Looks right." };
+  assert.deepEqual(await submitCall(db, lease.secret, { ok: true, text: JSON.stringify(report), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+
+  // The task's next job, a fresh one, goes on from the run's call and reads the reply instead of losing the run.
+  await next();
+  assert.deepEqual(asked.map((o) => o.adopt), [String(callId)]);
+  const c = await call();
+  assert.equal(c.state, "done", c.error ?? "");
+  assert.notEqual(c.consumed_at, null, "the reply was read");
+  const ended = (await loadRun(db, run.id))!;
+  assert.equal(ended.end?.end, "outcome", JSON.stringify(ended.end));
+  await t.close();
+});
+
+test("a cancelled task job withdraws its open run's leased call, and the task's next job loses the run", async () => {
+  const { t, db, run, first, asked, next, call } = await leasedRunCall({ resumes: 0, crashResumes: 0, cancelled: true });
+  // The runner stops the cancelled job's process (exit 143, the runner itself not stopping).
+  assert.equal((await endJob(db, first, 143, null, null))?.state, "cancelled");
+  assert.equal((await call()).state, "failed", "the Task Runner's call is withdrawn");
+  await next();
+  assert.deepEqual(asked, [], "nothing goes on from the run");
+  const ended = (await loadRun(db, run.id))!;
+  assert.equal(ended.end?.end, "infra", JSON.stringify(ended.end));
+  await t.close();
+});
+
+test("a resume its runner could never take starts a fresh session at once, and one its runner no longer holds falls back with the run's first call the one that ran: no call fails", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  allocation.pollMs = 10;
+  const now = new Date().toISOString();
+  await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
+  const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD, env_id: "pods", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
+  const task = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
+  assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: now }));
+  const session = await insertSession(db, { item, form: "push", workspaceId: String(ws), head: HEAD, lastCallId: null, startedAt: now });
+  /** An earlier task's last call on the session: done with a harness session, on `login`'s runner, ended `agoMs` ago. */
+  const parent = async (login: string, agoMs: number): Promise<string> => String((await db.get(db.k.insertInto("remote_calls").values({
+    step: "task", stage: 7, prompt_id: "task.fix", prompt_version: "v", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state: "done", items: "[]", repo: item.repo, since: Date.now() - agoMs, seen_at: Date.now(),
+    max_attempts: 2, timeout_ms: 60_000, user_login: login, token_id: bob.tokenId, session_id: "s1", ended_at: Date.now() - agoMs,
+  }).returning("id")))!.id);
+  const report: SessionReport = { outcome: "pushed", summary: "Fix the crash" };
+  const MODELS = { top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" };
+  /** Bob's Task Runner, holding no session: claims (withdrawing a follow-up of a session it lost) until it leases a call, and answers it. */
+  const runner = async (): Promise<number> => {
+    for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
+      const r = await claimCall(db, bob, { requestId: `resume-${Math.random().toString(36).slice(2, 12)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.6.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet", small: "haiku" }, sessions: [] }, async () => true);
+      if (r.lease) {
+        const tier = (await db.get(db.k.selectFrom("remote_calls").select("tier").where("id", "=", r.lease.id)))!.tier as keyof typeof MODELS;
+        assert.deepEqual(await submitCall(db, r.lease.secret, { ok: true, text: JSON.stringify(report), model: MODELS[tier], usage: { inputTokens: 10, outputTokens: 2 }, sessionId: "s2" }), { accepted: true });
+        return r.lease.id;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error("the runner was offered no call");
+  };
+  const turn = async (resume: string) => {
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
+    const [r, ran] = await Promise.all([
+      sessionDeps.turn({ db, session, task, run, workspace: { id: String(ws), repo: item.repo, head: HEAD }, prompt: "go on", fresh: "start", resume, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) }),
+      runner(),
+    ]);
+    const firstCallId = (await db.get(db.k.selectFrom("task_runs").select("first_call_id").where("id", "=", run.id)))!.first_call_id;
+    return { r, ran, firstCallId };
+  };
+  const calls = async (ids: string[]) => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "error", "parent_id"]).where("id", "in", ids.map(Number)));
+
+  for (const resume of [await parent("alice", 60_000), await parent("bob", 3 * 3600_000)]) {
+    const { r, ran } = await turn(resume);
+    assert.equal(r.callId, String(ran));
+    assert.deepEqual((await calls([String(ran)])).map((c) => c.parent_id), [null], "another login's session, or one past the runner's keep, is not asked of the queue");
+  }
+  const lost = await parent("bob", 10 * 60_000);
+  const { r, ran, firstCallId } = await turn(lost);
+  assert.equal(r.callId, String(ran));
+  const asked = await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "error", "parent_id"]).where("parent_id", "=", Number(lost)));
+  assert.equal(asked.length, 1, "the resume was queued");
+  assert.notEqual(asked[0]!.id, ran, "and withdrawn: the turn ran as a fresh call");
+  assert.ok(asked[0]!.error?.startsWith(SESSION_FALLBACK_PREFIX), asked[0]!.error ?? "");
+  assert.equal(firstCallId, String(ran), "the run's first call is the one that ran");
+  assert.deepEqual((await db.all(db.k.selectFrom("remote_calls").select("error").where("state", "=", "failed"))).filter((c) => !c.error?.startsWith(SESSION_FALLBACK_PREFIX)), [], "no call failed");
+  await t.close();
+});

@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { keptRuns } from "../runners/fragments.ts";
 import { ERROR_MAX, MAX_ITEM_REFS, RUN_KEEP_MS, TEXT_KEEP_MS, TEXT_MAX, packText, type RunEnd, type RunStart, type ToolRow } from "./types.ts";
 
@@ -50,7 +51,8 @@ export async function openRuns(db: Db, starts: readonly RunStart[], scrub?: Scru
     }
     return ids;
   };
-  return db.inTransaction("write") ? await open() : await db.write(open);
+  // New rows only, so a row write: opening a run never waits for the writer lock.
+  return db.inTransaction("write") ? await open() : await retryRows(db, () => atomically(db, 4, open));
 }
 
 /** One-run wrapper over `openRuns`. */
@@ -75,7 +77,8 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub): Promise
   const set = ["state", "ended_at", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd", "summary", "error", "refusal"] as const;
   const outputs = new Map<number, Uint8Array>();
   for (const e of byId.values()) if (e.output) outputs.set(e.id, stored(e.output, scrub, "the output"));
-  return await db.write(async () => {
+  // A compare-and-set on the runs' own rows and an upsert of their texts: a row write, run again after a deadlock.
+  return await retryRows(db, () => atomically(db, 2, async () => {
     let n = 0;
     for (const chunk of kx.chunks(rows, 500)) {
       const v = kx.valuesTable(db, chunk, {
@@ -91,7 +94,7 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub): Promise
       if (live.length) await recordTexts(db, live.map((d) => ({ runId: Number(d.id), output: outputs.get(Number(d.id))! })));
     }
     return n;
-  });
+  }));
 }
 
 /** One-line wrapper over `finishRuns`. */
@@ -109,17 +112,24 @@ export async function setReportedModel(db: Db, rows: { id: number; model: string
   return await patchRuns(db, rows.map((r) => ({ id: r.id, value: r.model })), "reported_model", false);
 }
 
+/**
+ * Sets one text column of runs, taking only row locks: the value replaces the run's own column, computed before the write,
+ * and nothing else depends on it. Callers set one run at a time; several rows are tried again after a deadlock.
+ */
 async function patchRuns(db: Db, rows: { id: number; value: string }[], col: "progress" | "reported_model", onlyRunning: boolean): Promise<number> {
   if (rows.length === 0) return 0;
   const q = queryDb(db);
   const last = new Map(rows.map((r) => [r.id, r]));
-  let n = 0;
-  for (const chunk of kx.chunks([...last.values()], 500)) {
-    const v = kx.valuesTable(db, chunk, { id: "bigint", value: "text" }, "v");
-    n += Number((await q.run((q.k as any).updateTable("agent_runs").from(v).set((eb: kx.Eb) => ({ [col]: eb.ref("v.value") }))
-      .where((eb: kx.Eb) => eb.and([eb("agent_runs.id", "=", eb.ref("v.id")), ...(onlyRunning ? [eb("agent_runs.state", "=", "running")] : [])])))).changes);
-  }
-  return n;
+  const parts = kx.chunks([...last.values()], 500);
+  return await retryRows(db, () => atomically(db, parts.length, async () => {
+    let n = 0;
+    for (const chunk of parts) {
+      const v = kx.valuesTable(db, chunk, { id: "bigint", value: "text" }, "v");
+      n += Number((await q.run((q.k as any).updateTable("agent_runs").from(v).set((eb: kx.Eb) => ({ [col]: eb.ref("v.value") }))
+        .where((eb: kx.Eb) => eb.and([eb("agent_runs.id", "=", eb.ref("v.id")), ...(onlyRunning ? [eb("agent_runs.state", "=", "running")] : [])])))).changes);
+    }
+    return n;
+  }));
 }
 
 /** Fails running runs, except those of adoptable calls of resuming jobs (the runners fragment `keptRuns`). */
@@ -159,14 +169,15 @@ export async function recordTexts(db: Db, rows: { runId: number; prompt?: string
       run_id: r.runId, ...(r.prompt !== undefined && { prompt: stored(r.prompt, scrub, "the prompt") }), ...(r.output !== undefined && { output: stored(r.output, scrub, "the output") }),
     });
   }
-  await db.write(async () => {
+  // An upsert of values computed here: a row write.
+  await retryRows(db, () => atomically(db, 2, async () => {
     for (const [shape, m] of shapes) {
       const cols = [...(shape.includes("p") ? ["prompt"] : []), ...(shape.includes("o") ? ["output"] : [])] as ("prompt" | "output")[];
       for (const part of kx.batches([...m.values()])) {
         await q.run(q.k.insertInto("main.agent_run_texts").values(part).onConflict((oc) => oc.column("run_id").doUpdateSet(kx.excluded(cols))));
       }
     }
-  });
+  }));
 }
 
 /** Deletes texts of runs of the given steps, optionally only finished ones. */

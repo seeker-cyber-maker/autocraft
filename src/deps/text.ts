@@ -1,7 +1,8 @@
 // What a PR's own text says it depends on (design 2.6, src/deps/links.ts): references to PRs of other tracked repos right after
 // words such as "depends on", outside comments, code and quotes. Pure.
 import type { ItemKey } from "../item/contract.ts";
-import { parsePrRef, trackedDep } from "../task/kinds/repin-manifest.ts";
+import { parsePrRef } from "../task/kinds/repin-manifest.ts";
+import { trackedDep } from "../owners.ts";
 
 const keyOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
 

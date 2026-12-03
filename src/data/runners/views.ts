@@ -4,7 +4,6 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { loadTrackedRepos } from "../control/index.ts";
-import { DEFAULT_MAX_CALLS } from "./calls-shared.ts";
 import { loadQueue } from "./calls-read.ts";
 import { manualOnlyExpr } from "./fragments.ts";
 import { runnerCredentials, runnerRowOf, STATUS_FRESH_MS } from "./helpers.ts";
@@ -14,7 +13,7 @@ import type { LowerLogin, Machine, QueuedCall, ReadyRunner, RunnerHealth, Runner
 /**
  * The runners that may take calls now, one per credential, from a snapshot: live, fresh, ready, their login not cooling off. `tiersOf` gives
  * the tiers a credential's models offer (accepted model families are the caller's policy). `free` is the slots left after the lane kept for
- * Interactive work and the login's "Max calls at once". Pure.
+ * Interactive work, within the runner's Max calls at once. Pure.
  */
 export function readyRunnersOf(s: RunnerSnapshot, tiersOf: (models: RunnerRow["models"]) => ReadonlySet<Tier>): ReadyRunner[] {
   const out: ReadyRunner[] = [];
@@ -22,10 +21,9 @@ export function readyRunnersOf(s: RunnerSnapshot, tiersOf: (models: RunnerRow["m
     const login = r.login.toLowerCase();
     if (r.role === null || r.readiness !== "ready" || r.reportedAt === null || r.reportedAt < s.at - STATUS_FRESH_MS || s.cooled.has(r.tokenId)) continue;
     const set = s.settings.get(login);
-    const slots = (r.slots ?? 1) - ((r.slots ?? 1) >= 2 ? 1 : 0);
-    const left = Math.max(0, (set?.maxCalls ?? DEFAULT_MAX_CALLS) - (s.leasedByLogin.get(login)?.leased ?? 0));
+    const slots = Math.min((r.slots ?? 1) - ((r.slots ?? 1) >= 2 ? 1 : 0), r.maxCalls);
     out.push({
-      tokenId: r.tokenId, login: r.login, role: r.role, manual: set?.manualOnly ?? false, tiers: tiersOf(r.models), free: Math.min(left, Math.max(0, slots - r.leased)),
+      tokenId: r.tokenId, login: r.login, role: r.role, manual: set?.manualOnly ?? false, tiers: tiersOf(r.models), free: Math.max(0, slots - r.leased),
       repos: set?.repos.length ? new Set(set.repos) : null, skip: new Set(set?.skipTasks ?? []),
     });
   }

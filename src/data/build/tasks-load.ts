@@ -31,6 +31,15 @@ export async function loadTaskStates(db: Db, ids: IdSource): Promise<Map<number,
   return new Map(rows.map((r) => [r.id, { state: r.state as TaskState, step: r.step, endedAt: r.ended_at }]));
 }
 
+/** Of tasks `ids`, those not in a terminal state (Postgres: locked for share inside a write), for a park on them (src/runner/park.ts). 1 statement. */
+export async function unendedTasksOf(db: Db, ids: number[]): Promise<number[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("build_tasks").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).orderBy("id");
+  const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
+  return rows.filter((r) => !(TERMINAL as readonly string[]).includes(r.state)).map((r) => Number(r.id));
+}
+
 /** Tasks of the items that are not in a terminal state, oldest first, keyed `repo#number`. 1 statement. */
 export async function loadOpenTasks(db: Db, refs: RefSource): Promise<Map<string, TaskLite[]>> {
   if (Array.isArray(refs) && refs.length === 0) return new Map();

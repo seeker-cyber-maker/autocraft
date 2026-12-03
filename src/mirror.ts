@@ -1,6 +1,6 @@
 // Mirror of every issue and PR of the tracked owners (storytold and any other owner of a tracked repo) into SQLite, via `gh api graphql`.
 import { isCounted } from "./github/counted.ts";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
@@ -19,12 +19,15 @@ import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-err
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
 import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
+import { itemDomain } from "./db/domains.ts";
+import { domainWrite } from "./db/domain-write.ts";
 import { formalReviews, gateRow, writerReviews } from "./merge/writer-reviews.ts";
 import { readGate } from "./merge/changes-requested.ts";
 import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
 import { effect } from "./db/effects.ts";
+import { section } from "./loop-sections.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, finishSyncRun, listItems, loadItemReads, loadRepos, loadSyncPlan,
   markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
@@ -47,7 +50,7 @@ export const REPOS_QUERY = `
 query($login: String!, $after: String) {
   rateLimit { cost remaining resetAt }
   repositoryOwner(login: $login) {
-    repositories(first: 100, after: $after, isArchived: false) {
+    repositories(first: 25, after: $after, isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
         name visibility defaultBranchRef { name }
@@ -191,8 +194,10 @@ export class Client {
   /** The `owner/name` GitHub's REST endpoint redirects a moved repo to, or null when it does not answer with another name. */
   async repoMovedTo(owner: string, name: string): Promise<string | null> {
     const { env } = await this.childEnv(owner);
-    const p = spawnSync("gh", ["api", `repos/${owner}/${name}`, "--jq", ".full_name"], { encoding: "utf8", timeout: 30_000, ...(env ? { env } : {}) });
-    const full = p.status === 0 ? p.stdout.trim() : "";
+    // Asynchronous: the mirror runs in the runner and in pooled jobs, whose event loop must not wait for GitHub.
+    const full = await new Promise<string>((resolve) => {
+      execFile("gh", ["api", `repos/${owner}/${name}`, "--jq", ".full_name"], { encoding: "utf8", timeout: 30_000, ...(env ? { env } : {}) }, (e, out) => resolve(e ? "" : out.trim()));
+    });
     return full && full.toLowerCase() !== `${owner}/${name}`.toLowerCase() ? full : null;
   }
 
@@ -366,15 +371,19 @@ async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes
  * Writes items of any repos, kinds and detail levels in one write transaction. `inside` runs last in that transaction, also
  * when nothing needed writing, so what it records commits with the items or not at all.
  */
-async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
+function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
+  return section("mirror", () => writeNodesNow(...args));
+}
+
+async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
   const readAt = opts.readAt ?? iso(new Date());
   const live = appSlug();
   if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
   const own = await mentionNames(db, live);
   // Rows are built before the write lock. An item read twice keeps its last read (the writer also keeps one entry per item).
-  const entries: ItemEntry[] = nodes.map((w) => ({
+  const entries: ItemEntry[] = section("rows", () => nodes.map((w) => ({
     repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }),
-  }));
+  })));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
   // Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them; a PR with more than the page
@@ -387,13 +396,18 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
     return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
   });
   // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
-  await db.write(async () => {
+  // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
+  // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
+  // ends are withdrawn in it, by compare-and-sets on their state, as the item core's steps withdraw theirs.
+  const write = async (): Promise<void> => {
     const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
     if (gates.length) await saveGates(db, gates);
     if (opts.inside) await opts.inside();
     await emitMirrorChanges(db, keys, before);
-  });
+  };
+  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write);
+  else await db.write(write);
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 
@@ -1096,9 +1110,11 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (reached > (orgHigh as string)) closing.push(async () => void await advanceOrgHighWater(db, reached));
       const last = plan.state.search_catchup_at;
       if (!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) {
+        // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
+        // following run, which would keep each of them from reaching the chores after the poll.
+        await saveSyncState(db, { search_catchup_at: started });
         const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing);
         items += c.count;
-        state.search_catchup_at = started;
       }
       // One org-wide search covers every tracked repo, so each counts as synced now.
       // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
@@ -1119,7 +1135,14 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS) {
         // First: a repo the listing finds gone was synced until now.
         await close();
-        await refreshRepoList(db, client, tracked, plan.failing);
+        // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
+        // run goes on to the chores after the poll.
+        try {
+          await refreshRepoList(db, client, tracked, plan.failing);
+        } catch (e) {
+          if (isFenced(e)) throw e;
+          console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+        }
       }
     } else {
       syncFailures = 0;

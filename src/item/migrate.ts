@@ -29,6 +29,7 @@ import { loadRouteView, ruleTakesUp, runnerRoute } from "../runner/core-route.ts
 import { reduceItem } from "./reduce.ts";
 import { ask } from "./questions.ts";
 import { view } from "./view.ts";
+import { itemDomain } from "../db/domains.ts";
 
 /** The event key of the migration's one event per item: its presence marks the item migrated. */
 export const MIGRATE_EVENT = "core-v2-migrate";
@@ -426,7 +427,7 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
     try {
       let got: Done | "already";
       try {
-        got = await db.write(one);
+        got = await db.write(one, { locks: [itemDomain(i.item)] });
       } catch (e) {
         if (!(e instanceof DryRun)) throw e;
         got = e.result;

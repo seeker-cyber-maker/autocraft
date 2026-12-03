@@ -30,13 +30,14 @@ import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
 import { ownedBy } from "../owners.ts";
 import { loadFacts } from "../item/facts.ts";
+import { MISSING_READ_WAIT_MS, readMissing } from "../github/read-after.ts";
 import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf, taskAgain } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
@@ -51,6 +52,11 @@ export type RequestStore = {
   enabled(db: Db): Promise<boolean>;
   tracked(db: Db): Promise<ReadonlySet<string>>;
   facts(db: Db, item: ItemKey, now: string): Promise<Facts | null>;
+  /**
+   * The facts of an item the mirror lacks (just opened, not read yet): read from GitHub first, waiting up to `waitMs` for the read.
+   * `pending`: the read did not finish in time; else null facts mean GitHub gave no copy AutoCraft takes up.
+   */
+  missing(db: Db, item: ItemKey, now: string, waitMs: number): Promise<{ facts: Facts | null; pending: boolean }>;
   question(db: Db, id: number): Promise<Question | null>;
   questions(db: Db, item: ItemKey): Promise<Question[]>;
   quiet(db: Db, items: ItemKey[]): Promise<ReadonlySet<string>>;
@@ -106,6 +112,11 @@ export type RequestOptions = {
   refuseWithoutRunner?: boolean;
   /** The longest the request waits for a model reading (READ_WAIT_MS by default). */
   readWaitMs?: number;
+  /**
+   * The longest the request waits for the read of an item AutoCraft has no record of yet (MISSING_READ_WAIT_MS by default); 0 reads
+   * nothing. A GitHub comment passes 0: its queue holds the command until the item is read (src/github/commands.ts).
+   */
+  missingReadWaitMs?: number;
 };
 
 const refusalLines: Record<string, (login: string, repo: string) => string> = {
@@ -119,6 +130,10 @@ const STORE: RequestStore = {
   enabled: async (db) => SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name)),
   tracked: async (db) => new Set((await loadTrackedRepos(db)).keys()),
   facts: loadFacts,
+  missing: async (db, item, now, waitMs) => {
+    const m = await readMissing(db, item, () => loadFacts(db, item, now), waitMs);
+    return { facts: m.found, pending: m.pending };
+  },
   question: loadQuestion,
   questions: questionsOf,
   quiet: async (db, items) => loadQuiet(db, items.map((i) => itemId(i))),
@@ -171,6 +186,22 @@ const noReaderLine = (): string =>
 
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
+const noRecordLine = (k: ItemKey): string => t("AutoCraft has no record of {ref}.", { ref: refOf(k) });
+const readingLine = (k: ItemKey): string => t("AutoCraft is reading {ref} from GitHub and has no copy of it yet. Send it again shortly.", { ref: refOf(k) });
+
+/**
+ * The facts of an item, or why there are none. One the mirror lacks is read from GitHub first (RequestStore.missing), so a command
+ * on an item opened a moment ago is not refused only because the mirror has not caught up.
+ */
+async function factsOrRead(db: Db, s: RequestStore, o: RequestOptions, key: ItemKey, now: string): Promise<{ facts: Facts } | { code: RefusedCode; line: string }> {
+  const facts = await s.facts(db, key, now);
+  if (facts) return { facts };
+  const waitMs = o.missingReadWaitMs ?? MISSING_READ_WAIT_MS;
+  if (waitMs <= 0) return { code: "not-found", line: noRecordLine(key) };
+  const m = await s.missing(db, key, now, waitMs);
+  if (m.facts) return { facts: m.facts };
+  return { code: "not-found", line: m.pending ? readingLine(key) : noRecordLine(key) };
+}
 const sameItem = (a: ItemKey, b: ItemKey): boolean => a.repo === b.repo && a.number === b.number;
 
 /** The tracked repo a written name (`name` or `owner/name`) is, or null. */
@@ -235,9 +266,11 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "drop": out.push({ word: "drop", part: x.part }); break;
       case "ask-author": out.push({ word: "ask-author", ...(x.args ? { words: x.args } : {}) }); break;
       case "close":
-        out.push(x.reason
-          ? { word: "close", reason: x.reason.as === "duplicate" ? { as: "duplicate", of: { repo: x.reason.of.repo?.split("/").pop() ?? o.repo, number: x.reason.of.number } } : { as: x.reason.as } }
-          : { word: "close" });
+        out.push({
+          word: "close",
+          ...(x.reason ? { reason: x.reason.as === "duplicate" ? { as: "duplicate" as const, of: { repo: x.reason.of.repo?.split("/").pop() ?? o.repo, number: x.reason.of.number } } : { as: x.reason.as } } : {}),
+          ...(x.comment ? { comment: x.comment } : {}),
+        });
         break;
       case "weight": out.push({ word: "weight", weight: x.weight }); break;
       case "autorepin": {
@@ -400,39 +433,62 @@ const saidKey = (req: Request, fresh: string): string => (req.replyTo ? `request
 const messageId = (req: Request): string =>
   req.replyTo ? `m-${createHash("sha256").update(`${req.via}:${req.replyTo}`).digest("hex").slice(0, 40)}` : randomUUID();
 
-export async function request(db: Db, req: Request, o: RequestOptions = {}): Promise<RequestResult> {
-  const s = { ...STORE, ...o.store };
-  if (!await s.enabled(db)) return refused("core-off", t("AutoCraft's new core is not switched on yet."));
+/** What a request acts on before it is read: a refusal of the whole request, a note's people, or the items it names. */
+type Gathered =
+  | { kind: "refused"; code: RefusedCode; line: string }
+  | { kind: "note"; to: string[]; by: By; now: string }
+  | { kind: "targets"; targets: Target[]; results: ItemResult[]; by: By; now: string; login: string };
+
+/** The checks every request makes before it reads the text: the core is on, the sender signed in, and each item named is tracked, theirs to command and known. */
+async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions): Promise<Gathered> {
+  const no = (code: RefusedCode, line: string): Gathered => ({ kind: "refused", code, line });
+  if (!await s.enabled(db)) return no("core-off", t("AutoCraft's new core is not switched on yet."));
   const login = req.actor.login;
-  if (!login) return refused("not-signed-in", t("Sign in to AutoCraft to send commands."));
+  if (!login) return no("not-signed-in", t("Sign in to AutoCraft to send commands."));
   const now = o.now?.() ?? new Date().toISOString();
   // When the person wrote it; the facts and the events are read and stamped now.
   const by: By = { login, at: req.at ?? now, via: req.via };
 
   // A structured request's text is only recorded: it is no note and names no items.
   const first = req.commands ? null : classifyOf(req.text, o, req.on?.repo);
-  if (first?.kind === "note") return await noteOn(db, req, s, o, first.to, by);
+  if (first?.kind === "note") return { kind: "note", to: first.to, by, now };
 
   // The items: a list in the text, else the selected rows, else the item the text was written on; on a surface with none, the
   // items free text names (the router reads it with them as its own items).
   const tracked = await s.tracked(db);
   const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on]
     : first?.kind === "ambiguous" ? refsIn(req.text).slice(0, READ_OWN_MAX) : [];
-  if (!written.length) return refused("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
-  const results: ItemResult[] = [];
-  const targets: Target[] = [];
+  if (!written.length) return no("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
+  // Each written item once, in order: refused, or the sender may act on it (`out` null) and its facts are loaded. Only those are
+  // read from GitHub when the mirror lacks them, and the reads of several such items wait together.
+  const seen: { key: ItemKey; out: ItemResult | null }[] = [];
   for (const w of written) {
     const repo = trackedRepo(tracked, w.repo);
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
-    if (targets.some((x) => sameItem(x.key, key)) || results.some((x) => sameItem(x.item, key))) continue;
-    if (!repo) { results.push({ item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) }); continue; }
-    const no = await s.refusal(db, login, repo, now, o.canWrite);
-    if (no) { results.push({ item: key, ok: false, ...no }); continue; }
-    const facts = await s.facts(db, key, now);
-    if (!facts) { results.push({ item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) }); continue; }
-    targets.push({ key, facts });
+    if (seen.some((x) => sameItem(x.key, key))) continue;
+    if (!repo) { seen.push({ key, out: { item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) } }); continue; }
+    const refusal = await s.refusal(db, login, repo, now, o.canWrite);
+    seen.push({ key, out: refusal ? { item: key, ok: false, ...refusal } : null });
   }
-  if (!targets.length) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
+  const loaded = await Promise.all(seen.map((x) => (x.out ? null : factsOrRead(db, s, o, x.key, now))));
+  const results: ItemResult[] = [];
+  const targets: Target[] = [];
+  for (const [i, { key, out }] of seen.entries()) {
+    const f = loaded[i];
+    if (out) results.push(out);
+    else if (f && "facts" in f) targets.push({ key, facts: f.facts });
+    else if (f) results.push({ item: key, ok: false, ...f });
+  }
+  if (!targets.length) return no((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
+  return { kind: "targets", targets, results, by, now, login };
+}
+
+export async function request(db: Db, req: Request, o: RequestOptions = {}): Promise<RequestResult> {
+  const s = { ...STORE, ...o.store };
+  const g = await gather(db, req, s, o);
+  if (g.kind === "refused") return refused(g.code, g.line);
+  if (g.kind === "note") return await noteOn(db, req, s, o, g.to, g.by);
+  const { targets, results, by, now, login } = g;
 
   // A surface that takes a late reply never waits on a model reading: the message is recorded now and its `read` job reads it.
   if (o.replyLater && o.readers !== false && !req.commands && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous") {
@@ -532,44 +588,156 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const open = f.question?.state === "open" ? f.question : null;
   if (open && !proposalOf(open)) return null;
   const linked = (f.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
-  if (!applicable(f.row, p.commands, linked, branchesOf(f)).ok) return null;
+  const offDefault = f.links?.offDefault ?? [];
+  if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 
-/** A note on one item: stored for the people it names who may read the item (their inbox and a notice), shown in the item's history, never run. */
-async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, named: string[], by: By): Promise<RequestResult> {
+/** Who a note on one item reaches: the people it names who may read the item, and those it does not go to; or why it is refused. */
+async function noteReach(db: Db, req: Request, s: RequestStore, o: RequestOptions, named: string[], by: By): Promise<{ ok: false; code: RefusedCode; line: string } | { ok: true; item: ItemKey; to: string[]; cannot: string }> {
+  const no = (code: RefusedCode, line: string) => ({ ok: false as const, code, line });
   const items = req.on ? [req.on] : req.items;
-  if (items.length !== 1) return refused("not-applicable", t("A note to a person is written on one item."));
+  if (items.length !== 1) return no("not-applicable", t("A note to a person is written on one item."));
   const tracked = await s.tracked(db);
   const repo = trackedRepo(tracked, items[0]!.repo);
-  if (!repo) return refused("not-tracked", t("AutoCraft does not track {repo}.", { repo: items[0]!.repo }));
+  if (!repo) return no("not-tracked", t("AutoCraft does not track {repo}.", { repo: items[0]!.repo }));
   const item = { repo, number: items[0]!.number };
-  const no = await s.refusal(db, by.login, repo, by.at, o.canWrite);
-  if (no) return refused(no.code, no.line);
-  if (!await s.facts(db, item, by.at)) return refused("not-found", t("AutoCraft has no record of {ref}.", { ref: refOf(item) }));
+  const refusal = await s.refusal(db, by.login, repo, by.at, o.canWrite);
+  if (refusal) return no(refusal.code, refusal.line);
+  const f = await factsOrRead(db, s, o, item, by.at);
+  if (!("facts" in f)) return no(f.code, f.line);
   // A note reaches only people who may read the item: never a login outside AutoCraft or the repo, nor a viewer on a quiet item.
   const audience = await s.audience(db, repo, named, (await s.quiet(db, [item])).size > 0);
-  const people = (logins: readonly string[]): string => logins.map((x) => `@${x}`).join(", ");
-  const cannot = audience.refused.length ? t("{people} cannot read {ref}, so it does not go to them.", { people: people(audience.refused), ref: refOf(item) }) : "";
-  const to = audience.to;
-  if (!to.length) return refused("not-applicable", `${cannot} ${t("Nothing is sent.")}`);
+  const cannot = audience.refused.length ? t("{people} cannot read {ref}, so it does not go to them.", { people: peopleText(audience.refused), ref: refOf(item) }) : "";
+  if (!audience.to.length) return no("not-applicable", `${cannot} ${t("Nothing is sent.")}`);
+  return { ok: true, item, to: audience.to, cannot };
+}
+
+const peopleText = (logins: readonly string[]): string => logins.map((x) => `@${x}`).join(", ");
+
+/** A note on one item: stored for the people it names who may read the item (their inbox and a notice), shown in the item's history, never run. */
+async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, named: string[], by: By): Promise<RequestResult> {
+  const r = await noteReach(db, req, s, o, named, by);
+  if (!r.ok) return refused(r.code, r.line);
+  const { item, to } = r;
   await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
   const said = saidKey(req, "note");
   await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to, read: { reader: "parser" } });
-  return { kind: "noted", said, to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: people(to) }), cannot].filter(Boolean).join(" ") };
+  return { kind: "noted", said, to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: peopleText(to) }), r.cannot].filter(Boolean).join(" ") };
 }
 
 /** How the message was read, for its item event: the model reading's record, else the reader that read it (the parser for text nobody read closer). */
 const readOf = (r: Reading): ReadRecord => r.read ?? { reader: r.kind === "commands" ? r.reader : "parser" };
+
+/** What a model reading adds to each item's line: how the words were read. Nothing for the parser or a skill. */
+function readNote(reading: Extract<Reading, { kind: "commands" }>): string {
+  if (reading.reader === "parser" || reading.reader === "skill") return "";
+  const asked = reading.commands.length > 0 && reading.commands.every((c) => c.word === "do" && c.form === "read-only");
+  return asked ? ` ${t("Read from your words as a question.")}` : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
+}
+
+/** The quiet items among the targets, read once and only when asked. */
+function quietOnce(db: Db, s: RequestStore, targets: Target[]): () => Promise<ReadonlySet<string>> {
+  let quiet: Promise<ReadonlySet<string>> | null = null;
+  return () => (quiet ??= s.quiet(db, targets.map((x) => x.key)));
+}
+
+/** One item's check of the commands, which changes nothing: why it refuses them, or what applying them gives. */
+type ItemCheck =
+  | { ok: false; code: RefusedCode; line: string }
+  | { ok: true; applied: Applied; question: Question | null; seen: string | null };
+
+/**
+ * Checks the commands on one item as a request applies them, and applies them to a copy of its row (applyCommands is pure): an
+ * open question they cannot answer, no runner route for a `do` when the sender waits for the outcome, commands that do not apply.
+ * Writes nothing; applyReading records what it gives, previewRequest only shows it.
+ */
+async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, x: Target, commands: Command[], quietOf: () => Promise<ReadonlySet<string>>): Promise<ItemCheck> {
+  const { key, facts } = x;
+  const row = facts.row;
+  const no = await questionRefusal(db, s, req, facts, commands);
+  if (no) return { ok: false, ...no };
+  // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs.
+  const open = facts.question?.state === "open" ? facts.question : null;
+  const runs = proposalOf(open) && answersQuestion(commands) ? expandAnswer(commands, open) : commands;
+  const asks = runs.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
+  if (asks.length > 0 && o.refuseWithoutRunner === true) {
+    const quiet = await quietOf();
+    // The route the task would wait on (queuedHold's): a shared runner whose slots are all in use, or the sender's own runner, takes it when one frees.
+    const form = asks.some((c) => c.form === "push") ? "push" : "read-only";
+    const own = await s.ownRunner(db, by.login, { repo: key.repo, row }, form, quiet.has(itemId(key)));
+    const { route } = taskRoute({ kind: "do", requestedBy: by }, { ownRunners: { [by.login]: own }, runner: facts.runner ?? {} });
+    if (!route?.ready && route?.why !== "busy") return { ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) };
+  }
+  const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
+  const offDefault = facts.links?.offDefault ?? [];
+  const ok = applicable(row, runs, linked, branchesOf(facts), offDefault);
+  if (!ok.ok) return { ok: false, code: "not-applicable", line: ok.line };
+  const question = open;
+  const head = facts.kind === "pr" ? facts.github.head : null;
+  // The head the person saw is the one a start accepts and records (By.head); a surface that gives none (Discord, an agent)
+  // accepts the head in the facts and records none.
+  const seen = facts.kind === "pr" ? req.head ?? null : null;
+  const applied = applyCommands(row, commands, by, {
+    question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
+    ...(req.replyTo ? { replyRef: req.replyTo } : {}),
+  });
+  return { ok: true, applied, question, seen };
+}
+
+/** One item of a dry run: the commands that would run and the line a real send gives, or why it would be refused. */
+export type PreviewItem =
+  | { item: ItemKey; ok: true; commands: Command[]; line: string }
+  | { item: ItemKey; ok: false; code: RefusedCode; line: string };
+
+/**
+ * A dry run's result (previewRequest): the reading and each item's line, the reply an unclear reading gets (with the line a yes
+ * would give when it would be proposed), a note's people, or the refusal of the whole request.
+ */
+export type PreviewResult =
+  | { kind: "commands"; reading: Extract<Reading, { kind: "commands" }>; items: PreviewItem[] }
+  | { kind: "ambiguous"; reading: Extract<Reading, { kind: "ambiguous" }>; line: string }
+  | { kind: "noted"; to: string[]; line: string }
+  | { kind: "refused"; code: RefusedCode; line: string };
+
+/**
+ * A dry run of request(): the same checks and the same reading (the parser, then Jev, then Haiku only when Jev is unsure), and
+ * each item's confirmation or refusal line, with nothing recorded, queued or sent. It never defers the reading (`replyLater`):
+ * the caller waits for it.
+ */
+export async function previewRequest(db: Db, req: Request, o: RequestOptions = {}): Promise<PreviewResult> {
+  const s = { ...STORE, ...o.store };
+  const g = await gather(db, req, s, o);
+  if (g.kind === "refused") return g;
+  if (g.kind === "note") {
+    const r = await noteReach(db, req, s, o, g.to, g.by);
+    if (!r.ok) return { kind: "refused", code: r.code, line: r.line };
+    return { kind: "noted", to: r.to, line: [t("This is a note to {people}: it would be sent to them, and AutoCraft runs nothing for a note.", { people: peopleText(r.to) }), r.cannot].filter(Boolean).join(" ") };
+  }
+  const { targets, results, by } = g;
+  const reading = await readTargets(db, req, s, o, targets);
+  if (reading.kind === "ambiguous") {
+    const one = targets.length === 1 ? targets[0]! : null;
+    const line = one && reading.proposal ? await proposalLine(db, s, one, reading.proposal, by) : null;
+    return { kind: "ambiguous", reading, line: line ?? reading.reply };
+  }
+  const note = readNote(reading);
+  const items: PreviewItem[] = results.map((x) => (x.ok ? { item: x.item, ok: true, commands: x.commands, line: x.line } : x));
+  const quietOf = quietOnce(db, s, targets);
+  for (const x of targets) {
+    const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
+    items.push(c.ok ? { item: x.key, ok: true, commands: reading.commands, line: c.applied.line + note } : { item: x.key, ok: false, code: c.code, line: c.line });
+  }
+  return { kind: "commands", reading, items };
+}
 
 /**
  * Applies a reading to the targets, as request() does; `results` holds the items refused before the reading. `said` is the key
  * of each item's command or answer event.
  */
 async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, targets: Target[], results: ItemResult[], reading: Reading, now: string, said: string): Promise<RequestResult> {
-  const login = by.login;
   if (reading.kind === "ambiguous") {
     // The router's reading of a message on one item, beside no question the item core asked, becomes the item's open question:
     // a yes runs exactly its commands.
@@ -587,43 +755,16 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     return { kind: "ambiguous", reading, line: reading.reply };
   }
 
-  const asked = reading.commands.length > 0 && reading.commands.every((c) => c.word === "do" && c.form === "read-only");
-  const note = reading.reader === "parser" || reading.reader === "skill" ? ""
-    : asked ? ` ${t("Read from your words as a question.")}`
-    : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
-  let quiet: ReadonlySet<string> | null = null;
-  for (const { key, facts } of targets) {
-    const row = facts.row;
-    const no = await questionRefusal(db, s, req, facts, reading.commands);
-    if (no) { results.push({ item: key, ok: false, ...no }); continue; }
-    // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs.
-    const open = facts.question?.state === "open" ? facts.question : null;
-    const runs = proposalOf(open) && answersQuestion(reading.commands) ? expandAnswer(reading.commands, open) : reading.commands;
-    const asks = runs.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
-    if (asks.length > 0 && o.refuseWithoutRunner === true) {
-      quiet ??= await s.quiet(db, targets.map((x) => x.key));
-      // The route the task would wait on (queuedHold's): a shared runner whose slots are all in use, or the sender's own runner, takes it when one frees.
-      const form = asks.some((c) => c.form === "push") ? "push" : "read-only";
-      const own = await s.ownRunner(db, login, { repo: key.repo, row }, form, quiet.has(itemId(key)));
-      const { route } = taskRoute({ kind: "do", requestedBy: by }, { ownRunners: { [login]: own }, runner: facts.runner ?? {} });
-      if (!route?.ready && route?.why !== "busy") { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) }); continue; }
-    }
-    const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
-    const ok = applicable(row, runs, linked, branchesOf(facts));
-    if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
-    const question = facts.question?.state === "open" ? facts.question : null;
-    const head = facts.kind === "pr" ? facts.github.head : null;
-    // The head the person saw is the one a start accepts and records (By.head); a surface that gives none (Discord, an agent)
-    // accepts the head in the facts and records none.
-    const seen = facts.kind === "pr" ? req.head ?? null : null;
-    const applied = applyCommands(row, reading.commands, by, {
-      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
-      ...(req.replyTo ? { replyRef: req.replyTo } : {}),
-    });
-    const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands, read: readOf(reading) };
-    await s.reduce(db, question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: question.id } : { ...base, kind: "command" });
+  const note = readNote(reading);
+  const quietOf = quietOnce(db, s, targets);
+  for (const x of targets) {
+    const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
+    if (!c.ok) { results.push({ item: x.key, ok: false, code: c.code, line: c.line }); continue; }
+    const { key } = x;
+    const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: reading.commands, read: readOf(reading) };
+    await s.reduce(db, c.question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
     const v = await s.view(db, key);
-    results.push(v ? { item: key, ok: true, commands: reading.commands, line: applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) });
+    results.push(v ? { item: key, ok: true, commands: reading.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
   }
   if (!results.some((x) => x.ok)) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
   return { kind: "applied", said, reading, items: results };

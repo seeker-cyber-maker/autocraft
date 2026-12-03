@@ -7,6 +7,7 @@ import { exec, type Exec } from "./git.ts";
 import type { Db } from "../db/index.ts";
 import * as control from "../data/control/index.ts";
 import { commitIdentity } from "./identity.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 export type Who = { login: string; nodeId: string; email: string };
 export type Me = { id: string; login: string };
@@ -27,7 +28,7 @@ export const isBotLogin = (login: string): boolean => login.endsWith("[bot]");
 /** Login, node id and commit email of the box account. Cached per process when asked through the real runner; a failure is not cached. */
 export function pipelineAccount(run: Exec = exec): Promise<Who> {
   if (run !== exec) return lookup(run);
-  const p = (cached ??= lookup(exec));
+  const p = (cached ??= outsideJob(() => lookup(exec)));
   p.catch(() => { if (cached === p) cached = undefined; });
   return p;
 }

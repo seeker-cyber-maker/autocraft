@@ -212,6 +212,8 @@ export async function finishScans(db: Db, rows: { id: number; state: ScanState; 
   const at = nowIso();
   const ended: number[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    ended.length = 0;
     for (const chunk of kx.chunks(rows)) {
       const v = kx.valuesTable(db, chunk.map((r) => ({ id: r.id, state: r.state, error: r.error ?? null })), { id: "bigint", state: "text", error: "text" }, "v");
       const hit = await q.all((q.k as any).updateTable("security_scans").from(v)

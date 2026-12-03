@@ -67,8 +67,6 @@ export type Claim = {
   tiers: Partial<Record<Tier, string>>;
   /** The highest effort the helper passes to its harness per tier (for Claude the prompt's effort as given, for Codex the reasoning effort its adapter maps to). The server offers a tier only when this meets the tier's minimum effort; a tier without it meets no minimum. */
   efforts?: Partial<Record<Tier, Effort>>;
-  /** Only calls on these repos, within the repos the user picked on the Connect page; absent means any the user may take. */
-  repos?: string[];
   /** A follow-up turn for a session this helper still holds: the server offers follow-ups for these call ids first. */
   sessions?: number[];
   /**
@@ -134,9 +132,8 @@ export type ClaimReply = ({ lease: null; /** Seconds to wait before the next cla
   /** The version of the Task Runner this server serves; a runner older than it may update itself. */
   currentHelper?: string;
   /**
-   * The user's Max calls at once (1 to 64): the helper's slots run up to this many calls together, read again from every reply.
-   * The server bounds all the user's helpers together by it, so a helper with free slots may still get nothing. A server without
-   * the field leaves it out; the helper then runs one call at a time.
+   * The Task Runner's own Max calls at once (1 to 64; set per runner on the Connect page): its slots run up to this many calls
+   * together, read again from every reply. A server without the field leaves it out; the helper then runs one call at a time.
    */
   maxCalls?: number;
 };
@@ -173,7 +170,7 @@ export type HelperStatus = {
   /** The reserve the helper enforces: the user's, raised by its local setting. */
   reserve: Reserve;
   usage?: UsageReading;
-  /** Calls the helper runs at once: the user's Max calls at once as its last claim reply gave it, plus the fast lane. */
+  /** Calls the helper runs at once: its Max calls at once as its last claim reply gave it, plus the fast lane. */
   slots: number;
   /** Slots running a call now. */
   busy: number;
@@ -224,6 +221,8 @@ export type RunnerInfo = HelperInfo & {
   agent: boolean;
   /** The credential may send commands on /mcp (with agent access, while the user may act). */
   answer: boolean;
+  /** Max calls at once: the most calls this runner runs together (1 to 64; 4 until set). POST /api/runners/settings sets it. */
+  maxCalls: number;
 };
 /** `answering`: whether the signed-in user may let a runner send commands. */
 export type RunnersReply = { runners: RunnerInfo[]; answering: boolean };
@@ -247,7 +246,7 @@ export type PendingRunnerLogin = {
  * GET and PUT /api/me/settings (session routes): the signed-in user's own settings. `repos`: the repos their helpers take calls
  * from, empty for every repo. A PUT sends any of the fields.
  */
-export type UserSettings = { reserve: Reserve; repos: string[]; /** Calls the user's helpers may hold on the interactive lane together (0 to 4). */ interactiveSlots: number; /** The most calls the user's helpers run at once, all helpers together (1 to 64; 4 until set); each helper runs up to this many. */ maxCalls: number };
+export type UserSettings = { reserve: Reserve; repos: string[]; /** Calls the user's helpers may hold on the interactive lane together (0 to 4). */ interactiveSlots: number };
 /** The settings with `repoChoices`: the tracked repos with the pipeline on where the user has write permission, sorted. */
 export type UserSettingsReply = UserSettings & { repoChoices: string[] };
 

@@ -164,6 +164,8 @@ both("reapStaleTasks loses only tasks without a pod run that stopped heartbeatin
 both("addArtifact checks the limits against the task and replaces a row of the same name", async (db) => {
   const [id] = await createTasks(db, [newTask(1)]);
   const limits = { maxCount: 2, maxBytes: 100 };
+  assert.deepEqual(await addArtifact(db, { taskId: id!, name: "a", bytes: 60, contentType: "text/plain", file: "f1" }, limits), { refused: "ended" }, "a queued task takes no artifact");
+  await claimTasks(db, "w1", [{ id: id! }], T0);
   assert.deepEqual(await addArtifact(db, { taskId: id!, name: "a", bytes: 60, contentType: "text/plain", file: "f1" }, limits), { ok: true });
   assert.deepEqual(await addArtifact(db, { taskId: id!, name: "b", bytes: 50, contentType: "text/plain", file: "f2" }, limits), { refused: "size" });
   assert.deepEqual(await addArtifact(db, { taskId: id!, name: "a", bytes: 90, contentType: "text/plain", file: "f3" }, limits), { ok: true });

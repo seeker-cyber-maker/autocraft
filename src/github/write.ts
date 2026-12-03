@@ -22,12 +22,13 @@ import { knownOwner, ownerOf, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
+import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-scope.ts";
 import { resumedRun } from "../runner/resuming.ts";
 import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, SECONDARY_LIMIT } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
@@ -134,12 +135,13 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 }
 
 // ---- write pacing -----------------------------------------------------------
-// GitHub limits content-creating requests per account (about 80 a minute, 500 an hour). Writes are paced per
-// (identity, repo owner) under a margin, inside begin(), so every write path is covered. Operator presses (`user:`
-// identities) are exempt.
-export const PACE_PER_MINUTE = 60;
-/** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
+// GitHub limits content-creating requests per account (about 80 a minute, 500 an hour). Content-creating writes are paced
+// per (identity, repo owner) under a margin, inside begin(), so every write path is covered. Operator presses (`user:`
+// identities) and every write outside CONTENT_ACTIONS (edits, assignments, label changes, closes, merges, check runs, pushes,
+// CI run controls), which create no content, are neither held back nor counted; a failure of an unpaced write that names a
+// secondary rate limit still pauses the key.
+export const PACE_PER_MINUTE = 80;
+// Bulk writes (the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the comments and reviews that move PRs.
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
 
@@ -172,6 +174,7 @@ function paceOwner(identity: string, target: string, owner?: string | null): str
  */
 export async function pipelineWriteWaits(db: Db, action: string, repos: readonly string[], now: number = Date.now()): Promise<Map<string, number>> {
   if (!repos.length) return new Map();
+  if (!CONTENT_ACTIONS.has(action)) return new Map(repos.map((r) => [r, 0]));
   const identity = await githubIdentity(db) === "box" ? "legacy" : "app";
   const owners = new Map(repos.map((r) => [r, paceOwner(identity, r)] as const));
   const waits = await loadPaceWaits(db, [...new Set(owners.values())].map((owner) => ({ action, identity, owner })), now);
@@ -182,25 +185,28 @@ export async function pipelineWriteWaits(db: Db, action: string, repos: readonly
 export const budgetLine = (at: number): string => `GitHub write budget: retry at ${new Date(at).toISOString().slice(11, 16)} UTC`;
 /** When a paced write may be tried again (ms). */
 export const pacedAt = (e: WritePacedError, now: number = Date.now()): number => now + e.waitMs;
-/** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the writer lock); else how long to wait before the window frees. */
-async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
+/** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the key's lock); else how long to wait before the window frees. */
+async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
   const identity = String(details.identity ?? "");
-  const pace = identity.startsWith("user:") ? null : { identity, owner: paceOwner(identity, target, ownerArg), bulk: BULK_ACTIONS.has(action) };
-  return await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
+  const owner = paceOwner(identity, target, ownerArg);
+  const unpaced = !CONTENT_ACTIONS.has(action);
+  const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
+  const r = await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
+  // An unpaced write keeps its key so a secondary-limit failure can still pause it (finish).
+  return "id" in r && unpaced && !identity.startsWith("user:") ? { ...r, paceOwner: owner, unpaced } : r;
 }
 
 /** The running job's id, joined to the audit row so a write can be traced to its job. Absent outside a job. */
 const jobOf = (): { jobId?: number } => { const j = currentJobId(); return j === null ? {} : { jobId: j }; };
 
-/** Audit rows of writes this process has begun and not yet finished, with what resolves when they finish. */
-const inFlight = new Map<number, { done: Promise<void>; end: () => void; owner: string | null }>();
-let stoppedWhy: string | null = null;
 /**
- * Writes that finished whose caller has not asked for another write since: it may still be recording what the write did
- * (a review's row, a push's outcome). A stopping process waits a little for them (stopWrites).
+ * The running job's write gate (src/runner/job-scope.ts; outside a job, the process's): the audit rows of writes it has begun and
+ * not yet finished, with what resolves when they finish; why writes are refused, once its stop began; `owed`, writes that
+ * finished whose caller has not asked for another write since: it may still be recording what the write did (a review's row,
+ * a push's outcome), and a stopping job waits a little for them (stopWrites).
  */
-let owed = 0;
-let wake: (() => void) | null = null;
+type Gate = { inFlight: Map<number, { done: Promise<void>; end: () => void; owner: string | null; unpaced: boolean }>; stoppedWhy: string | null; owed: number; wake: (() => void) | null };
+const gate = scoped<Gate>(() => ({ inFlight: new Map(), stoppedWhy: null, owed: 0, wake: null }));
 
 /** How long a stopping process waits, once its writes in flight finished, for their callers to record what they did. */
 const BOOKKEEPING_MS = 1000;
@@ -213,7 +219,8 @@ const BOOKKEEPING_MS = 1000;
  * many writes are still in flight.
  */
 export async function stopWrites(why: string, ms: number, ended?: Promise<unknown>): Promise<number> {
-  stoppedWhy = why;
+  const g = gate(), { inFlight } = g;
+  g.stoppedWhy = why;
   const end = Date.now() + ms;
   const until = async (p: Promise<unknown>, by: number): Promise<void> => {
     let timer: NodeJS.Timeout | undefined;
@@ -223,32 +230,45 @@ export async function stopWrites(why: string, ms: number, ended?: Promise<unknow
   while (inFlight.size && Date.now() < end) await until(Promise.all([...inFlight.values()].map((f) => f.done)), end);
   if (inFlight.size) return inFlight.size;
   let over = false;
-  void ended?.then(() => { over = true; wake?.(); });
+  void ended?.then(() => { over = true; g.wake?.(); });
   const quietBy = Math.min(end, Date.now() + BOOKKEEPING_MS);
-  while (owed > 0 && !over && Date.now() < quietBy) await until(new Promise<void>((r) => { wake = r; }), quietBy);
-  wake = null;
+  while (g.owed > 0 && !over && Date.now() < quietBy) await until(new Promise<void>((r) => { g.wake = r; }), quietBy);
+  g.wake = null;
   return inFlight.size;
 }
 
 /** For tests: writes start again after stopWrites. */
 export function resumeWritesForTests(): void {
-  stoppedWhy = null;
-  owed = 0;
+  const g = gate();
+  g.stoppedWhy = null;
+  g.owed = 0;
 }
 
-/** Never settles: the write is not made, and its caller waits here until the stopping process exits. `cleanup` runs first. */
+/**
+ * The write is not made, and its caller waits here until its job ends (a job process exits then), so no caller records it as
+ * failed; then it throws JobEndedError and the job's leftover work unwinds. `cleanup` runs first.
+ */
 async function park(cleanup?: () => Promise<void>): Promise<never> {
   if (cleanup) await cleanup();
-  return await new Promise<never>(() => {});
+  const s = currentScope();
+  if (!s) return await new Promise<never>(() => {});
+  s.parked++;
+  try {
+    await new Promise<void>((r) => s.onEnd(r));
+  } finally {
+    s.parked--;
+  }
+  throw new JobEndedError(s.jobId);
 }
 
-function track(id: number, owner: string | null): void {
+function track(id: number, owner: string | null, unpaced = false): void {
   let end = (): void => {};
   const done = new Promise<void>((r) => { end = r; });
-  inFlight.set(id, { done, end, owner });
+  gate().inFlight.set(id, { done, end, owner, unpaced });
 }
 
 function untrack(id: number): void {
+  const { inFlight } = gate();
   inFlight.get(id)?.end();
   inFlight.delete(id);
 }
@@ -259,21 +279,23 @@ function untrack(id: number): void {
  * what the caller began (the rows of a batch it added before this one).
  */
 async function begin(w: Writer, action: string, target: string, details: Details, owner?: string | null, beforePark?: () => Promise<void>): Promise<number> {
+  refuseEnded();
+  const g = gate();
   // The caller is past the bookkeeping of its earlier write.
-  owed = Math.max(0, owed - 1);
-  wake?.();
+  g.owed = Math.max(0, g.owed - 1);
+  g.wake?.();
   const clock = w.now ?? Date.now;
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = clock();
   for (;;) {
-    if (stoppedWhy !== null) return await park(beforePark);
+    if (g.stoppedWhy !== null) return await park(beforePark);
     const now = clock();
     const r = await tryBegin(w, action, target, details, now, owner);
     if ("id" in r) {
       // Checked and tracked in one turn of the event loop: stopWrites either waits for this write, or it is not made.
       const id = r.id;
-      if (stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await beforePark?.(); });
-      track(id, r.paceOwner);
+      if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await beforePark?.(); });
+      track(id, r.paceOwner, r.unpaced);
       return id;
     }
     if (now - t0 + r.wait > PACE_MAX_WAIT_MS) throw new WritePacedError(`${String(details.identity)} on ${paceOwner(String(details.identity), target, owner) || "all owners"}`, r.wait);
@@ -285,11 +307,13 @@ async function begin(w: Writer, action: string, target: string, details: Details
 async function finish(w: Writer, id: number, details: Details, error?: string, owes = true): Promise<void> {
   const d = error === undefined ? { ...details, state: "done" } : { ...details, state: "failed", error };
   // The pacing key's owner, set by begin(), stays on the row.
-  const owner = inFlight.get(id)?.owner ?? null;
+  const g = gate();
+  const f = g.inFlight.get(id);
+  const owner = f && (!f.unpaced || (error !== undefined && SECONDARY_LIMIT.test(error))) ? f.owner : null;
   try {
     await finishWrite(w.db, id, owner === null ? d : { ...d, paceOwner: owner });
   } finally {
-    if (owes) owed++;
+    if (owes) g.owed++;
     untrack(id);
   }
 }
@@ -425,10 +449,12 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const clock = w.now ?? Date.now;
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const owner = paceOwner(identity, target);
-  const pace = identity.startsWith("user:") ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
+  const unpaced = !CONTENT_ACTIONS.has(action);
+  const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const t0 = clock();
+  refuseEnded();
   for (;;) {
-    if (stoppedWhy !== null) return await park();
+    if (gate().stoppedWhy !== null) return await park();
     if (!pace) break;
     const now = clock();
     const r = await beginPacedWrite(w.db, { at: new Date(now).toISOString(), pace });
@@ -440,7 +466,7 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const r = await f();
   const bad = failure(r);
   if (bad !== null) {
-    const d = { ...details, identity, ...jobOf(), ...(pace ? { paceOwner: owner } : {}) };
+    const d = { ...details, identity, ...jobOf(), ...(pace || (unpaced && !identity.startsWith("user:") && SECONDARY_LIMIT.test(bad)) ? { paceOwner: owner } : {}) };
     const row = await beginWrite(w.db, { at: new Date(clock()).toISOString(), login: w.login, action, target, details: d, pace: null });
     if ("id" in row) await finishWrite(w.db, row.id, { ...d, state: "failed", error: bad });
   }
@@ -666,14 +692,14 @@ const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
  * Deletes one of the pipeline's own branches (`autocraft/…`, or a merge train car's integration branch) of `remote`: the base
  * repository on the app identity, else the pipeline account's fork. A branch that is gone already counts as deleted.
  */
-export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<ExecResult> {
+export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}, action = "branch-delete"): Promise<ExecResult> {
   // An ended car's branch is cleanup of AutoCraft's own, as closing the car's PR is: a close-own grant covers it.
   covers(g, o.repo, undefined, INTEGRATION_BRANCH.test(o.branch) ? { closeOwn: true } : {});
   if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || INTEGRATION_BRANCH.test(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote)) throw new Error("the branch's repository is not owner/name");
   exec = await laneExec(w, g, exec);
   const gone: ExecResult = { code: 0, stdout: "gone", stderr: "" };
-  return recorded(w, idOf(w, g), "branch-delete", `${o.repo}:${o.branch}`, { ...details, branch: o.branch, remote: o.remote },
+  return recorded(w, idOf(w, g), action, `${o.repo}:${o.branch}`, { ...details, branch: o.branch, remote: o.remote },
     async () => {
       const r = await exec("gh", ["api", "-X", "DELETE", `repos/${o.remote}/git/refs/heads/${o.branch}`]);
       return r.code !== 0 && /HTTP 404|HTTP 422|Reference does not exist/i.test(`${r.stderr} ${r.stdout}`) ? gone : r;
@@ -681,6 +707,13 @@ export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o
     (r) => (r.stdout === "gone" ? { gone: true } : {}),
     (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
 }
+
+/** GitHub refused the request for good: a 403 that is not a rate limit, a 404 or a 422. Retrying the same request cannot succeed. */
+export const refusedForGood = (r: ExecResult): boolean => {
+  const status = httpStatus(r);
+  if (status === 403) return !/rate limit|abuse|secondary|retry-after/i.test(`${r.stderr} ${r.stdout}`);
+  return status === 404 || status === 422;
+};
 
 /** Creates the pipeline account's fork of `repo` when it has none. */
 export async function ghFork(w: Writer, g: GuardedRepo, exec: Exec, repo: string, details: Details = {}): Promise<ExecResult> {

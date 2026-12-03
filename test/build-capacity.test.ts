@@ -72,3 +72,14 @@ test("scheduler feedback: quota only, stops when the last pod is unschedulable",
   const bad = feedbackCapacity(req(40, 80), { metadata: { name: "p" }, status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable" }] } });
   assert.equal(bad.fit(req(1, 1)), false);
 });
+
+test("a control-plane node takes a pod only when no worker has room, even when it has more room or is the warm node", () => {
+  const cpLabel = { "node-role.kubernetes.io/control-plane": "" };
+  const nodes = [node("cp", 64, 256, { labels: cpLabel }), node("w", 16, 64)];
+  const c = cap({ nodes });
+  assert.equal(c.fit(req(4, 4)), "w");
+  assert.equal(c.fit(req(4, 4), ["cp"]), "w");
+  assert.equal(c.fit(req(32, 4)), "cp", "no worker has room");
+  assert.equal(c.take(req(10, 1)), "w");
+  assert.equal(c.take(req(10, 1)), "cp");
+});

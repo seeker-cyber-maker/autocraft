@@ -1,6 +1,6 @@
 // Git side of an integration batch, in the same locked-down bare cache repository as the fix-up step: merges
 // are computed in memory with `git merge-tree`, so no working tree exists and no hook, filter or repo code runs.
-import { Git } from "../github/git.ts";
+import { failReason, Git } from "../github/git.ts";
 
 export class BatchGit extends Git {
   /** Fetches the default branch and returns its head commit. */
@@ -14,7 +14,7 @@ export class BatchGit extends Git {
   async mergeTree(a: string, b: string): Promise<string | null> {
     const r = await this.git(["merge-tree", "--write-tree", "--no-messages", a, b]);
     if (r.code === 1) return null;
-    if (r.code !== 0) throw new Error(`git merge-tree failed: ${r.stderr.trim().split("\n").pop() ?? r.code}`);
+    if (r.code !== 0) throw new Error(`git merge-tree failed: ${failReason(r)}`);
     return r.stdout.split("\n")[0]!.trim();
   }
 
@@ -76,11 +76,11 @@ export class BatchGit extends Git {
 
   /**
    * A merge commit with the given parents. `date` (git's date forms, e.g. `<unix seconds> +0000`) dates it as author and committer;
-   * without it the commit takes the current time.
+   * without it the commit takes the current time. `who` commits it; `author`, by default `who`, is its author.
    */
-  async mergeCommit(tree: string, parents: string[], message: string, who: { name: string; email: string }, date?: string): Promise<string> {
+  async mergeCommit(tree: string, parents: string[], message: string, who: { name: string; email: string }, date?: string, author: { name: string; email: string } = who): Promise<string> {
     const env = {
-      GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email,
+      GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email,
       ...(date !== undefined && { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }),
     };
     return (await this.must(["commit-tree", tree, ...parents.flatMap((p) => ["-p", p]), "-F", "-"], { input: message, env })).trim();

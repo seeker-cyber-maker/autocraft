@@ -148,7 +148,7 @@ RUN npm install -g --prefix /rootfs/usr/local pnpm@11.28.10 @anthropic-ai/claude
 RUN --mount=type=tmpfs,target=/tmp \
     arch="${TARGETARCH:-amd64}" \
  && if [ "$arch" = arm64 ]; then sum="$GH_SHA256_ARM64"; else sum="$GH_SHA256_AMD64"; fi \
- && curl -fsSL -o /tmp/gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" \
+ && curl -fsSL --connect-timeout 20 --max-time 120 --retry 6 --retry-all-errors --retry-delay 5 -o /tmp/gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" \
  && echo "$sum  /tmp/gh.tgz" | sha256sum -c - \
  && tar -xzf /tmp/gh.tgz -C /rootfs/usr/local --strip-components=1 --wildcards '*/bin/gh'
 
