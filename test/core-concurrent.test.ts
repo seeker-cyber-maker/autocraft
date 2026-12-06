@@ -25,7 +25,7 @@ import { endRun, insertRun, insertTask, moveTask, tasksOf, triesAt, runsOf } fro
 import { claim as claimTask } from "../src/runner/core-steps.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { claimRun, claimTasks, createTasks } from "../src/data/build/tasks-write.ts";
-import { beginWrite } from "../src/data/control/audit.ts";
+import { beginWrite, paceRoom } from "../src/data/control/audit.ts";
 import { loadCoreHealth } from "../src/runner/core-health.ts";
 import type { Facts, ItemEvent, ItemKey } from "../src/item/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -571,7 +571,7 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     const job = (step: string, params: Record<string, unknown>, repo: string | null): NewJob => ({ step, params, repo, by: "test" });
     // Keeps the job queue's transaction open after `fn`, while the other connection's write starts.
     const held = <T>(db: Db, fn: () => Promise<T>) => db.write(async () => { const v = await fn(); await sleep(300); return v; }, { locks: [JOBS_DOMAIN] });
-    const claim = (db: Db, id: number, step: string, repo: string | null) => claimJob(db, { id, step, repo, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` });
+    const claim = async (db: Db, id: number, step: string, repo: string | null) => (await claimJob(db, { id, holder: "test:1", step, repo, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` })) !== null;
     const running = async (ids: number[]) => [...(await loadJobs(a, ids)).values()].filter((r) => r.state === "running").length;
 
     // Two claims of the same step in one repo: the second reads the first's job as running, not as still queued.
@@ -686,8 +686,8 @@ test("calls domains: a submit and a withdrawal of one leased call end it once, a
       const id = await seedCall(check, { state: "leased", tokenId: tokenId!, userLogin: "u0" });
       await check.prepare("UPDATE remote_calls SET lease_secret_hash = ? WHERE id = ?").run(sha256hex(secret), id);
       const lease: LiveLease = {
-        id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
-        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null,
+        id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, repos: [], root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
+        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000,
       };
       const [a, b] = [workers[round % WORKERS]!, workers[(round + 1) % WORKERS]!];
       const submit = submitLease(a, lease, { reply: "ok", model: "m", usage: null, turns: 1, sessionId: null, tools: [], durationMs: 10 }, CALL_NOW);
@@ -920,8 +920,9 @@ test("20 writers on one GitHub pace key book exactly its budget; another key's w
     const at = new Date().toISOString();
     const pace = { identity: "app", owner: "org", bulk: false };
     const write = (db: Db, p = pace) => beginWrite(db, { at, login: "autocraft", action: "comment", target: `${p.owner}/app#1`, details: { identity: p.identity }, pace: p });
-    // The minute's budget is 80: 72 writes leave room for 8.
-    for (let i = 0; i < 72; i++) assert.ok("id" in await write(check));
+    // Writes up to 8 short of the key's minute budget, as the budget is now, leave room for 8.
+    const budget = paceRoom([], false, Date.parse(at)).room;
+    for (let i = 0; i < budget - 8; i++) assert.ok("id" in await write(check));
     const results = await Promise.all(Array.from({ length: 20 }, (_, i) => write(workers[i % workers.length]!)));
     assert.equal(results.filter((r) => "id" in r).length, 8, "the writers booked the room left and no more");
     assert.ok(results.filter((r) => "wait" in r).every((r) => "wait" in r && r.wait > 0));
@@ -1135,10 +1136,16 @@ test("concurrent outbox runs send each effect once and an item's effects in orde
     await runOutbox(runners[0]!, now(), { send: recorder(sent) });
     assert.deepEqual(sendProblems(sent, [...second, ...added]), []);
 
-    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice.
+    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice. The time counts from
+    // the run's start, so its reads and claim before the first send come out of it: on a busy machine they alone can take
+    // 40 ms. The budget adds several times what a run with nothing to send takes here, and each send a quarter of the budget,
+    // so the run starts a send and stops well before the twelfth.
+    const idleStart = performance.now();
+    await runOutbox(runners[1]!, now(), { send: recorder([]) });
+    const budgetMs = 40 + Math.ceil(4 * (performance.now() - idleStart));
     sent.length = 0;
     const third = await enqueue(db, outboxEffects("d", 3, 4), now());
-    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => 30), budgetMs: 40, atOnce: 1 });
+    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => Math.max(30, Math.ceil(budgetMs / 4))), budgetMs, atOnce: 1 });
     assert.ok(sent.length > 0 && sent.length < third.length, `sent ${sent.length} of ${third.length} before the time was over`);
     await runOutbox(runners[2]!, now(), { send: recorder(sent, () => 1) });
     assert.deepEqual(sendProblems(sent, third), []);
@@ -1207,7 +1214,7 @@ test("with every class enabled, writes of one class nested in another's join or 
         const outbox = Promise.all(outboxes.map((r) => runOutbox(r, new Date().toISOString(), { send: recorder(sent) })));
         for (let i = 0; i < 3; i++) {
           const id = (await enqueueJobs(db, [job(++jobs)])).queued.get(0)!;
-          assert.ok(await claimJob(db, { id, step: "review", repo: REPO, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` }), `round ${round}: job ${id} claimed`);
+          assert.ok(await claimJob(db, { id, holder: "test:1", step: "review", repo: REPO, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` }), `round ${round}: job ${id} claimed`);
           const call = await seedCall(db, { state: "queued" });
           await db.prepare("UPDATE remote_calls SET job_id = ? WHERE id = ?").run(id, call);
           assert.equal((await endJob(db, id, 0, null, null))?.state, "done", `round ${round}: job ${id} ended`);

@@ -3,11 +3,12 @@
 // item's state. The two exceptions of design 3.6, a refused merge and a missing token, come from the merge mechanics as
 // MergeEvents (src/merge/adapter.ts), never from an effect's outcome.
 import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
-import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type DescriptionEdit, type FindingClass } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
+  "dismiss-review", "pr-description", "leave-merge",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -48,10 +49,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   /** One of AutoCraft's own branches; `remote`: its repository (owner/name), else the PR's head repository. */
   | { kind: "delete-branch"; branch: string; remote?: string }
   /**
-   * A follow-up issue for a non-blocking finding, or a regression found after the merge. `repo`: the tracked repo it is filed
-   * in when that is not the item's (a placement finding's upstream).
+   * A follow-up issue for a non-blocking finding, or a blocking finding found after the merge. `regression`: the follow-up of a
+   * classed blocking post-merge finding (any class; the name stays for stored rows), implemented at once once filed
+   * (src/effects/followups.ts onPostMergeFinding); `class`: that finding's class. `repo`: the tracked repo it is filed in when
+   * that is not the item's (a placement finding's upstream).
    */
-  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; repo?: string }
+  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; class?: FindingClass; repo?: string }
   | { kind: "open-red-main-pr"; branch: string; base: string; title: string; body: string }
   | { kind: "close-red-main-pr"; branch: string }
   /**
@@ -69,10 +72,28 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    */
   | { kind: "request-merge"; head: string }
   /**
+   * The item left the repo's merge queue, where it was queued at `head` (held, released, closed, or any other end of its `merge`).
+   * Like `request-merge` it only wakes the repo's pass, which rebuilds a car holding it without it (src/merge/train/pass.ts
+   * leftQueue). A kind of its own: queue entries count `request-merge` rows, and no `request-merge` is sent while a question is open.
+   */
+  | { kind: "leave-merge"; head: string }
+  /**
    * The pipeline's account assigned while AutoCraft works the item, unassigned once it stops for a person, so someone else
    * may pick it up (src/effects/assignment.ts). The writer acts only while the item is still that way.
    */
   | { kind: "assignment"; assign: boolean }
+  /**
+   * Dismisses a writer's changes-requested review after a review takeover proved every change it asked for (src/task/takeover.ts):
+   * `reviewId` is its node id, `head` the head the proof read, `body` the dismissal message. The writer reads the reviews live first
+   * and skips a review that no longer requests changes; the write refuses at any other head (src/github/write.ts ghDismissReview).
+   */
+  | { kind: "dismiss-review"; reviewId: string; reviewer: string; head: string; body: string }
+  /**
+   * The change to the title or description of one of AutoCraft's own PRs that a fix gave for its description-only `parts`
+   * (TaskResult.description): `edits` replace text of the body. The writer reads the PR live first and edits only a PR whose
+   * author is AutoCraft's; an edit already made counts as made (src/github/write.ts ghEditOwnPr).
+   */
+  | { kind: "pr-description"; parts: number[]; title?: string; edits: DescriptionEdit[] }
 );
 
 export type EffectState = "pending" | "done" | "failed";

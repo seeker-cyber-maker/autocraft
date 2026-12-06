@@ -4,10 +4,10 @@
 // In a repo with no CI (design Q5) AutoCraft's build and test is the check: the gate runs it on every push, and a PR head no
 // gated push made gets its own build task (`queueBuildCheck`, sent as a `build-check` effect), whose end the facts read.
 import type { Db } from "../db/index.ts";
-import type { CannotBlock, GateInput, GateProblem, InfraLayer, LicenceFailure } from "./contract.ts";
+import { NO_ROOM, type CannotBlock, type GateInput, type GateProblem, type InfraLayer, type LicenceFailure } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
-import { createTask, createTaskOnce, MAX_PATCH_BYTES, warmKeyOf } from "../build/tasks.ts";
+import { createTask, createTaskOnce, MAX_PATCH_BYTES, sourceRefusalOf, warmKeyOf, type SourceRefusal } from "../build/tasks.ts";
 import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
@@ -24,6 +24,24 @@ import {
   SOURCE_REFUSED, type NpmLicenceTarget,
 } from "../worker/node.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
+
+/**
+ * A gate build task that ran no step because the build layer refused its source for good (sourceRefusalOf): the commit the change
+ * is applied on cannot be built in AutoCraft, and another try gets the same answer. It stays its layer's failure for the gate;
+ * only a caller that knows the commit is not the work's own (a merge train car's conflict, built on the car's base) reads more.
+ */
+export class SourceRefusedError extends InfraError {
+  readonly source: SourceRefusal;
+  constructor(layer: InfraLayer, message: string, source: SourceRefusal) {
+    super(layer, message);
+    this.name = "SourceRefusedError";
+    this.source = source;
+  }
+}
+
+/** A gate build task's failure on `layer`: SourceRefusedError when its source was refused for good, else InfraError. */
+const notRun = (layer: InfraLayer, reason: string, source: SourceRefusal | null | undefined): InfraError =>
+  source ? new SourceRefusedError(layer, reason, source) : new InfraError(layer, reason);
 
 /** The build step names of the gate's tasks. */
 export const LINT_STEP = "gate-lint";
@@ -163,7 +181,7 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
     }, passed);
   } catch (e) {
-    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", e.message, { cause: e });
+    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", `${NO_ROOM} ${e.message}`, { cause: e });
     throw e;
   }
 }
@@ -230,7 +248,7 @@ export async function queueBuildCheck(db: Db, item: ItemKey, head: string): Prom
       warm: { key: warmKeyOf(item.repo), role: "use" }, plan: buildTestPlanOf(tc),
     });
   } catch (e) {
-    if (e instanceof BuildError && e.status === 429) throw new InfraError("pod", e.message, { cause: e });
+    if (e instanceof BuildError && e.status === 429) throw new InfraError("pod", `${NO_ROOM} ${e.message}`, { cause: e });
     throw e;
   }
 }
@@ -241,12 +259,15 @@ export async function queueBuildCheck(db: Db, item: ItemKey, head: string): Prom
  * lock file, or the fetch's source check refused a package source (sourceRefused), with the step's log tail when `tail` is asked
  * for, and always for the fetch step.
  */
-export type BuildTestRead = { kind: "pending" } | { kind: "lost"; layer: InfraLayer; reason: string } | { kind: "passed" } | { kind: "failed"; step: string; tail: string | null };
+export type BuildTestRead = { kind: "pending" } | { kind: "lost"; layer: InfraLayer; reason: string; source?: SourceRefusal } | { kind: "passed" } | { kind: "failed"; step: string; tail: string | null };
 
 export async function readBuildTest(db: Db, t: TaskRecord, o: { tail?: boolean } = {}): Promise<BuildTestRead> {
   if (!TERMINAL.includes(t.state)) return { kind: "pending" };
   if (t.state === "done") return { kind: "passed" };
-  if (t.results.length === 0) return { kind: "lost", layer: "pod", reason: `build task ${t.id} ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}` };
+  if (t.results.length === 0) {
+    const source = sourceRefusalOf(t);
+    return { kind: "lost", layer: "pod", reason: `build task ${t.id} ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, ...(source && { source }) };
+  }
   const oom = t.results.find((r) => r.oomKilled);
   if (oom) return { kind: "lost", layer: "pod", reason: `build task ${t.id}: the ${oom.step} step ran out of memory` };
   const bad = t.results.find((r) => r.exitCode !== 0 || r.timedOut);
@@ -347,7 +368,7 @@ async function buildTest(db: Db, input: GateInput, tree: TreeReader): Promise<Ga
   if (!t) throw new InfraError("pod", `build task ${id} is gone`);
   const r = await readBuildTest(db, t, { tail: true });
   if (r.kind === "pending") throw new InfraError("pod", `build task ${id} ended without a result`);
-  if (r.kind === "lost") throw new InfraError(r.layer, r.reason);
+  if (r.kind === "lost") throw notRun(r.layer, r.reason, r.source);
   if (r.kind === "passed") return [];
   if (r.step === FETCH_STEP && sourceRefused(t.results.find((x) => x.step === FETCH_STEP)?.exitCode ?? null, r.tail ?? "")) return await judgeSourceRefusal(tree, input, r.tail ?? "", "lint");
   return [{ step: "lint", code: "build-test", detail: `The repo has no CI, so AutoCraft builds and tests every push: the ${r.step} step failed on the changed tree:\n${r.tail || "(no output)"}`.slice(0, 6000) }];
@@ -389,7 +410,7 @@ async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GatePro
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
   if (r.kind === "pending") throw new InfraError("lint", `lint task ${id} ended without a result`);
-  if (r.kind === "infra-failed") throw new InfraError(r.infra === "network" ? "network" : "lint", `lint task ${id}: ${r.reason}`);
+  if (r.kind === "infra-failed") throw notRun(r.infra === "network" ? "network" : "lint", `lint task ${id}: ${r.reason}`, r.source);
   const out: GateProblem[] = [];
   for (const path of r.formatDiff ? formatPaths(r.formatDiff) : [])
     out.push({ step: "lint", code: "fmt", path, detail: `rustfmt changes ${path}: run cargo fmt on it` });
@@ -422,7 +443,7 @@ async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: Too
   const now = await lintRun(db, changed, scripts);
   const failing = now.kind === "ran" ? [...now.scripts].filter(([, r]) => r.code !== 0) : [];
   if (now.kind !== "ran" || !failing.length) await cancelTasks(db, { ids: [base] }, "core").catch(() => []);
-  if (now.kind === "lost") throw new InfraError(now.layer === "network" ? "network" : "lint", now.reason);
+  if (now.kind === "lost") throw notRun(now.layer === "network" ? "network" : "lint", now.reason, now.source);
   if (now.kind === "failed") {
     if (now.step === FETCH_STEP && sourceRefused(now.exitCode, now.tail)) return await judgeSourceRefusal(tree, input, now.tail, "lint");
     const what = now.step === FETCH_STEP ? "the package fetch (pnpm fetch --frozen-lockfile)" : "the offline install (pnpm install --offline --frozen-lockfile)";
@@ -431,7 +452,7 @@ async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: Too
   if (!failing.length) return [];
   await awaitBuildTask(db, base);
   const was = await lintRun(db, base, scripts);
-  if (was.kind === "lost") throw new InfraError(was.layer === "network" ? "network" : "lint", `the base's ${was.reason}`);
+  if (was.kind === "lost") throw notRun(was.layer === "network" ? "network" : "lint", `the base's ${was.reason}`, was.source);
   const out: GateProblem[] = [];
   for (const [s, r] of failing) {
     const b = was.kind === "ran" ? was.scripts.get(s) : undefined;
@@ -449,7 +470,7 @@ async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: Too
 const tailOf = (log: string): string => log.slice(-STEP_TAIL_BYTES).trim();
 
 /** A Node lint task's end: each script's exit code and output, or the step that failed before them, or why it did not run. */
-type LintRun = { kind: "ran"; scripts: Map<string, { code: number; log: string }> } | { kind: "failed"; step: string; exitCode: number | null; tail: string } | { kind: "lost"; layer: InfraLayer; reason: string };
+type LintRun = { kind: "ran"; scripts: Map<string, { code: number; log: string }> } | { kind: "failed"; step: string; exitCode: number | null; tail: string } | { kind: "lost"; layer: InfraLayer; reason: string; source?: SourceRefusal };
 
 async function lintRun(db: Db, id: number, scripts: string[]): Promise<LintRun> {
   const t = (await loadTasks(db, [id])).get(id);
@@ -521,7 +542,7 @@ async function licences(db: Db, input: GateInput, crates: string[], tree: TreeRe
   const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)), async (id) => parsed(await artifactText(db, id, METADATA_ARTIFACT)) !== null);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
-  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw notRun("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`, t && sourceRefusalOf(t));
   const text = t.state === "done" ? await artifactText(db, id, METADATA_ARTIFACT) : null;
   if (text === null) {
     const err = (await artifactText(db, id, METADATA_ERR_ARTIFACT)) ?? t.summary ?? "";
@@ -564,7 +585,7 @@ async function npmLicences(db: Db, input: GateInput, packages: NpmLicenceTarget[
   });
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
-  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw notRun("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`, t && sourceRefusalOf(t));
   const fetch = t.results.find((r) => r.step === FETCH_STEP && r.exitCode !== 0);
   if (fetch) {
     const tail = await stepTail(db, id, FETCH_STEP);

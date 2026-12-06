@@ -102,6 +102,29 @@ test("a Manual only runner is no taker for an automatic call, which is withdrawn
   await db.close();
 });
 
+test("a call bound to a login whose runner reported the end of its login refresh stays queued past the no-taker wait, and is withdrawn once the end has passed and no taker came", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-")), "t.db"));
+  await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
+  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  const t0 = Date.now(), MIN = 60_000, until = t0 + 25 * MIN;
+  const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
+  const report = async (at: number) => await storeStatus(db, token, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
+  await report(t0);
+  const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true,
+    bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
+  const sweep = async (at: number): Promise<number> => { await report(at); await db.run(db.k.updateTable("remote_calls").set({ seen_at: at }).where("id", "=", id)); return await sweepTakers(db, at); };
+  const state = async () => (await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", id)))!.state;
+
+  for (let at = t0; at < t0 + 2 * NO_TAKER_MS; at += MIN) assert.equal(await sweep(at), 0, "kept while the runner is back at a known time");
+  assert.equal(await state(), "queued");
+  // The end passes with the runner still not ready: the usual wait for a taker starts there.
+  const over = until + MIN;
+  assert.equal(await sweep(over), 0);
+  assert.equal(await sweep(over + NO_TAKER_MS), 1);
+  assert.equal(await state(), "failed");
+  await db.close();
+});
+
 test("approved work goes to a shared runner first, to the approver's Manual only runner when no shared runner has room, and to any runner that allows it once the approver's is silent", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-approved-")), "t.db"));
   for (const login of ["dave", "erin"]) {

@@ -4,6 +4,7 @@ import type { FeatureModule } from "./types";
 import { setListPages } from "../api/scope";
 import { maintainHomeModule } from "../modules/maintain/home";
 import { maintainQueueModule } from "../modules/maintain/queue";
+import { maintainMergeTrainModule } from "../modules/maintain/merge-train";
 import { maintainItemsModule } from "../modules/maintain/items";
 import { maintainItemModule } from "../modules/maintain/item";
 import { helpModule } from "../modules/help";
@@ -17,12 +18,15 @@ import { connectModule } from "../modules/connect";
 import { pipelineModule } from "../modules/pipeline";
 import { mainCiModule } from "../modules/mainci";
 import { statsModule } from "../modules/progress";
+import { overviewModule } from "../modules/overview";
 import { downloadsModule } from "../modules/downloads";
 import { similarModule } from "../modules/similar";
 
 export const modules: FeatureModule[] = [
   maintainHomeModule,
+  overviewModule,
   maintainQueueModule,
+  maintainMergeTrainModule,
   helpModule,
   runnerModule,
   maintainItemsModule,

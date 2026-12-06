@@ -11,7 +11,8 @@ export type JobState = "queued" | "running" | "waiting" | "done" | "failed" | "c
 export type JobRow = Omit<Selectable<DB["jobs"]>, "state"> & { state: JobState };
 export type NewJob = { step: string; params: Record<string, unknown>; repo: string | null; by: string };
 export type LiveJob = { id: number; step: string; state: JobState; repo: string | null; number: number | null; params: string; items: number | null; requested_by: string; requested_at?: string; resumes: number; cancel_requested_at: string | null; started_at: string | null; pid: number | null; wake_key?: string | null; wake_at?: string | null };
-export type QueuedJob = { id: number; step: string; repo: string | null; params: string; limit: number | null; requested_by: string; resumes: number };
+/** `dispatched`: the runner dispatched it to the job workers (jobs.dispatched_at), `rank` its place in their claim order. */
+export type QueuedJob = { id: number; step: string; repo: string | null; params: string; limit: number | null; requested_by: string; resumes: number; dispatched: boolean; rank: number | null };
 export type RunningState = { id: number; cancel_requested_at: string | null; error: string | null; started_at: string | null; queued: boolean; lastLeaseAt: number | null };
 export type LogCursor = { lastSeq: number; lastNextStart: number; bytes: number[] };
 export type JobPatch = { progress?: string | null; items?: number; acted?: number };

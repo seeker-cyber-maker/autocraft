@@ -6,6 +6,7 @@ import { atomically } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
 import { drainJobItems } from "./items.ts";
+import type { HeldRow } from "./leases.ts";
 import { nowIso, numberOf } from "./sql.ts";
 import type { JobFlags, JobPatch, JobPulse, JobResult, PulseRow } from "./types.ts";
 
@@ -86,28 +87,41 @@ const waitingForTaker = (eb: kx.AnyEb) => {
 };
 
 /**
+ * How a running job resumes: `graceful` after a stop of its runner, `crash` after a crash or kill (it counts toward MAX_RESUMES),
+ * `handover` when its run found saved state newer than its build (NEWER_STATE_EXIT, src/runner/lifecycle.ts endJob), so a newer
+ * worker goes on with it; a handover is limited as a graceful resume is, and counts as neither a crash nor a failure.
+ */
+export type ResumeKind = "graceful" | "crash" | "handover";
+
+/**
  * The guarded update of `resumeJob` over many ids: a running job without a cancel request, resumed fewer than
  * MAX_TOTAL_RESUMES times (a graceful resume of a job that only waits for a Task Runner to take a queued call is not
  * limited; a crash resume fewer than MAX_RESUMES), not a command-line run and not stopped at its deadline
- * goes back to the queue. Ids missing from the result did not resume.
+ * goes back to the queue, its lease given up; a dispatched job stays dispatched (its `dispatched_at` moves to now). Ids missing from
+ * the result did not resume.
  */
-export async function markResumed(db: Db, rows: { id: number; kind: "graceful" | "crash" }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null }[]> {
+export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null; dispatched_at: string | null }[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
+  const at = nowIso();
+  // A job the runner dispatched to the job workers stays dispatched, claimable again from now (as a woken one, src/data/jobs/park.ts).
   const one = async (ids: number[], crash: boolean) => await q.all(q.k.updateTable("jobs")
-    .set((eb) => ({ state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null }))
+    .set((eb) => ({
+      state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
+      dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
+    }))
     .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
     // A park counts in `resumes` too (src/runner/park.ts) but not toward the restart limit: `waits` has its own cap.
     .where((eb) => crash ? eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES) : eb.or([eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
     .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
     .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
-    .returning(["id", "resumes", "crash_resumes", "log_path"]));
-  const graceful = rows.filter((r) => r.kind === "graceful").map((r) => r.id), crash = rows.filter((r) => r.kind === "crash").map((r) => r.id);
+    .returning(["id", "resumes", "crash_resumes", "log_path", "dispatched_at"]));
+  const graceful = rows.filter((r) => r.kind !== "crash").map((r) => r.id), crash = rows.filter((r) => r.kind === "crash").map((r) => r.id);
   const run = async () => [...(graceful.length ? await one(graceful, false) : []), ...(crash.length ? await one(crash, true) : [])];
   return graceful.length && crash.length ? await db.write(run) : await run();
 }
 
-/** Sets the end of running jobs (a job that left `running` meanwhile is untouched): state, error as given, pid cleared, progress cleared where asked; one statement per 500 rows. */
+/** Sets the end of running jobs (a job that left `running` meanwhile is untouched): state, error as given, pid and lease cleared, progress cleared where asked; one statement per 500 rows. */
 export async function markEnded(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]): Promise<number> {
   const q = queryDb(db);
   let n = 0;
@@ -120,7 +134,7 @@ export function markEndedStatements(db: Db, rows: { id: number; state: string; e
   const q = queryDb(db);
   const t = nowIso();
   return kx.batches(rows).map((part) => q.k.updateTable("jobs").set({
-    state: kx.caseOf("id", part.map((r) => [r.id, r.state] as const)), ended_at: t, pid: null,
+    state: kx.caseOf("id", part.map((r) => [r.id, r.state] as const)), ended_at: t, pid: null, held_by: null, held_until: null,
     error: kx.caseOf<string | null>("id", part.map((r) => [r.id, r.error] as const)),
     progress: (eb) => eb.case().when(kx.inList(db, "id", part.filter((r) => r.clearProgress).map((r) => r.id), "bigint")).then(eb.lit(null)).else(eb.ref("progress")).end(),
   }).where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running"));
@@ -138,10 +152,10 @@ export async function markDeadlineStops(db: Db, rows: { id: number; error: strin
   return n;
 }
 
-/** Running jobs, for `recover`; `error` lets the caller keep or fill the stored one. */
-export async function loadRunning(db: Db): Promise<{ id: number; pid: number | null; cancel_requested_at: string | null; error: string | null }[]> {
+/** Running jobs with their leases, for `recover`; `error` lets the caller keep or fill the stored one. */
+export async function loadRunning(db: Db): Promise<HeldRow[]> {
   const q = queryDb(db);
-  return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error"]).where("state", "=", "running").orderBy("id"));
+  return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until"]).where("state", "=", "running").orderBy("id"));
 }
 
 /**

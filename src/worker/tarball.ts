@@ -10,15 +10,40 @@ import { createGunzip } from "node:zlib";
 
 export type ExtractLimits = { maxBytes: number; maxEntries: number };
 export const DEFAULT_EXTRACT_LIMITS: ExtractLimits = { maxBytes: 2 * 1024 ** 3, maxEntries: 200_000 };
+/**
+ * The default of setting `source_max_mib` (src/data/control/settings.ts): the largest source tree, in MiB, that a workspace is
+ * seeded with and a build pod unpacks. Here, so worker and pod code reads it without the database modules.
+ */
+export const SOURCE_MAX_MIB_DEFAULT = 2048;
+/**
+ * The download cap for a source whose tree may hold `maxBytes`: the tarball is gzip, which makes incompressible data slightly
+ * larger than the tar, so the cap leaves 1% over the tree's limit; the unpacked limit is the tree's.
+ */
+export const sourceDownloadCap = (maxBytes: number): number => maxBytes + Math.ceil(maxBytes / 100);
 
 export class TarError extends Error {}
+/**
+ * A source refused for good: the commit cannot be downloaded (HTTP 404 or 410), or its tree breaks the unpack rules or limits.
+ * Another try gets the same answer, unlike a download that failed or came back cut short.
+ */
+export class SourceRefused extends TarError {}
+
+/**
+ * How a SourceRefused message begins when GitHub served no such commit. Anonymous downloads get the same answer for every commit
+ * of a private repository, so only a caller that has asked GitHub itself may read it as the commit being gone.
+ */
+export const SOURCE_MISSING = "source not found";
+/** How a build task's summary begins when its source was refused for good (SourceRefused); any other source failure is "source failed:". */
+export const SOURCE_REFUSED = "source refused:";
+/** A build task's summary for a source that could not be fetched or unpacked. */
+export const sourceFailure = (e: unknown): string => `${e instanceof SourceRefused ? SOURCE_REFUSED : "source failed:"} ${(e as Error).message}`;
 
 /** Splits `p` (as written in the archive) into safe components below the root, dropping the first component (the `repo-sha/` prefix of GitHub tarballs). */
 export function safeRelative(p: string, strip: number): string[] | null {
-  if (p.includes("\0")) throw new TarError("NUL in path");
-  if (p.startsWith("/") || /^[A-Za-z]:/.test(p)) throw new TarError(`absolute path: ${p}`);
+  if (p.includes("\0")) throw new SourceRefused("NUL in path");
+  if (p.startsWith("/") || /^[A-Za-z]:/.test(p)) throw new SourceRefused(`absolute path: ${p}`);
   const parts = p.split("/").filter((s) => s !== "" && s !== ".");
-  if (parts.includes("..")) throw new TarError(`path escapes the tree: ${p}`);
+  if (parts.includes("..")) throw new SourceRefused(`path escapes the tree: ${p}`);
   const rest = parts.slice(strip);
   return rest.length ? rest : null;
 }
@@ -91,8 +116,8 @@ function ensureDir(dest: string, parts: string[]): string {
       mkdirSync(cur, { mode: 0o755 });
       continue;
     }
-    if (st.isSymbolicLink()) throw new TarError(`path passes through a symlink: ${parts.join("/")}`);
-    if (!st.isDirectory()) throw new TarError(`path component is not a directory: ${parts.join("/")}`);
+    if (st.isSymbolicLink()) throw new SourceRefused(`path passes through a symlink: ${parts.join("/")}`);
+    if (!st.isDirectory()) throw new SourceRefused(`path component is not a directory: ${parts.join("/")}`);
   }
   return cur;
 }
@@ -138,7 +163,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const type = String.fromCharCode(h[156] || 0x30);
     const size = octal(h, 124, 12);
     total += size;
-    if (total > limits.maxBytes) throw new TarError("archive too large when unpacked");
+    if (total > limits.maxBytes) throw new SourceRefused("archive too large when unpacked");
     const padded = Math.ceil(size / 512) * 512;
     const isMeta = type === "x" || type === "g" || type === "L" || type === "K";
     if (isMeta && size > 1024 * 1024) throw new TarError("oversized header record");
@@ -163,7 +188,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const psize = pax.size ? Number(pax.size) : size;
     pax = {};
     longName = longLink = null;
-    if (++entries > limits.maxEntries) throw new TarError("too many entries");
+    if (++entries > limits.maxEntries) throw new SourceRefused("too many entries");
     const rel = safeRelative(name, strip);
     const mode = octal(h, 100, 8) & 0o777; // drops setuid, setgid and sticky
     if (type === "5") {
@@ -171,9 +196,9 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     } else if (type === "0" || type === "7") {
       if (psize !== size) {
         total += psize - size;
-        if (total > limits.maxBytes) throw new TarError("archive too large when unpacked");
+        if (total > limits.maxBytes) throw new SourceRefused("archive too large when unpacked");
       }
-      if (!rel) throw new TarError(`file without a path below the root: ${name}`);
+      if (!rel) throw new SourceRefused(`file without a path below the root: ${name}`);
       const full = join(ensureDir(dest, rel.slice(0, -1)), rel[rel.length - 1]!);
       const fd = openSync(full, "w", (mode | 0o600) & 0o777);
       try {
@@ -193,25 +218,25 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
       files.add(rel.join("/"));
       continue;
     } else if (type === "1" || type === "2") {
-      if (!rel) throw new TarError(`link without a path below the root: ${name}`);
+      if (!rel) throw new SourceRefused(`link without a path below the root: ${name}`);
       if (type === "1") {
         const t = safeRelative(linkname, strip);
-        if (!t) throw new TarError(`hardlink target outside the tree: ${linkname}`);
+        if (!t) throw new SourceRefused(`hardlink target outside the tree: ${linkname}`);
         hardlinks.push({ path: rel.join("/"), target: t.join("/") });
       } else {
-        if (linkname.startsWith("/") || linkname.includes("\0")) throw new TarError(`symlink to an absolute path: ${linkname}`);
+        if (linkname.startsWith("/") || linkname.includes("\0")) throw new SourceRefused(`symlink to an absolute path: ${linkname}`);
         const resolved = posix.normalize(posix.join(posix.dirname(rel.join("/")), linkname));
-        if (resolved === ".." || resolved.startsWith("../")) throw new TarError(`symlink escapes the tree: ${name} -> ${linkname}`);
+        if (resolved === ".." || resolved.startsWith("../")) throw new SourceRefused(`symlink escapes the tree: ${name} -> ${linkname}`);
         symlinks.push({ path: rel.join("/"), target: linkname });
       }
     } else {
-      throw new TarError(`unsupported entry type '${type}': ${name}`);
+      throw new SourceRefused(`unsupported entry type '${type}': ${name}`);
     }
     if (padded && !(await r.read(padded))) throw new TarError("truncated archive");
   }
   // Links are created last, so no file is ever written through one.
   for (const l of hardlinks) {
-    if (!files.has(l.target)) throw new TarError(`hardlink target is not a file in the archive: ${l.target}`);
+    if (!files.has(l.target)) throw new SourceRefused(`hardlink target is not a file in the archive: ${l.target}`);
     const lp = l.path.split("/");
     const full = join(ensureDir(dest, lp.slice(0, -1)), lp[lp.length - 1]!);
     linkSync(join(dest, l.target), full);
@@ -222,7 +247,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const full = join(ensureDir(dest, lp.slice(0, -1)), lp[lp.length - 1]!);
     try {
       lstatSync(full);
-      throw new TarError(`symlink replaces an extracted entry: ${l.path}`);
+      throw new SourceRefused(`symlink replaces an extracted entry: ${l.path}`);
     } catch (e) {
       if (e instanceof TarError) throw e;
     }
@@ -244,7 +269,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
       }
       continue;
     }
-    if (real !== root && !real.startsWith(root + sep)) throw new TarError(`symlink resolves outside the tree: ${l.path}`);
+    if (real !== root && !real.startsWith(root + sep)) throw new SourceRefused(`symlink resolves outside the tree: ${l.path}`);
   }
   return files.size;
 }
@@ -254,14 +279,15 @@ export async function downloadAndExtract(url: string, dest: string, maxBytes: nu
   const u = new URL(url);
   if (u.protocol !== "https:" && u.protocol !== "http:") throw new TarError("source URL must be http(s)");
   const res = await fetchImpl(u, { redirect: "follow", headers: {}, signal: AbortSignal.timeout(10 * 60_000) });
+  if (res.status === 404 || res.status === 410) throw new SourceRefused(`${SOURCE_MISSING} (HTTP ${res.status})`);
   if (!res.ok || !res.body) throw new TarError(`source download failed: HTTP ${res.status}`);
   const declared = Number(res.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new TarError("source tarball too large");
+  if (declared > maxBytes) throw new SourceRefused("source tarball too large");
   let got = 0;
   const capped = (async function* () {
     for await (const c of Readable.fromWeb(res.body as never) as AsyncIterable<Buffer>) {
       got += c.length;
-      if (got > maxBytes) throw new TarError("source tarball too large");
+      if (got > maxBytes) throw new SourceRefused("source tarball too large");
       yield c;
     }
   })();

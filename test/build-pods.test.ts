@@ -10,11 +10,13 @@ import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
-import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
+import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
+import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
-import { DEFAULT_SETTINGS, groupsOf, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
+import { computeChecks } from "../src/health-checks.ts";
+import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
-import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
+import { changeWarmRepos, queueWarm, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
 import { warmPlan } from "../src/worker/rust.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
@@ -41,13 +43,18 @@ const matches = (labels: Record<string, string> | undefined, selector: string) =
 
 class FakeKube implements KubeApi, CapacityApi {
   pods = new Map<string, Pod>();
-  pvcs = new Map<string, { metadata: { name: string; labels?: Record<string, string> } }>();
+  pvcs = new Map<string, KPvc>();
   /** Makes the next creates that match throw, as a rate limit or quota would. */
   refuse: ((kind: "pod" | "pvc", labels: Record<string, string>) => boolean) | null = null;
   #refused(kind: "pod" | "pvc", o: object) {
     if (this.refuse?.(kind, (o as { metadata: { labels: Record<string, string> } }).metadata.labels)) throw new Error("HTTP 429 too many requests");
   }
-  async listPods(_ns: string, sel: string) { return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel)); }
+  /** The API does not answer a list. */
+  down = false;
+  async listPods(_ns: string, sel: string) {
+    if (this.down) throw new Error("connect ECONNREFUSED");
+    return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel));
+  }
   async createPod(ns: string, pod: object) {
     this.#refused("pod", pod);
     const p = structuredClone(pod) as Pod;
@@ -67,7 +74,7 @@ class FakeKube implements KubeApi, CapacityApi {
     return Buffer.from(lines.join("")).subarray(0, limitBytes).toString("utf8");
   }
   async listPvcs(_ns: string, sel: string) { return [...this.pvcs.values()].filter((v) => matches(v.metadata.labels, sel)); }
-  async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as { metadata: { name: string } }; this.pvcs.set(v.metadata.name, v); }
+  async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as KPvc; this.pvcs.set(v.metadata.name, v); }
   async deletePvc(_ns: string, name: string) { this.pvcs.delete(name); }
   async getNode() { return null; }
   /** What the capacity reads return; `forbidden` makes them throw as a 403 would. */
@@ -130,6 +137,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.deepEqual(spec.nodeSelector, { "kubernetes.io/arch": "amd64" });
   assert.equal(spec.tolerations, undefined);
   assert.equal(spec.securityContext.runAsNonRoot, true);
+  assert.equal(spec.priorityClassName, BUILD_CLASSES.merge, "a task on the merge path's priority starts in the merge class");
   assert.ok(spec.activeDeadlineSeconds > 0);
   assert.ok(spec.volumes.every((v: Record<string, unknown>) => v.persistentVolumeClaim || v.emptyDir), "only the task's volume and emptyDirs");
   const c = spec.containers[0];
@@ -157,6 +165,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.equal(await authenticate(db, key), null, "the task pod's key dies before repository code runs");
   const source = kube.only(id);
   assert.equal(source.metadata.labels!["craft.build/network"], "fetch");
+  assert.equal(source.spec.priorityClassName, BUILD_CLASSES.continue, "a stage after the task pod continues its started run");
   assert.equal(envOf(source.spec.containers[0]).AUTOCRAFT_POD_KEY, undefined);
 
   kube.end(source, { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: { GATE_FLAG: "1" }, mounts: [], packages: [], checkouts: [] }) } });
@@ -176,7 +185,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.deepEqual(offline.spec.containers.map((x: { name: string }) => x.name), ["step-2"]);
   assert.equal(envOf(offline.spec.containers[0]).GATE_FLAG, "1");
 
-  kube.end(offline);
+  kube.end(offline, { "step-1": { exitCode: 0, message: "autocraft-peak-anon 123456789\nautocraft-cpu-usec 2500000\n" } });
   await pass();
   const upload = kube.only(id);
   assert.equal(upload.metadata.labels!["craft.build/network"], "api");
@@ -187,6 +196,7 @@ test("a task runs through its pods and its results come from pod status", async 
   const t = (await getTask(db, id))!;
   assert.equal(t.state, "done");
   assert.deepEqual(t.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["build", 0], ["test", 0]]);
+  assert.deepEqual(t.results.map((r) => [r.peakMemBytes, r.cpuMs]), [[undefined, undefined], [123456789, 2500], [undefined, undefined]], "a step's memory and CPU time come from its termination message");
   assert.equal(kube.pods.size, 0);
   assert.equal(kube.pvcs.size, 0);
   assert.equal(await authenticate(db, envOf(upload.spec.containers[0]).AUTOCRAFT_POD_KEY!), null);
@@ -211,6 +221,97 @@ test("a failing step ends the task without running later pods", async () => {
   assert.equal(t.state, "failed");
   assert.match(t.summary ?? "", /build failed \(exit 101\)/);
   assert.equal(kube.pods.size, 0);
+});
+
+test("the steps of a parallel run are one pod's concurrent containers; the next step waits for all of them, and a failure in any one fails the task", async () => {
+  const plan = [
+    { name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 },
+    { name: "a", cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "x" },
+    { name: "b", cmd: ["true"], network: "none" as const, timeoutSec: 900, parallel: "x", cpuFromRequest: true },
+    { name: "after", cmd: ["true"], network: "none" as const, timeoutSec: 600 },
+  ];
+  const task = { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux" as const, toolchains: ["rust-stable"] } };
+  await assert.rejects(createTask(db, { ...task, plan: [{ ...plan[0]!, parallel: "x" }, plan[1]!, plan[2]!] }), /parallel is only for offline steps/);
+  await assert.rejects(createTask(db, { ...task, plan: [plan[1]!, plan[3]!, plan[2]!] }), /must be consecutive/);
+  /** A task's pod of its parallel run, after its task, source and fetch pods. */
+  const toRun = async (id: number): Promise<Pod> => {
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] }) } });
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    return kube.only(id);
+  };
+  type C = { name: string; resources: { requests: { cpu: string } }; env: { name: string; value: string }[] };
+
+  const failing = await createTask(db, { ...task, plan });
+  const pod = await toRun(failing);
+  assert.deepEqual(pod.spec.initContainers.map((x: C) => x.name), ["disk"], "nothing of the run waits on another step");
+  assert.deepEqual(pod.spec.containers.map((x: C) => x.name), ["step-1", "step-2"], "the run's steps start together; the step after it is not in this pod");
+  const [a, b] = pod.spec.containers as C[];
+  assert.ok(quantity(b!.resources.requests.cpu) > quantity(a!.resources.requests.cpu), "each step has its own CPU request");
+  for (const c of [a!, b!]) assert.equal(Number(envOf(c).CARGO_BUILD_JOBS), Math.ceil(quantity(c.resources.requests.cpu)), "and job count from it");
+  assert.ok(pod.spec.activeDeadlineSeconds < plan[1]!.timeoutSec + plan[2]!.timeoutSec, "the deadline counts the run's longest step, not their sum");
+
+  kube.end(pod, { "step-1": { exitCode: 1 } });
+  await pass();
+  const failed = (await getTask(db, failing))!;
+  assert.equal(failed.state, "failed");
+  assert.match(failed.summary ?? "", /a failed \(exit 1\)/);
+  assert.deepEqual(failed.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["a", 1], ["b", 0]], "a step after the failed one in the run keeps its result");
+  assert.equal(kube.pods.size, 0, "the step after the run never starts");
+
+  const passing = await createTask(db, { ...task, plan });
+  kube.end(await toRun(passing));
+  await pass();
+  const next = kube.only(passing);
+  assert.deepEqual(next.spec.containers.map((x: C) => x.name), ["step-3"], "the step after the run starts once all of it passed");
+  kube.end(next);
+  await pass();
+  const done = (await getTask(db, passing))!;
+  assert.equal(done.state, "done");
+  assert.deepEqual(done.results.map((r) => r.step), ["fetch deps", "a", "b", "after"]);
+
+  /** Ends the run's pod evicted with `message`, both of its steps killed. */
+  const evict = async (message: string) => {
+    const id = await createTask(db, { ...task, plan });
+    const pod = await toRun(id);
+    const at = { startedAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:00:03Z" };
+    pod.status = { phase: "Failed", reason: "Evicted", message, containerStatuses: ["step-1", "step-2"].map((name) => ({ name, state: { terminated: { ...at, exitCode: 137, reason: "Error" } } })) };
+    await pass();
+    const t = (await getTask(db, id))!;
+    assert.equal(t.state, "failed");
+    return { summary: t.summary ?? "", exits: t.results.slice(1).map((r) => r.exitCode) };
+  };
+  const one = await evict("Usage of EmptyDir volume \"tmp-2\" exceeds the limit \"2Gi\".");
+  assert.match(one.summary, /^b failed: .*tmp-2/, "the step whose volume the kubelet names is blamed, not the first in plan order");
+  assert.deepEqual(one.exits, [null, 137], "the other was only stopped");
+  const none = await evict("Pod ephemeral local storage usage exceeds the total limit of containers 32Gi.");
+  assert.match(none.summary, /^the build pod was evicted: /, "no step is blamed for the pod's own limit");
+  assert.deepEqual(none.exits, [null, null]);
+});
+
+test("under cluster capacity, a parallel run larger than a node runs capped to it, its steps sharing the room", async () => {
+  const cpu = 6, memory = 6;
+  kube.nodes = [{ ...node("node-a", String(cpu)), status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: String(cpu), memory: `${memory}Gi` } } }];
+  const step = (name: string) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "x" });
+  const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [step("a"), step("b"), step("c")] });
+  await capacityPass();
+  assert.equal((await queued(id)).state, "running", "its steps fit one at a time, so it is not too large");
+  kube.end(kube.only(id));
+  await capacityPass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await capacityPass();
+  const steps = kube.only(id).spec.containers as { resources: { requests: { cpu: string; memory: string } } }[];
+  assert.equal(steps.length, 3);
+  const sum = (key: "cpu" | "memory") => steps.reduce((n, c) => n + quantity(c.resources.requests[key]), 0);
+  assert.ok(sum("cpu") <= cpu && sum("memory") <= quantity(`${memory}Gi`), "together they fit the node");
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
 });
 
 test("a task whose pod disappears is requeued once, then failed", async () => {
@@ -248,6 +349,41 @@ test("claims that cannot start go back to the queue without using an attempt", a
   assert.equal((await queued(a)).state, "running");
   assert.equal((await queued(b)).state, "running");
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, b]));
+  await pass();
+  assert.equal(kube.pods.size, 0);
+});
+
+test("a build pod whose claim times out on volume binding leaves the task waiting, with its attempt count unchanged, and re-runs it once the claim binds", async () => {
+  const id = await simple();
+  await pass();
+  const pod = kube.only(id);
+  const claim = [...kube.pvcs.values()].find((v) => v.metadata.labels?.["craft.build/task"] === String(id))!;
+  const attempts = (await queued(id)).attempts;
+  pod.status = { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "SchedulerError", message: 'running PreBind plugin "VolumeBinding": binding volumes: context deadline exceeded' }] };
+  claim.metadata.annotations = { "volume.kubernetes.io/storage-provisioner": "rancher.io/local-path" };
+  claim.metadata.creationTimestamp = new Date(clock).toISOString();
+  claim.status = { phase: "Pending" };
+  clock += PENDING_LIMIT_MS + 60_000;
+  await pass();
+  assert.equal(kube.only(id).metadata.name, pod.metadata.name, "the pod keeps waiting for its volume");
+  assert.deepEqual({ ...await queued(id) }, { state: "running", attempts });
+  const other = await simple();
+  await pass();
+  assert.equal((await queued(other)).state, "queued", "no new task is claimed while the provisioner creates no volumes");
+  const volumes = async () => (await computeChecks(db, clock)).find((c) => c.id === "build-volumes")!;
+  const stalled = await volumes();
+  assert.equal(stalled.state, "fail");
+  assert.match(stalled.text, /rancher\.io\/local-path/);
+
+  claim.status = { phase: "Bound" };
+  pod.status = { phase: "Running" };
+  for (let i = 0; i < 5 && (await queued(id)).state !== "done"; i++) {
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await pass();
+  }
+  assert.deepEqual({ ...await queued(id) }, { state: "done", attempts });
+  assert.equal((await volumes()).state, "ok");
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", other));
   await pass();
   assert.equal(kube.pods.size, 0);
 });
@@ -299,7 +435,7 @@ const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kube
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };
 const SHORT_MEMORY = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient memory." }] };
 
-test("under cluster capacity, claims stop at the first task that does not fit and while one of our pods is unschedulable", async () => {
+test("under cluster capacity, claims take the tasks that fit and stop while one of our pods is unschedulable", async () => {
   kube.nodes = [node("node-a", "6")];
   const a = await simple(), b = await simple();
   await capacityPass();
@@ -324,6 +460,45 @@ test("under cluster capacity, claims stop at the first task that does not fit an
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, b]));
   await capacityPass();
   assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
+test("under cluster capacity, a small task backfills behind a head that does not fit; once the head has waited, its room is held until it starts", async () => {
+  kube.nodes = [node("node-a", "10")];
+  const reserveMinutes = 30;
+  await writeSetting(db, "build_head_reserve_minutes", String(reserveMinutes));
+  const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
+  const a = await simple();
+  await capacityPass();
+  assert.equal((await queued(a)).state, "running");
+  // A test step sized from the CPU request asks for more than a default step: more than the room a's run leaves.
+  const head = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+  const small = await simple();
+  const queuedAt = async (id: number, at: number) => await db.run(db.k.updateTable("build_tasks").set({ queued_at: new Date(at).toISOString() }).where("id", "=", id));
+  await queuedAt(head, clock);
+  await capacityPass();
+  assert.equal((await queued(head)).state, "queued", "the head does not fit beside a's run");
+  assert.equal((await queued(small)).state, "running", "a smaller task behind it takes the room that is free");
+  assert.doesNotMatch((await health())?.text ?? "", /held/);
+
+  // The head has waited past build_head_reserve_minutes; a's run ends, which leaves room for a small task but not for the head.
+  await queuedAt(head, clock - (reserveMinutes + 1) * 60_000);
+  const later = await simple();
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", a));
+  await capacityPass();
+  assert.equal((await queued(head)).state, "queued");
+  assert.equal((await queued(later)).state, "queued", "the room the head needs is held for it");
+  assert.match((await health())?.text ?? "", /held for it/);
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", small));
+  await capacityPass();
+  assert.equal((await queued(head)).state, "running", "the head starts as soon as its room frees");
+  assert.equal((await queued(later)).state, "queued", "before the task queued after it");
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [head, later]));
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  await deleteSetting(db, "build_head_reserve_minutes");
   kube.nodes = [];
 });
 
@@ -465,6 +640,52 @@ test("a step pod short of CPU on its volume's node, with no restarts left, runs 
   assert.match(log, /smaller CPU request/);
 });
 
+test("a pod whose sidecar or overhead keeps it above a shrunk request is not made again and again", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS }).where("task_id", "=", id));
+  /** The step pod after a wait for CPU, with an overhead as a RuntimeClass would add. */
+  const stuck = async () => {
+    const p = kube.only(id);
+    p.spec.overhead = { cpu: "1" };
+    p.status = structuredClone(UNSCHEDULABLE);
+    clock += 6 * 60_000;
+    await pass();
+    return { before: p.metadata.name, after: kube.only(id).metadata.name };
+  };
+  let seen = await stuck();
+  // Each shrink lowers the reservation, so after a few of them the pod stays and waits.
+  for (let i = 0; i < 5 && seen.after !== seen.before; i++) seen = await stuck();
+  assert.equal(seen.after, seen.before);
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await pass();
+});
+
+test("a pinned step pod's wait for room does not use the task's deadline; a wait as long as the deadline ends the task", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  // Its earlier stages ran for 2 hours.
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS, started_at: new Date(clock - 2 * 3600_000).toISOString() }).where("task_id", "=", id));
+  const step = kube.only(id);
+  step.status = structuredClone(SHORT_MEMORY);
+  await pass();
+  clock += 90 * 60_000;
+  await pass();
+  assert.equal((await queued(id)).state, "running", "past the deadline from its start, but most of that time it waited for room");
+  assert.equal(kube.only(id).metadata.name, step.metadata.name);
+  clock += 2 * 3600_000;
+  await pass();
+  assert.equal((await queued(id)).state, "failed");
+});
+
 test("with a compile cache, offline build steps read it at the CI runners' paths; fetch and bare steps never reach it", () => {
   const s = { ...DEFAULT_SETTINGS, sccacheUrl: "http://cache.test:8080" };
   const plan = [
@@ -546,20 +767,24 @@ test("a warm producer's pods: the mirror for the fetch, then restore, build with
   assert.equal(build.metadata.labels!["craft.build/network"], "none");
   assert.equal(build.metadata.labels!["craft.build/cache"], "write");
   const names = all(build).map((c) => c.name);
-  assert.ok(names.indexOf("warm-restore") < names.indexOf("step-1") && names.indexOf("step-1") < names.indexOf("warm-publish"), "restore, build, publish in that order");
+  assert.ok(names.indexOf("warm-restore") < names.indexOf("step-1") && names.indexOf("step-1") < names.indexOf("step-2") && names.indexOf("step-2") < names.indexOf("warm-publish"), "restore, build, clippy, publish in that order");
   assert.equal(names.at(-1), "warm-gc");
   const byName = Object.fromEntries(all(build).map((c) => [c.name, c]));
   for (const c of all(build)) {
-    assert.deepEqual(secretsOf(c).length > 0, ["step-1", "warm-publish", "warm-gc"].includes(c.name), `writer credentials on ${c.name}`);
+    assert.deepEqual(secretsOf(c).length > 0, ["step-1", "step-2", "warm-publish", "warm-gc"].includes(c.name), `writer credentials on ${c.name}`);
     assert.equal(mounts(c).some((m) => m.name === "warm-signing"), c.name === "warm-publish", `private signing key on ${c.name}`);
     assert.equal(mounts(c).some((m) => m.name === "warm-verify"), ["warm-restore", "warm-gc"].includes(c.name), `public key on ${c.name}`);
   }
-  const step = byName["step-1"]!, env = envOf(step);
-  assert.equal(env.SCCACHE_WEBDAV_ENDPOINT, "http://cache.test:8081");
-  assert.equal(env.SCCACHE_WEBDAV_RW_MODE, undefined);
-  assert.equal(env.AUTOCRAFT_WARM_COMMAND, gate.warmCommand);
+  const step = byName["step-1"]!, clippy = byName["step-2"]!;
+  for (const c of [step, clippy]) {
+    const env = envOf(c);
+    assert.equal(env.SCCACHE_WEBDAV_ENDPOINT, "http://cache.test:8081");
+    assert.equal(env.SCCACHE_WEBDAV_RW_MODE, undefined);
+    assert.equal(env.AUTOCRAFT_WARM_COMMAND, gate.warmCommand);
+  }
+  assert.deepEqual(envOf(clippy), envOf(step), "clippy runs with the build's env, or cargo would rebuild");
   const target = `${step.workingDir}/target`;
-  for (const c of [step, byName["warm-restore"]!, byName["warm-publish"]!]) assert.ok(mounts(c).some((m) => m.name === "warm-target" && m.mountPath === target), `${c.name} sees the build's target dir`);
+  for (const c of [step, clippy, byName["warm-restore"]!, byName["warm-publish"]!]) assert.ok(mounts(c).some((m) => m.name === "warm-target" && m.mountPath === target), `${c.name} sees the build's target dir`);
   assert.equal(build.spec.volumes.find((v: { name: string }) => v.name === "warm-target").emptyDir.medium, "Memory");
   assert.equal(envOf(byName["warm-publish"]!).AUTOCRAFT_WARM_TARGET, target, "published at the path the build used");
   const slug = envOf(byName["warm-publish"]!).AUTOCRAFT_WARM_REPO!;
@@ -669,6 +894,57 @@ test("a warm writer takes only warm builds, at the newest default-branch head; n
   assert.equal(got[0]!.plan[0]!.network, "mirror", "with a crate mirror the environment fetches through it");
   await d.run(d.k.updateTable("build_tasks").set({ state: "queued", env_id: null }).where("id", "=", warm));
   assert.deepEqual((await claim(d, "pods", 4)).tasks.map((t) => t.id), [pr], "a plain environment never takes a warm build");
+  await d.close();
+});
+
+test("while the cluster API is unreachable, a pod's wait for room ends: the outage counts against the deadline", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS, started_at: new Date(clock - 2 * 3600_000).toISOString() }).where("task_id", "=", id));
+  kube.only(id).status = structuredClone(SHORT_MEMORY);
+  await pass();
+  kube.down = true;
+  try {
+    clock += 30 * 60_000;
+    await pass();
+    clock += 70 * 60_000;
+    await pass();
+    assert.equal(await runOf(id), undefined, "given up while the API is down");
+    assert.equal((await queued(id)).state, "queued", "lost: requeued once");
+  } finally {
+    kube.down = false;
+  }
+});
+
+test("an added repo's warm build is taken with its switch off; within the interval only a head whose Cargo.lock changed is", async () => {
+  const d = await connectDb(":memory:");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 0)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  await createEnv(d, { id: "warm", label: "Warm", kind: "kubernetes", slots: 4, settings: WARM }, "op");
+  await kubeReport(d, "warm", kubeCapabilities(WARM), 4, undefined, true);
+  await changeWarmRepos(d, "add", "app", "op");
+  const head = async (sha: string, at: string) => await d.run(d.k.insertInto("main_ci").values({
+    repo: "app", head_sha: sha, branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at,
+  }));
+  const [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(40));
+  const lockOf: Record<string, string> = { [a]: "1", [b]: "1", [c]: "2" };
+  const compare = async (_repo: string, from: string | null, to: string) => lockOf[from ?? ""] !== lockOf[to];
+  await head(a, "2026-01-01T00:00:00Z");
+  assert.equal(await warmPass(d, { compare }), 1);
+  const first = (await claim(d, "warm", 4)).tasks;
+  assert.deepEqual(first.map((t) => t.headSha), [a], "a switched-off repo's warm build is taken");
+  await d.run(d.k.updateTable("build_tasks").set({ state: "done" }).where("id", "=", first[0]!.id));
+
+  await head(b, "2026-01-01T01:00:00Z");
+  assert.equal(await warmPass(d, { compare }), 1);
+  assert.deepEqual((await claim(d, "warm", 4)).tasks, [], "the same Cargo.lock waits for the interval");
+  await head(c, "2026-01-01T02:00:00Z");
+  await warmPass(d, { compare });
+  assert.deepEqual((await claim(d, "warm", 4)).tasks.map((t) => t.headSha), [c], "a changed Cargo.lock skips it");
   await d.close();
 });
 

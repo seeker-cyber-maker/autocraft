@@ -9,16 +9,18 @@ import {
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
-import type { ClaimInputs, ClaimPick, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import type { ClaimInputs, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
 import { WARM_TOOLCHAINS } from "../data/build/index.ts";
 import { readConfig, type Config } from "../data/control/index.ts";
 import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { toolchainImage } from "./pods.ts";
-import { chooseTasks, claimConfigKeys, satisfies, type ClaimFit } from "./choose.ts";
+import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
 import { knownOwners, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
+import { SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
+import { sourceLimit, sourceLimits } from "./source-limit.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
 
@@ -26,7 +28,7 @@ export {
   ARTIFACT_KEEP_MS, CONFIDENTIAL_WAIT, KEEP_MS, LOG_TAIL_BYTES, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_CHUNK_BYTES, MAX_LOG_BYTES, MAX_QUEUED, PRIVATE_STEPS, TERMINAL, WARM_STEP,
 } from "../data/build/index.ts";
 export type { MemRow, NewTask, Warm } from "../data/build/index.ts";
-export type { ClaimFit };
+export type { ClaimFit, FitTask };
 export { satisfies };
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -83,9 +85,11 @@ export function parseRequires(v: unknown): Requires {
 /** The longest argument a step may have: a Node fetch carries its source check (SOURCE_CHECK_JS) inline. */
 const CMD_ARG_MAX = 32_768;
 
+const PARALLEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
 export function parsePlan(v: unknown): TaskStep[] {
   if (!Array.isArray(v) || v.length < 1 || v.length > 20) throw new BuildError(400, "plan must list 1 to 20 steps");
-  return v.map((s, i): TaskStep => {
+  const plan = v.map((s, i): TaskStep => {
     const o = s as Record<string, unknown> | null;
     const where = `plan[${i}]`;
     if (!o || typeof o !== "object") throw new BuildError(400, `${where} must be an object`);
@@ -106,8 +110,25 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.postgres !== "boolean") throw new BuildError(400, `${where}.postgres must be a boolean`);
       if (o.postgres) step.postgres = true;
     }
+    if (o.cpuFromRequest !== undefined) {
+      if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
+      if (o.cpuFromRequest) step.cpuFromRequest = true;
+    }
+    if (o.parallel !== undefined) {
+      if (typeof o.parallel !== "string" || !PARALLEL_RE.test(o.parallel)) throw new BuildError(400, `${where}.parallel must be a short key (a-z, 0-9, -)`);
+      step.parallel = o.parallel;
+    }
     return step;
   });
+  // A parallel run is consecutive offline steps: the steps of one pod's regular containers (src/build/pods.ts stepPod).
+  plan.forEach((s, i) => {
+    if (s.parallel === undefined) return;
+    if (s.network !== "none") throw new BuildError(400, `plan[${i}].parallel is only for offline steps (network none)`);
+    if (i > 0 && plan[i - 1]!.parallel !== s.parallel && plan.slice(0, i - 1).some((x) => x.parallel === s.parallel)) {
+      throw new BuildError(400, `plan[${i}].parallel: the steps of a parallel run must be consecutive`);
+    }
+  });
+  return plan;
 }
 
 /** Checks a task a pipeline step or the CLI queues; the source is fetched by sha, so it must be a full commit id. */
@@ -199,7 +220,8 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
   return (await cloneTasks(db, [id])).get(id)!;
 }
 
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+/** `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to. */
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; sourceMaxBytes: number; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -214,15 +236,37 @@ export async function cancelIds(db: Db, envId: string): Promise<number[]> {
 const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
 
 /**
+ * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
+ * `missing`: the download found no such commit (SOURCE_MISSING), which a private repository's commits all are to an anonymous
+ * download; otherwise the tree broke the unpack rules or limits.
+ */
+export type SourceRefusal = { commit: string; detail: string; missing: boolean };
+
+/**
+ * Why the build layer refused a task's source for good (its summary begins SOURCE_REFUSED: GitHub has no such commit, or its tree
+ * breaks the unpack rules), when the task ended before any step ran; null for any other end. A failed or cut-short download is
+ * no refusal. The source is the commit alone: a patch the task could not apply is reported apart.
+ */
+export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary">): SourceRefusal | null {
+  if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
+  const detail = t.summary.slice(SOURCE_REFUSED.length).trim();
+  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING) };
+}
+
+/**
  * What an environment with `free` slots would claim now, and the tasks no environment can run (their `fail` summaries): the
  * oldest of the highest priority whose requirements it meets, at most min(free, its slots minus the tasks it is running). A
  * disabled, paused or unreported environment gets none. Claims nothing: `claim` and the pod launcher write the picks.
- * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task.
+ * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task; `hold` and `holdAfterMs`
+ * hold room for the head that did not fit (chooseTasks), which comes back as `head`.
  */
 export async function pickTasks(
   db: Db, envId: string, free: number, nowMs: number,
-  o: { fit?: ClaimFit; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config; warmMinIntervalMinutes?: number } = {},
-): Promise<{ inputs: ClaimInputs; picks: ClaimPick[]; failed: { id: number; summary: string }[] }> {
+  o: {
+    fit?: ClaimFit; hold?: ChooseOptions["hold"]; holdAfterMs?: number; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config;
+    warmMinIntervalMinutes?: number;
+  } = {},
+): Promise<{ inputs: ClaimInputs } & Chosen> {
   let warm = o.warm;
   if (!o.inputs && warm === undefined) {
     // A warm writer's claim reads the warm facts of its toolchain image.
@@ -233,7 +277,7 @@ export async function pickTasks(
   const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, warm);
   const config = o.config ?? await readConfig(db, claimConfigKeys(read));
   const warmMinIntervalMinutes = o.warmMinIntervalMinutes ?? await warmMinInterval(db);
-  const out = await chooseTasks(read, { free, nowMs, fit: o.fit, config, warmMinIntervalMinutes });
+  const out = await chooseTasks(read, { free, nowMs, fit: o.fit, hold: o.hold, holdAfterMs: o.holdAfterMs, config, warmMinIntervalMinutes });
   return { inputs: read, ...out };
 }
 
@@ -248,10 +292,11 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
   if (failed.length) await failQueuedTasks(db, failed, at);
   const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
   const [records, gate] = won.size ? await Promise.all([loadTasks(db, [...won], { patch: true }), gateConfig(db)]) : [new Map<number, TaskRecord>(), NO_GATE];
+  const limits = await sourceLimits(db, [...records.values()].map((t) => t.repo));
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
-      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limits.get(t.repo)!, owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
@@ -275,17 +320,21 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
   removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
 }
 
-/** What a build pod's API containers need of their task: the source to fetch, the patch, and each step's name and artifact patterns. */
+/**
+ * What a build pod's API containers need of their task: the source to fetch and the largest tree it may unpack to (the repo's source
+ * size limit, src/build/source-limit.ts), the patch, and each step's name and artifact patterns.
+ */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; sourceMaxBytes: number; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
+  const limit = (await sourceLimit(db, t.repo)).bytes;
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limit, owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),
@@ -334,7 +383,9 @@ export function parseResults(v: unknown): TaskResult[] {
     }
     const mem = o.peakMemBytes;
     const peakMemBytes = typeof mem === "number" && Number.isFinite(mem) && mem >= 0 ? Math.round(mem) : undefined;
-    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
+    const cpu = o.cpuMs;
+    const cpuMs = typeof cpu === "number" && Number.isFinite(cpu) && cpu > 0 ? Math.round(cpu) : undefined;
+    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(cpuMs !== undefined ? { cpuMs } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
   });
 }
 

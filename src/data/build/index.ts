@@ -1,4 +1,5 @@
 export * from "./agent.ts";
+export * from "./agent-slots.ts";
 export * from "./artifacts.ts";
 export * from "./build-state.ts";
 export * from "./ci-runs.ts";

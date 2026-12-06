@@ -1,4 +1,7 @@
-// Parked jobs (state `waiting`, src/runner/park.ts): the park, the wakes and the rollback (M07 jobs).
+// Parked jobs (state `waiting`, src/runner/park.ts): the park, the wakes and the rollback (M07 jobs). A park stamps the job's
+// `saved_version`, the saved-state version (src/runner/saved-state.ts) its wait rows and its run's journal were written in; a job
+// handed over because its saved state was newer than its build has it raised to that version (markSavedVersion). A build older
+// than a job's saved_version does not claim it (claimJob).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
@@ -6,9 +9,11 @@ import { JOBS_DOMAIN } from "../../db/domains.ts";
 import * as kx from "../../db/kx.ts";
 import { parkStatement } from "../../db/park-statement.ts";
 import { TERMINAL } from "../build/types.ts";
+import { SAVED_STATE_VERSION } from "../../runner/saved-state.ts";
 import { STARTING } from "../build/workspaces.ts";
 import { releaseLeases } from "./leases.ts";
 import { jobsWrite } from "./queue.ts";
+import { JOBS_READY_CHANNEL } from "./workers.ts";
 import type { JobRow } from "./types.ts";
 
 /** A wake key: a class and an id (`call:5`, `workspace:7`, `task:9`, `build:3`). */
@@ -35,7 +40,18 @@ export function wakeKeyText(keys: readonly string[]): string {
 /** The keys of a stored wake_key. */
 export const wakeKeysOf = (text: string | null): string[] => (text ?? "").split("|").filter((k) => k !== "");
 
-const WOKEN = { state: "queued", wake_key: null, wake_at: null } as const;
+/**
+ * A parked job back in the queue: its wake keys and time cleared. A job the runner dispatched to the job workers (dispatched_at,
+ * src/data/jobs/queue.ts dispatchJobs) stays dispatched, so a worker claims it without a new dispatch, and its `dispatched_at` moves
+ * to `at`: it is claimable again from then on. One that was not dispatched stays so.
+ */
+const woken = (at: string) => (eb: kx.AnyEb) => ({
+  state: "queued", wake_key: null, wake_at: null,
+  dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
+});
+
+/** Tells the job workers that dispatched jobs became claimable; inside a write transaction it is sent at its commit (Db.notify). */
+const jobsReady = (db: Db): Promise<void> => db.notify(JOBS_READY_CHANNEL, "");
 
 /**
  * The rows a park's wait is on (src/runner/park.ts): its named calls, workspaces, tasks and build tasks, and `since`, when the
@@ -45,7 +61,7 @@ export type ParkWait = { calls: readonly number[]; workspaces: readonly number[]
 
 /**
  * Parks running job `id`: `waiting` with its wake keys and `wakeAt`, one more wait and one more resume (its next run is a resumed
- * run: it adopts the calls this run left, src/runner/resuming.ts), its process and work leases given up. The look comes first in
+ * run: it adopts the calls this run left, src/runner/resuming.ts), its process, its lease and its work leases given up. The look comes first in
  * the same transaction and reads (Postgres: locks for share) the rows the wait is on: whether the wait already ended (a named
  * call no longer open, a workspace no longer starting, a task no longer running, a build task that ended, or a call of the job
  * that ended unread since `wait.since`: an event came before the park could see it), and the job's calls still open, whose keys
@@ -67,25 +83,39 @@ export async function parkJob(db: Db, id: number, o: {
     // Inside an open write the park joins it, which commits later.
     const rows = db.inTransaction("write") ? await jobsWrite(db, async () => (await q.batch([stmt]))[0]!.rows) : (await q.batch([stmt], { locks: [JOBS_DOMAIN] }))[0]!.rows;
     const state = rows[0]?.state;
+    // A dispatched job whose wait had ended is claimable again at once (inside an open write, at its commit).
+    if (state === "queued" && rows[0]?.dispatched_at != null) await jobsReady(db);
     return state === "waiting" || state === "queued" ? state : null;
   }
   return await jobsWrite(db, async () => {
     const { ready, keys, calls } = await o.look();
     const text = wakeKeyText(keys);
-    const parked = !!await q.get(q.k.updateTable("jobs").set((eb) => ({
-      ...(ready ? WOKEN : { state: "waiting", wake_key: text, wake_at: new Date(o.wakeAt).toISOString() }),
-      waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null,
+    const parked = await q.get(q.k.updateTable("jobs").set((eb) => ({
+      ...(ready ? woken(new Date().toISOString())(eb) : { state: "waiting", wake_key: text, wake_at: new Date(o.wakeAt).toISOString() }),
+      waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null, held_by: null, held_until: null, saved_version: SAVED_STATE_VERSION,
     })).where("id", "=", id).where("state", "=", "running").where("cancel_requested_at", "is", null).where("error", "is", null)
-      .returning("state"));
+      .returning(["state", "dispatched_at"]));
     if (!parked) return null;
     await releaseLeases(db, { jobIds: [id] });
+    if (ready && parked.dispatched_at !== null) await jobsReady(db);
     if (!ready && calls.length > 0 && o.stampCalls) await o.stampCalls(calls, o.wakeAt);
     return ready ? "queued" : "waiting";
   });
 }
 
 /**
- * Wakes the parked jobs that wait for any of `keys`: back to `queued`, where the runner starts them as resumed jobs. Called inside
+ * Raises running job `id`'s saved_version to `version` (the newer saved state its run found), so only a build that reads that
+ * version claims it again; a higher saved_version stays. 1 statement.
+ */
+export async function markSavedVersion(db: Db, id: number, version: number): Promise<void> {
+  const q = queryDb(db);
+  await jobsWrite(db, async () => await q.run(q.k.updateTable("jobs").set({ saved_version: version }).where("id", "=", id).where("state", "=", "running")
+    .where((eb) => eb.or([eb("saved_version", "is", null), eb("saved_version", "<", version)]))));
+}
+
+/**
+ * Wakes the parked jobs that wait for any of `keys`: back to `queued`, where the runner starts them as resumed jobs, or (dispatched
+ * ones, see woken) a job worker claims them; for those a NOTIFY on JOBS_READY_CHANNEL goes out in the same transaction. Called inside
  * the transaction that made the event (a call ended or requeued, a workspace ready, a task stopped), after its write to the row the
  * key names, or right after that write commits (a build task's end, src/data/build/ended.ts): a park reads the row for share, so
  * the end either waits for the park and then wakes it, or commits first and the park's look sees it. Only row locks: a wake moves no job to running, and a parked job already counts as live for every enqueue rule.
@@ -95,22 +125,32 @@ export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number>
   if (!list.length) return 0;
   const q = queryDb(db);
   const parts = kx.batches(list.map((key) => ({ key })));
-  return await atomically(db, parts.length, async () => {
-    let n = 0;
+  const at = new Date().toISOString();
+  // One statement more for the notify, so the wake is a transaction it is sent at the commit of.
+  return await atomically(db, parts.length + 1, async () => {
+    let n = 0, dispatched = false;
     for (const part of parts) {
-      n += Number((await q.run(q.k.updateTable("jobs").set(WOKEN).where("state", "=", "waiting")
-        .where((eb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))))).changes);
+      const rows = await q.all(q.k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
+        .where((eb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))).returning("dispatched_at"));
+      n += rows.length;
+      dispatched ||= rows.some((r) => r.dispatched_at !== null);
     }
+    if (dispatched) await jobsReady(db);
     return n;
   });
 }
 
-/** Wakes the parked jobs whose `wake_at` has come (the runner tick), or with `all` every parked job (`runner unpark`); returns their ids. */
+/**
+ * Wakes the parked jobs whose `wake_at` has come (the runner tick, or a job worker's pass), or with `all` every parked job (`runner
+ * unpark`); returns their ids. When it woke a dispatched job (see woken), a NOTIFY on JOBS_READY_CHANNEL follows the write.
+ */
 export async function wakeDue(db: Db, o: { now: string } | { all: true }): Promise<number[]> {
   const q = queryDb(db);
-  const [r] = await q.batch([q.k.updateTable("jobs").set(WOKEN).where("state", "=", "waiting")
-    .$if("now" in o, (b) => b.where("wake_at", "<=", (o as { now: string }).now)).returning("id")], { rows: true });
-  return r!.rows.map((x) => Number(x.id));
+  const [r] = await q.batch([q.k.updateTable("jobs").set(woken(new Date().toISOString())).where("state", "=", "waiting")
+    .$if("now" in o, (b) => b.where("wake_at", "<=", (o as { now: string }).now)).returning(["id", "dispatched_at"])], { rows: true });
+  const rows = r!.rows as { id: number; dispatched_at: string | null }[];
+  if (rows.some((x) => x.dispatched_at !== null)) await jobsReady(db);
+  return rows.map((x) => Number(x.id));
 }
 
 /** Parked jobs, oldest first: what each waits for and until when. */

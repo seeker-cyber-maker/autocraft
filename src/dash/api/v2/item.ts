@@ -15,11 +15,12 @@ import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { mayRunRepo } from "../../repo-access.ts";
 import { reader, refOf, veilItem } from "./common.ts";
+import { itemRunnerReasons } from "./runners.ts";
 import { itemState } from "../shown.ts";
 import type { ItemDuplicate, ItemQuestionShape, ItemResponse } from "./shapes.ts";
 
 export const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
-  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" || e.end === "unread" ? e.error : e.outcome === "failed" ? e.why : null;
+  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" || e.end === "unread" || e.end === "source-size" ? e.error : e.outcome === "failed" ? e.why : null;
 
 export function questionOf(q: Question): ItemQuestionShape {
   return {
@@ -49,11 +50,11 @@ export async function notesRead(db: Db, req: Req): Promise<{ read: number }> {
 /** The item page's response for the reader of `req`; 404 when the repo is not visible to them or the item is not on the core. */
 export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<ItemResponse> {
   await needVisible(db, req, item.repo);
-  const v = await view(db, item);
+  const v = await view(db, item, { waits: true });
   if (!v) throw new HttpError(404, `no item ${refOf(item)} on the core`);
   const [r, cards, canAct, duplicates, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item), loadHoldStatus(db, [item])]);
-  const talk = canAct ? await talkFor(db, req.user.login, item) : null;
-  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null });
+  const [talk, runners] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : null, r.staff ? itemRunnerReasons(db, item) : undefined]);
+  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null, runners });
 }
 
 /** The partners of the item's `duplicate` pairs that the mirror holds, the one kept as the main item first, then by number. */

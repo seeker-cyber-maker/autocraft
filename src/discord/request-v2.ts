@@ -34,14 +34,19 @@ export const coreV2On = async (db: Db): Promise<boolean> => SETTINGS.coreV2.read
 const shortKey = (i: { repo: string; number: number }): ItemKey => ({ repo: i.repo.split("/").pop()!, number: i.number });
 const refOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 
-/** The result as lines and per-item outcomes: the confirmation line, then the item's state line when it adds to it. */
+/**
+ * The result as lines and per-item outcomes: the confirmation line, then the state's public form (View.public, no runner or
+ * infrastructure detail) when it adds to it.
+ */
 export function shownOf(result: RequestResult): Shown {
   if (result.kind !== "applied") return { v2: true, readOnly: false, lines: [result.line], items: [] };
   const many = result.items.length > 1;
   const items: Shown["items"] = [];
   const lines: string[] = [];
   for (const r of result.items) {
-    const text = r.ok && r.view.line && !r.line.includes(r.view.line) ? `${r.line}\n${r.view.line}` : r.line;
+    // A question's line stays whole: the public form cuts it at its first clause.
+    const shown = r.ok ? (r.view.question ? r.view.line : r.view.public) : "";
+    const text = shown && !r.line.includes(shown) ? `${r.line}\n${shown}` : r.line;
     lines.push(many ? t("{ref}: {line}", { ref: refOf(r.item), line: text }) : text);
     items.push({ ...r.item, line: text, outcome: r.ok ? "run" : "no" });
   }
@@ -74,7 +79,7 @@ export async function discordRequest(db: Db, o: {
     replyTo: replyRef({ guildId: o.guildId ?? "", channelId: o.channelId ?? "", messageId: o.messageId }),
     ...(o.author ? { replyAuthor: o.author } : {}),
   // Its sender waits for the outcome.
-  }, { canWrite: access.canWrite, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
+  }, { canWrite: access.canWrite, permissionError: access.writeError, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
   return shownOf(result);
 }
 

@@ -11,15 +11,16 @@ import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.
 import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
 import { jobRow, scrub, type JobRow } from "./jobs.ts";
 import { exitCodeOf } from "./lifecycle.ts";
-import { recordResult } from "../data/jobs/index.ts";
+import { markSavedVersion, recordResult } from "../data/jobs/index.ts";
 import { loadSteps, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
-import { JobScope } from "./job-scope.ts";
+import { JOB_LEASE_ENV, JobScope, parseLeaseEnv } from "./job-scope.ts";
 import { ParkedError, parkJob, parksIn, PARKED_EXIT, stopParking, withParking, type ParkRequest } from "./park.ts";
+import { NEWER_STATE_EXIT, NewerStateError } from "./saved-state.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
 
@@ -98,11 +99,16 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       };
       const step = db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings, deadlineMin: o.deadlineMin }));
       void step.then(settle, settle);
-      const { value: { code, result, park }, stats } = await step;
-      // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park.
+      const { value: { code, result, park, newer }, stats } = await step;
+      // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park, or
+      // the version a handed-over job's saved state has, so a build older than it does not claim the job again.
       ran.ending = (async () => {
         const patch = await pulse.end();
         await recordResult(db, id, { ...result, patch, stats: { statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects } });
+        if (newer !== undefined) {
+          await markSavedVersion(db, id, newer);
+          console.log(`${new Date().toISOString()} its saved state is version ${newer}, newer than this build: handed over`);
+        }
         ran.code = park ? await parked(db, id, park) : code;
       })();
       await ran.ending;
@@ -163,8 +169,17 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
  * its process group (model calls, builds) and exits with the stop's code.
  */
 export async function execJob(id: number): Promise<number> {
+  // The runner's claim lease (src/runner/runner.ts spawnJob); a command-line run (src/runner/cli-job.ts) sets none. A value that
+  // is set but not a lease is a broken hand-off: the job does not run unfenced. The processes the job starts do not inherit it.
+  const leaseText = process.env[JOB_LEASE_ENV];
+  const lease = parseLeaseEnv(leaseText);
+  delete process.env[JOB_LEASE_ENV];
+  if (leaseText !== undefined && !lease) {
+    console.error(`job ${id}: ${JOB_LEASE_ENV} is set but is not a lease (<epoch>:<holder>); not running the job without its fence`);
+    return 1;
+  }
   const db = await openDb();
-  const scope = new JobScope(id, (t) => void process.stdout.write(t));
+  const scope = new JobScope(id, (t) => void process.stdout.write(t), lease);
   const deadlineMin = Number(process.env[JOB_DEADLINE_ENV]);
   const job = runJobScoped(id, { db, scope, deadlineMin: deadlineMin > 0 ? deadlineMin : null });
   let stopping = false;
@@ -180,11 +195,17 @@ export async function execJob(id: number): Promise<number> {
   const code = await job.done;
   // Stopping: the handler exits once the outcome is stored. Otherwise the process exits with the code, which ends the job.
   if (stopping) await new Promise<never>(() => {});
+  // The runner exits this process now: the after-commit work of the writes the step left running in the background
+  // (re-checks, a gate build cancel, the re-step of an item) would be lost, so it ends first.
+  await db.settled();
   return code;
 }
 
-/** How a job's step ended: the exit code and what its row records; `park` when its run parked (src/runner/park.ts). */
-type Ended = { code: number; result: JobResult; park?: ParkRequest };
+/**
+ * How a job's step ended: the exit code and what its row records; `park` when its run parked (src/runner/park.ts), `newer` (the
+ * version found) when its run found saved state newer than this build (src/runner/saved-state.ts).
+ */
+type Ended = { code: number; result: JobResult; park?: ParkRequest; newer?: number };
 
 /**
  * Writes a parked run's park: PARKED_EXIT once the job is `waiting`, or `queued` again because its wait ended meanwhile; 1 when it
@@ -249,6 +270,8 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     return { code: 0, result };
   } catch (e) {
     if (e instanceof ParkedError) return { code: PARKED_EXIT, park: e.req, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
+    // Saved state newer than this build: no failure; endJob puts the job back in the queue for a newer worker.
+    if (e instanceof NewerStateError) return { code: NEWER_STATE_EXIT, newer: e.version, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
     if (e instanceof StoppedError || e instanceof NoTakerError) {
       const summary = e instanceof NoTakerError ? `skipped: ${e.message}` : "stopped: the pipeline was switched off";
       const result = { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}), summary };

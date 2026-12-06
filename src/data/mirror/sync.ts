@@ -86,7 +86,8 @@ export async function loadLastSyncEnd(db: Db): Promise<string | null> {
 
 /**
  * The events of re-reads nobody waits for: CI results (a commit status, a completed check suite). Every other request (an issue or
- * pull request opened or changed, a comment, a review, a read a person asked for) is read before them.
+ * pull request opened or changed, a comment, a review, a read a person asked for) is read before them, until a CI request is
+ * CI_WAIT_CAP_MS old (loadSyncRequests).
  */
 export const CHECK_EVENTS: readonly string[] = ["status", "check_suite"];
 
@@ -117,12 +118,23 @@ export async function queueSyncRequests(db: Db, rows: { repo: string; number: nu
   }));
 }
 
-/** Requests someone waits for first, then CI events (CHECK_EVENTS), oldest first within each; with `only: "person"` the first only. */
-export async function loadSyncRequests(db: Db, limit: number, o: { only?: "person" } = {}): Promise<SyncRequestRow[]> {
+/**
+ * How long a CI request (CHECK_EVENTS) waits behind requests someone waits for; past it, it is read in time order with them, so a
+ * steady stream of person rows cannot hold CI re-reads back until they are dropped.
+ */
+export const CI_WAIT_CAP_MS = 5 * 60_000;
+
+/**
+ * Requests someone waits for and CI events (CHECK_EVENTS) queued at least CI_WAIT_CAP_MS before `now` (default the current time),
+ * oldest first, then the newer CI events, oldest first; with `only: "person"` the requests someone waits for only, never a CI event.
+ */
+export async function loadSyncRequests(db: Db, limit: number, o: { only?: "person"; now?: Date } = {}): Promise<SyncRequestRow[]> {
   const q = queryDb(db);
+  // Stored times have no milliseconds (queueDelivery, requestReadsAfter), so the cutoff is compared as text in the same form.
+  const cutoff = iso((o.now ?? new Date()).getTime() - CI_WAIT_CAP_MS);
   return await q.all(q.k.selectFrom("main.sync_requests").select(["repo", "number", "event", "requested_at"])
     .$if(o.only === "person", (b) => b.where("event", "not in", [...CHECK_EVENTS]))
-    .orderBy((eb) => eb.case().when("event", "in", [...CHECK_EVENTS]).then(1).else(0).end())
+    .orderBy((eb) => eb.case().when(eb.and([eb("event", "in", [...CHECK_EVENTS]), eb("requested_at", ">", cutoff)])).then(1).else(0).end())
     .orderBy("requested_at").orderBy("repo").orderBy("number").limit(Math.floor(limit)));
 }
 

@@ -1,11 +1,11 @@
-// The headline the GitHub status comment shows is built from the state sentence's parts, never read back from its text. For every
-// state, wait and question it is the sentence's first clause without parenthesised details, so the comment is not edited when a
-// count, a runner or what ends a wait changes.
+// The headline (View.headline) is built from the state sentence's parts, never read back from its text. For every state, wait and
+// question it is the sentence's first clause without parenthesised details. The public form (View.public), which the status
+// comment, the merge check and Discord show, is built the same way and must not change with a count, a runner or what ends a wait.
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { ItemRow, Question, Wait } from "../src/item/contract.ts";
 import type { Task } from "../src/task/contract.ts";
-import { headline, stateSaid } from "../src/item/line.ts";
+import { headline, publicLine, stateSaid } from "../src/item/line.ts";
 
 const since = "2026-11-23T14:02:00.000Z";
 const until = "2026-11-23T15:00:00.000Z";
@@ -105,4 +105,13 @@ test("a changing count, runner or time leaves the headline as it is", () => {
   assert.equal(held("14:02"), held("15:30"));
   const working = (runner: string | null) => headline(stateSaid(row({ state: "working" }), { ...none, task: task("implement"), runner }));
   assert.equal(working("mira"), working(null));
+});
+
+test("a changing count, runner or time leaves the public form as it is", () => {
+  const ci = (running: number) => publicLine(stateSaid(row({ state: "waiting", wait: { kind: "ci", ref: "batch:4", since, detail: { head, running, total: 7, batch: 4 } } }), none));
+  assert.equal(ci(2), ci(5));
+  const held = (time: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: task("fix"), runner: "mira", held: `Waiting for mira's Task Runner (login renews at ${time} UTC)` }));
+  assert.equal(held("14:02"), held("15:30"));
+  const claimed = (runner: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: task("implement"), runner }));
+  assert.equal(claimed("mira"), claimed("ann"));
 });

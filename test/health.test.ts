@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { dbReady, serveHealth } from "../src/health.ts";
-import { testDb } from "./test-db.ts";
+import { testDatabase, testDb } from "./test-db.ts";
 
 test("healthz answers while the process is up; readyz follows the database", async () => {
   const db = await testDb();
@@ -24,5 +24,39 @@ test("healthz answers while the process is up; readyz follows the database", asy
   } finally {
     server.closeAllConnections();
     server.close();
+  }
+});
+
+test("the job-workers check warns while jobs wait under job_host workers with no worker running, for a worker over its limits, and for a job no running worker can read", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const { computeChecks } = await import("../src/health-checks.ts");
+  const { saveSettings } = await import("../src/data/control/settings.ts");
+  const { beatJobWorker } = await import("../src/data/jobs/index.ts");
+  try {
+    const nowMs = Date.now(), ago = (ms: number) => new Date(nowMs - ms).toISOString();
+    const check = async () => (await computeChecks(db, nowMs)).find((c) => c.id === "job-workers")!;
+    const job = Number((await db.get(db.k.insertInto("jobs").values({ step: "review", params: "{}", requested_by: "boss", requested_at: ago(60_000), state: "queued" }).returning("id")))!.id);
+    assert.equal((await check()).state, "ok", "under job_host runner the runner runs the queued job");
+    await saveSettings(db, [{ key: "job_host", value: "workers" }], "test");
+    const stale = await check();
+    assert.equal(stale.state, "warn", "jobs queued under workers with no worker running");
+    assert.match(stale.text, /no job worker has reported/);
+    const worker = (o: { saved?: number; overSince?: string | null }) => beatJobWorker(db, { id: "pod-a:1", version: "v", saved_version: o.saved ?? 2, started_at: ago(3_600_000), beat_at: ago(1000), active: 0, room: 4, rss_mb: 100, lag_ms: 0, draining: false, over_since: o.overSince ?? null });
+    await worker({});
+    assert.equal((await check()).state, "ok", "a running worker takes them");
+    await worker({ overSince: ago(5000) });
+    assert.equal((await check()).state, "ok", "a worker briefly over its limits");
+    await worker({ overSince: ago(120_000) });
+    assert.match((await check()).text, /over the event-loop delay or memory limit/, "a worker that stays over them");
+    await worker({});
+    await db.run(db.k.updateTable("jobs").set({ saved_version: 3, dispatched_at: ago(11 * 60_000), dispatch_rank: 1 }).where("id", "=", job));
+    const old = await check();
+    assert.equal(old.state, "warn", "a dispatched job whose saved state no running worker reads");
+    assert.match(old.text, new RegExp(`Job ${job} has waited`));
+    await worker({ saved: 3 });
+    assert.equal((await check()).state, "ok", "a worker of its version takes it");
+  } finally {
+    await t.close();
   }
 });

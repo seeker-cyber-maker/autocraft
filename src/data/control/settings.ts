@@ -17,6 +17,7 @@ import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
+import { SOURCE_MAX_MIB_DEFAULT } from "../../worker/tarball.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
 import { outsideJob } from "../../runner/job-scope.ts";
 
@@ -38,6 +39,9 @@ const jsonOf = (raw: string | undefined): unknown => {
   try { return JSON.parse(raw) as unknown; } catch { return undefined; }
 };
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/** The highest source size limit a setting takes, in MiB (`source_max_mib`). */
+export const SOURCE_MAX_MIB_MAX = 16_384;
 
 /** GitHub's login rules: letters, digits and single hyphens, not starting or ending with one, at most 39 characters. */
 const MENTION = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*$/;
@@ -89,6 +93,13 @@ export const SETTINGS = {
    * starts and by the hosts every few seconds.
    */
   workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
+  /**
+   * Where jobs run: `runner`, the runner's own job host, or `workers`, the job worker processes (`autocraft-server jobworker
+   * serve`, src/jobworker/main.ts), which claim jobs only while it is `workers`. Under `workers` the runner starts nothing and
+   * dispatches the jobs it would start (src/data/jobs/queue.ts dispatchJobs); the workers claim only dispatched jobs. Read by the
+   * runner and the workers at every pass.
+   */
+  jobHost: reg<"runner" | "workers">("job_host", "text", "runner", { live: true, owner: "jobs", shown: false }, (r) => (r === "workers" ? "workers" : "runner")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
   /**
    * How Postgres write transactions keep apart (src/db/write-mode.ts): `lock`, the writer lock, or `serializable`,
@@ -101,6 +112,11 @@ export const SETTINGS = {
    * "1" parks, anything else keeps every wait in the job's process. `autocraft-server runner unpark` wakes the parked jobs.
    */
   runnerPark: reg("runner_park", "bool", false, { live: true, owner: "jobs", shown: false }, (r) => r === "1"),
+  /**
+   * Whether a Claude Task Runner that can steer gets its calls in steering mode (stream-json input kept open for steer messages,
+   * src/remote/steer.ts). "1" turns it on; anything else runs every call with its prompt on stdin and nothing written later.
+   */
+  callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
   /**
    * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
    * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
@@ -115,6 +131,39 @@ export const SETTINGS = {
    * the pod until its idle time. Read at every launcher pass.
    */
   workspaceWaitPark: reg("workspace_wait_park", "bool", false, { live: true, owner: "build", shown: false }, (r) => r === "1"),
+  /**
+   * Whether a session's heavy shell commands run in build pods of their own on the workspace's volume (src/build/workspace-build.ts).
+   * "off" runs them in the workspace pod, raised in place to the build size (src/build/workspace-cpu.ts). Read at each command.
+   */
+  workspaceBuildPods: reg("workspace_build_pods", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
+  /**
+   * Agent build pods (heavy commands of workspaces opened through the MCP Connector) that run at once over all users
+   * (src/build/agent-build-slots.ts); further ones wait in line. Not reserved: AutoCraft's own builds use the room agents leave.
+   */
+  agentBuildSlots: reg("agent_build_slots", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /**
+   * Agent build pods one login runs at once, at most agent_build_slots. The default for every login: an operator's limit for
+   * one login replaces it (access.agent_build_slots_max), still never above agent_build_slots (capOf in src/build/agent-build-slots.ts).
+   */
+  agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /**
+   * Live agent workspaces (opened through the MCP Connector) one login may hold, parked and requested ones counted
+   * (src/build/agent-workspaces.ts). Read at each workspace_open. The default for every login: an operator's limit for one
+   * login replaces it (access.agent_workspaces_max).
+   */
+  agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /**
+   * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
+   * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
+   * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
+   */
+  workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
+  /**
+   * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
+   * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * 0 holds the room at once. Read at every launcher pass.
+   */
+  buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**
@@ -122,6 +171,16 @@ export const SETTINGS = {
    * also when the wait is known to be long (a gate build task still queued).
    */
   workspaceWaitParkWhen: reg<"pool" | "pool-or-long">("workspace_wait_park_when", "text", "pool-or-long", { live: true, owner: "build", shown: false }, (r) => (r === "pool" ? "pool" : "pool-or-long")),
+  /**
+   * The scheduler's aging time τ in minutes (src/sched/score.ts): a task's score grows by its weight's worth every τ it waits, so a
+   * weight-2 task passes a fresh weight-10 one after 4 τ. Read at every scheduler pass and routing pass.
+   */
+  schedTauMinutes: reg("sched_tau_minutes", "int", 60, { live: true, owner: "core", shown: false }, (r) => intIn(r, 1, 24 * 60, 60)),
+  /**
+   * On (the default): the scheduler puts people's work (asked for, started or approved by a person) before automatic work in each
+   * band, as the claim classes did before the score; "off" lets weight and waiting time order them together. Read with τ.
+   */
+  schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", true, { live: true, owner: "core", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
@@ -159,9 +218,16 @@ export const SETTINGS = {
   /** The gate's extra read-only checkouts (src/worker/ext-checkouts.ts); a stored value that does not check counts as none. */
   buildExtCheckouts: reg<ExtCheckout[]>("build_ext_checkouts", "json", [], { owner: "build" }, (r) => { try { return parseExtCheckouts(jsonOf(r ?? "[]")); } catch { return []; } }),
   prBuildsPerDay: reg("pr_builds_per_day", "int", 10, { owner: "build", shown: false }, (r) => intIn(r, 0, Infinity, 10)),
-  /** Whether AutoCraft starts implementing the follow-up issues of regressions and off-purpose defects (src/effects/followups.ts): anything but "off" is on. */
+  /**
+   * The largest source tree, in MiB, that a workspace is seeded with and a build pod unpacks, for repos without their own
+   * `source_max_mib:<repo>`. It measures the uncompressed tree as the workspace seed's archive counts it (src/build/workspace-launch.ts
+   * sourceBytes: a 512-byte header per entry and each file padded to 512 bytes). A source over it stops its task on a named
+   * wait (src/build/source-limit.ts); write it with `envs source-max`, which re-checks those waits.
+   */
+  sourceMaxMib: reg("source_max_mib", "int", SOURCE_MAX_MIB_DEFAULT, { owner: "build" }, (r) => intIn(r, 1, SOURCE_MAX_MIB_MAX, SOURCE_MAX_MIB_DEFAULT)),
+  /** Whether AutoCraft starts implementing the follow-up issues of classed blocking post-merge findings (regression, off-purpose, security, data loss; src/effects/followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
-  /** The most automatic regression fixes one merged item starts (src/effects/followups.ts onRegression); 0 starts none. */
+  /** The most automatic follow-up fixes, of any class, one merged item starts (src/effects/followups.ts onPostMergeFinding); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
   /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
   flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),
@@ -190,6 +256,8 @@ export const SETTINGS = {
   transcriptStore: reg<string | null>("transcript_store", "json", null, { owner: "inference", shown: false }, (r) => r ?? null),
   /** The tracked repo the hourly self-evaluation reads and files its issues on (src/eval); null: the evaluation is off. */
   evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && REPO_LIST_NAME.test(v) ? v : null; }),
+  /** Issues the self-evaluation's grooming closes in one run, as fixed or as duplicates together (src/eval/groom.ts); 0: it closes none. */
+  evalGroomCloses: reg("eval_groom_closes", "int", 5, { owner: "eval" }, (r) => intIn(r, 0, 100, 5)),
   /** The instance-wide build feature switch (`build_feature:scan-tests`). */
   scanTestsEnabled: reg("build_feature:scan-tests", "bool", false, { owner: "build", shown: false }, (r) => r === "on"),
 };
@@ -210,6 +278,12 @@ export const REPO_SETTINGS = {
   mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
+  /**
+   * Hours after which AutoCraft takes over a writer's standing changes-requested review on a PR in the workflow: it makes the
+   * requested changes, proves them and dismisses the review (src/task/takeover.ts). Counted from the latest of the review and the
+   * author's last activity; 0 turns the takeover off.
+   */
+  reviewTakeoverHours: reg("review_takeover_hours", "int", 24, { owner: "merge", scope: "repo" }, (r) => intIn(r, 0, 2160, 24)),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
   /** The toolchain image the repo's builds and workspaces use, overriding the one detected at the default branch (src/build/toolchain-choice.ts). */
@@ -218,6 +292,8 @@ export const REPO_SETTINGS = {
   ci: reg<"autocraft" | null>("ci", "text", null, { owner: "build", scope: "repo" }, (r) => (r === "autocraft" ? "autocraft" : null)),
   /** Extra package.json scripts AutoCraft CI runs after a Node repo's gate steps, as `name` or `name@postgres` in a comma list (src/autoci/scripts.ts). */
   ciScripts: reg<ExtraScript[]>("ci_scripts", "text", [], { owner: "build", scope: "repo" }, (r) => { const v = parseExtraScripts(r ?? ""); return Array.isArray(v) ? v : []; }),
+  /** The repo's own source size limit in MiB, measured as the instance's `source_max_mib`; null (unset): the instance value applies. */
+  sourceMaxMib: reg<number | null>("source_max_mib", "int", null, { owner: "build", scope: "repo" }, (r) => (r === undefined ? null : intIn(r, 1, SOURCE_MAX_MIB_MAX, 0) || null)),
 };
 
 /** Every declared key: instance keys by property, repo keys by property. */
@@ -268,10 +344,12 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeBeta() { return at(REPO_SETTINGS.mergeBeta) as number; },
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
+    get reviewTakeoverHours() { return at(REPO_SETTINGS.reviewTakeoverHours) as number; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
     get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
     get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },
     get ciScripts() { return at(REPO_SETTINGS.ciScripts) as ExtraScript[]; },
+    get sourceMaxMib() { return at(REPO_SETTINGS.sourceMaxMib) as number | null; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }

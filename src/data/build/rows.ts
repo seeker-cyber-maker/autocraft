@@ -86,12 +86,13 @@ export function currentStep(plan: string | null, results: string | null): string
 export const ENV_COLUMNS = [
   "e.id", "e.label", "e.kind", "e.enabled", "e.slots", "e.confidential", "e.confidential_since", "e.confidential_online_at", "e.key_hash", "e.capabilities",
   "e.reported_slots", "e.version", "e.paused_reason", "e.last_seen_at", "e.created_at", "e.updated_by", "e.updated_at", "e.settings", "e.health",
+  "e.reported_workspace_slots",
 ] as const;
 
 export type EnvDbRow = {
   id: string; label: string; kind: string; enabled: number; slots: number; confidential: number; confidential_since: string | null; confidential_online_at: string | null;
   key_hash: string; capabilities: string | null; reported_slots: number | null; version: string | null; paused_reason: string | null; last_seen_at: string | null;
-  created_at: string; updated_by: string | null; updated_at: string | null; settings: string | null; health: string | null;
+  created_at: string; updated_by: string | null; updated_at: string | null; settings: string | null; health: string | null; reported_workspace_slots: number | null;
 };
 
 /** The task row of an environment's list of running tasks. */
@@ -105,6 +106,6 @@ export function toEnv(r: EnvDbRow, tasks: EnvTask[], nowMs: number): EnvRecord {
     running: tasks.length, tasks, capabilities: parseJson<BuildEnv["capabilities"]>(r.capabilities, null), version: r.version,
     pausedReason: r.enabled === 1 && online ? r.paused_reason : null, confidential: r.confidential === 1, keyHash: r.key_hash,
     settings: parseJson<unknown>(r.settings, null), health: parseJson<EnvHealth | null>(r.health, null), confidentialOnlineAt: r.confidential_online_at,
-    operatorSlots: r.slots, reportedSlots: r.reported_slots, confidentialSince: r.confidential_since, updatedBy: r.updated_by, updatedAt: r.updated_at, createdAt: r.created_at,
+    operatorSlots: r.slots, reportedSlots: r.reported_slots, reportedWorkspaceSlots: r.reported_workspace_slots === null ? null : Number(r.reported_workspace_slots), confidentialSince: r.confidential_since, updatedBy: r.updated_by, updatedAt: r.updated_at, createdAt: r.created_at,
   };
 }
