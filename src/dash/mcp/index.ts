@@ -365,7 +365,7 @@ export const WORKFLOW_READ_TOOLS = [
 export const WORKFLOW_COMMAND_TOOLS = [
   {
     name: "command",
-    description: `Sends a command to an item, as your user and with their permissions: the same text and the same reply as a GitHub comment or the dashboard's command box. Commands: ${listed().filter((e) => e.kind !== "outcome" && !(e.kind === "skill" && e.answer)).map((e) => `${e.usage} (${t(e.summary)})`).join("; ")}. In answer to an open recommendation, "yes" runs it as written; drop and fix name its parts. The reply says what runs and when AutoCraft comes back; an unclear text runs nothing.`,
+    description: `Sends a command to an item, as your user and with their permissions: the same text and the same reply as a GitHub comment or the dashboard's command box. Commands: ${listed().filter((e) => e.kind !== "outcome" && !(e.kind === "skill" && e.answer)).map((e) => `${e.usage} (${t(e.summary)})`).join("; ")}. In answer to an open recommendation, "yes" runs it as written; drop and fix name its parts. The reply says what runs and when AutoCraft comes back; an unclear text runs nothing. After sending a command, call get_item again to see what it started.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["text"],
       properties: {
