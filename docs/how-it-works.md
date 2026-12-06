@@ -38,7 +38,7 @@ A message on the dashboard that starts with a person's `@login` is a note to tha
 
 Each open item has one state: not started, working, waiting, needs answer, on hold, merged or closed. One function decides what happens next from the item's facts, and it always gives an answer: start a task, merge, wait for one named thing, ask one question, or done. Nothing sits in an unknown state. A wait always says what ends it, such as "Waiting for CI on 3f2a1c0" or "Waiting for mira's Task Runner".
 
-A pull request that pins, or says it depends on, an open pull request of another tracked repo waits for it before its merge, and is repinned to the merge commit once that one merges. The mirror finds these links when it reads the heads; `ignore` drops one.
+A pull request that pins, or says it depends on, an open pull request of another tracked repo waits for it before its merge, and is repinned to the merge commit once that one merges. The mirror finds these links when it reads the heads; `ignore` drops one. Any item's work can also wait until other items land: a `Depends on #N` line in its text, or `after #N` at the end of a command (`implement and merge after #443`), holds it until each has merged or closed as completed.
 
 ## Tasks
 

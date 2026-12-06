@@ -4,7 +4,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { indexedBy, inList, literal } from "../../db/kx.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { loadRunningCounts } from "../inference/index.ts";
-import { cachedQueue, keepParsed, laneOf, parsedOf, queueSignature, storeQueue, type Parsed } from "./calls-shared.ts";
+import { cachedQueue, callRepos, keepParsed, laneOf, parsedOf, queueSignature, storeQueue, type Parsed } from "./calls-shared.ts";
 import type { QueuedCall, QueueSnapshot, Tier } from "./types.ts";
 
 /** The count and newest id of the queued calls: the cache's signature. */
@@ -28,7 +28,7 @@ export async function loadQueueFor(db: Db, now: number, signature?: string): Pro
     q.all(q.k.selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_waiting", "c")).select(["id", "class as cls", "level", "step", "repo", "since", "seen_at", "prompt_id", "prompt_version", "tier", "parent_id", "sticky_login",
       "released_by", "released_token", "released_at", "release_wait_ms", "picked_by", "picked_at", "pick_until", "asked_model", "queued_ms", "queued_since", "error", "job_id", "for_login", "bound_slot", "fallback_login", "lane", "timeout_ms", "refused_token"])
       // The texts that never change, only for calls not parsed before.
-      .select((eb) => [eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.ref("items")).end().as("items"),
+      .select((eb) => [eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.ref("items")).end().as("items"), eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.ref("repos")).end().as("repos"),
         // A workspace session's call: the workspace it uses is bound to it in the transaction that queued it (src/build/workspace-call.ts).
         eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.case().when(eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))).then(1).else(0).end()).end().as("workspace")])
       .where("state", "=", literal("queued"))),
@@ -40,7 +40,7 @@ export async function loadQueueFor(db: Db, now: number, signature?: string): Pro
     let p = known.get(id);
     if (!p) {
       const refs = JSON.parse(r.items!) as ItemRef[];
-      p = { refs, repos: [...new Set([...refs.map((i) => i.repo), ...(r.repo ? [r.repo] : [])])], workspace: Number(r.workspace) === 1 };
+      p = { refs, repos: callRepos({ repos: r.repos, refs, repo: r.repo }), workspace: Number(r.workspace) === 1 };
     }
     seen.set(id, p);
     return {

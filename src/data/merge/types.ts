@@ -12,6 +12,16 @@ export const BATCH_STATES = ["checking", "open", "merged", "failed", "split", "s
 export type BatchState = (typeof BATCH_STATES)[number];
 /** States of a batch that is still being worked on. */
 export const ACTIVE_BATCH: BatchState[] = ["checking", "open"];
+
+/**
+ * Why a train rebuild superseded a car: the default branch moved outside the queue (`outside`), a PR left the train or the queue
+ * (`left`), a PR was ejected from a red car (`ejected`), no check reported on the car (`silent`) or the car below it ended (`below`).
+ */
+export const REBUILD_REASONS = ["outside", "left", "ejected", "silent", "below"] as const;
+export type RebuildReason = (typeof REBUILD_REASONS)[number];
+/** Why a car was superseded without a rebuild: it did not land (`unlanded`) or the train's cut-over ended it (`cutover`). The Overview leaves these out of its rebuild count. */
+export const CLOSE_REASONS = ["unlanded", "cutover"] as const;
+export type CloseReason = (typeof CLOSE_REASONS)[number];
 /** Summary of a batch whose PR a person closed. */
 export const CLOSED_BY_PERSON = "the batch PR was closed by a person";
 /** Summary of a batch that failed because a maintainer requested changes on its PR. */

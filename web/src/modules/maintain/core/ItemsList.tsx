@@ -49,6 +49,7 @@ function quickOf(q: string): Preset | null {
 
 const KEY_LABEL: Partial<Record<QueryKey, string>> = {
   type: "Type", state: "State", label: "Label", priority: "Priority", area: "Area", author: "Author", repo: "Repository", kind: "Kind", size: "Size", ci: "CI", autocraft: "AutoCraft", step: "Step",
+  wait: "Waiting on", unmoved: "Unmoved for",
 };
 const VALUE_LABEL: Record<string, string> = { issue: "Issues", pr: "Pull requests", open: "Open", closed: "Closed", merged: "Merged", green: "passed", red: "failed", pending: "running" };
 const FLAG_LABEL: Record<string, string> = {

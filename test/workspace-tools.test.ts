@@ -4,17 +4,20 @@
 // the job's clock whatever the call files say, app_start refuses bad arguments and a fifth app, the call limit holds
 // for a session rebuilt after a job restart while a later run has its own budget, and a command killed for its ended run is
 // charged only up to the kill. With Xvfb on the machine, the helper itself is run on a spare display: a
-// repeated app-start starts one app, and env values the shell treats specially cannot stop it recording the app.
+// repeated app-start starts one app, and env values the shell treats specially cannot stop it recording the app. An exec
+// that never connects is tried once more and then answered with an error within its start deadlines, and the workspace
+// serves the next call.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEnv } from "../src/build/envs.ts";
-import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
+import { kubeApi, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { SESSION_LIMITS, WorkspaceSession } from "../src/build/workspace-tools.ts";
-import { createWorkspace, moveWorkspace, takeCallNumber } from "../src/build/workspaces.ts";
+import { createWorkspace, EXEC_START, moveWorkspace, takeCallNumber } from "../src/build/workspaces.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -215,4 +218,41 @@ test("a session rebuilt after a restart still counts its run's calls, and a run 
   assert.ok(r.isError && /calls are used up/.test(r.text), r.text);
   const next = await fresh.call("read", { path: "lib.rs" }, await queue("read", { path: "lib.rs" }, "queued", 99));
   assert.ok(!next.isError, next.text);
+});
+
+test("an exec that never connects is tried once more, answered with an error within its start deadlines, and the next call runs", { timeout: 20_000 }, async () => {
+  // A cluster API that accepts the connection and never answers the exec's upgrade.
+  const sockets: Socket[] = [];
+  const silent = createServer((c) => { sockets.push(c); });
+  await new Promise<void>((r) => silent.listen(0, "127.0.0.1", r));
+  const port = (silent.address() as { port: number }).port;
+  const hung = kubeApi({ host: "127.0.0.1", port, tls: false });
+  let execs = 0;
+  const flaky = { ...api, listPods: kube.listPods.bind(kube), exec: (ns, pod, c, argv, o) => (++execs <= 2 ? hung.exec(ns, pod, c, argv, o) : kube.exec(ns, pod, c, argv, o)) } as KubeApi;
+  const was = EXEC_START.ms;
+  EXEC_START.ms = 300;
+  try {
+    writeFileSync(join(root, "src/notes.md"), "kept notes\n");
+    const s = new WorkspaceSession(db, flaky, ws);
+    // A run of its own: the earlier tests used up the budget of calls with no run.
+    const row = await queue("shell", { command: "cat notes.md" }, "queued", 77);
+    const from = Date.now();
+    const r = await s.call("shell", { command: "cat notes.md" }, row);
+    const took = Date.now() - from;
+    assert.ok(r.isError && /workspace exec could not start/.test(r.text), r.text);
+    assert.ok(took < 3 * EXEC_START.ms + 2000, `answered after ${took} ms`);
+    assert.equal(sockets.length, 2, "the exec was tried again on a new connection");
+    const stored = (await db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("id", "=", row)))!;
+    assert.equal(stored.state, "failed");
+    const result = JSON.parse(stored.result!) as { infra?: boolean; layer?: string; start?: string };
+    assert.deepEqual([result.infra, result.layer, result.start], [true, "cluster", "exec"]);
+
+    const next = await s.call("shell", { command: "cat notes.md" }, await queue("shell", { command: "cat notes.md" }, "queued", 77));
+    assert.ok(!next.isError, next.text);
+    assert.match(next.text, /kept notes/);
+  } finally {
+    EXEC_START.ms = was;
+    for (const c of sockets) c.destroy();
+    await new Promise((r) => silent.close(r));
+  }
 });

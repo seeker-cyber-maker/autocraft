@@ -116,7 +116,7 @@
 
 **You see.** Follow-up issues.
 
-**Can go wrong.** A regression the review finds starts a fix on the approver's Task Runner.
+**Can go wrong.** A blocking finding with a class the review finds starts a fix on the approver's Task Runner.
 
 ## What needs a person
 

@@ -158,7 +158,7 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
  * fix-up ("fix it, then review again"), before any merge. Steps with no place (hold, drop, weight, ask author and the rest) may stand
  * anywhere.
  */
-const STAGE: Partial<Record<SkillId, number>> = { review: 0, plan: 1, implement: 2, "fix-up": 3, fix: 3, merge: 5 };
+const STAGE: Partial<Record<SkillId, number>> = { review: 0, investigate: 0, plan: 1, implement: 2, "fix-up": 3, fix: 3, merge: 5 };
 /** A bare fix-up after an implementation: the review and fix-up the implementation's pull request gets anyway. */
 const implementsFix = (steps: readonly PlanStep[], s: PlanStep): boolean =>
   s.skill === "fix-up" && !s.instructions && !s.parts?.length && steps.findIndex((x) => x.skill === "implement") >= 0 && steps.indexOf(s) > steps.findIndex((x) => x.skill === "implement");
@@ -208,15 +208,23 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
   const doWork = (text: string | null | undefined): void => { if (text) out.push({ word: "do", instructions: text, form: "push" }); };
   for (const s of p.skills) {
     switch (s.skill) {
-      case "review": if (!has("merge") && !has("implement") && !has("plan") && !(has("fix-up") && order.indexOf("review") < order.indexOf("fix-up"))) out.push({ word: "review" }); break;
-      case "merge": if (!has("implement") && !has("plan")) out.push({ word: "merge", fullReview: has("review") }); doWork(s.instructions); break;
+      case "review": if (!has("investigate") && !has("merge") && !has("implement") && !has("plan") && !(has("fix-up") && order.indexOf("review") < order.indexOf("fix-up"))) out.push({ word: "review" }); break;
+      // An investigation is the review of implement or plan beside it; beside a merge alone it is investigate, implement and merge.
+      case "investigate":
+        if (has("implement") || has("plan")) break;
+        out.push(has("merge") ? { word: "implement", thenMerge: true, reviewFirst: true, investigate: true } : { word: "review", investigate: true });
+        break;
+      case "merge": if (!has("implement") && !has("plan") && !has("investigate")) out.push({ word: "merge", fullReview: has("review") }); doWork(s.instructions); break;
       // Plan words are the changes to the issue's current plan; a plan without them reviews the issue first.
       case "plan":
         if (has("implement")) break;
-        out.push({ word: "plan", ...(s.instructions ? { instructions: s.instructions } : { reviewFirst: true as const }), ...(has("merge") ? { thenMerge: true as const } : {}) });
+        out.push({ word: "plan", ...(s.instructions ? { instructions: s.instructions } : { reviewFirst: true as const }), ...(has("investigate") ? { reviewFirst: true as const, investigate: true as const } : {}), ...(has("merge") ? { thenMerge: true as const } : {}) });
         break;
       case "implement":
-        out.push({ word: "implement", thenMerge: has("merge"), ...(has("review") && order.indexOf("review") < order.indexOf("implement") ? { reviewFirst: true as const } : {}), ...(s.instructions ? { instructions: s.instructions } : {}) });
+        out.push({
+          word: "implement", thenMerge: has("merge"), ...(has("investigate") ? { reviewFirst: true as const, investigate: true as const } : has("review") && order.indexOf("review") < order.indexOf("implement") ? { reviewFirst: true as const } : {}),
+          ...(s.instructions ? { instructions: s.instructions } : {}),
+        });
         break;
       case "fix-up": case "fix":
         if (implementsFix(p.skills, s)) break;

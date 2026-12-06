@@ -1,6 +1,7 @@
 // The workspace tool host (workspace_tool_host = pool): a leased model call's tool calls are served by the holder of the
 // workspace's serve lease while no job waits for the call, in order and once each with two hosts competing; a lease whose
-// holder ran out or exited is taken over, its shells re-attached and its other running calls failed.
+// holder ran out or exited is taken over, its shells re-attached and its other running calls failed; one workspace whose
+// earlier run's kill hangs holds back neither another workspace's calls nor, past its wait limit, its own.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -13,6 +14,7 @@ import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { adoptSeedFetches } from "../src/build/workspace-fetch.ts";
 import { IDLE_RELEASE_MS, startWorkspaceHost, WorkspaceHost } from "../src/build/workspace-host.ts";
 import { relayWorkspaceCall, type ToolSession } from "../src/build/workspace-relay.ts";
+import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { saveSettings } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
@@ -190,6 +192,50 @@ describe("workspace tool host", async () => {
     await c.close();
     assert.equal((await lease(s2.ws)).served_by, null, "a closed host gives its leases up");
   });
+  test("a workspace whose earlier run's kill hangs holds back neither another workspace's calls nor, past its wait limit, its own", { timeout: 30_000 }, async () => {
+    const a = await session(), b = await session();
+    const ran: { row: number; tool: string; by: string }[] = [];
+    let stopping = 0;
+    // A's kill of its earlier run's shells never returns (an exec that hangs).
+    const hanging: ToolSession = { ...recording(ran, "a"), stopShells: async () => { stopping++; return await new Promise<number>(() => {}); } };
+    const host = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-f`, sessionOf: (_db, id) => (id === a.ws ? hanging : recording(ran, "b")), accepting: () => true });
+    const serveUntil = async (p: Promise<unknown>): Promise<void> => {
+      let done = false;
+      void p.finally(() => { done = true; });
+      for (let i = 0; i < 500 && !done; i++) {
+        await host.tick();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    const was = WAIT_LIMIT.ms;
+    WAIT_LIMIT.ms = 3000;
+    try {
+      const first = relayWorkspaceCall(db, a, "shell", { command: "cargo build" }, { live });
+      await serveUntil(first);
+      assert.equal((await first).text, "shell ran by a");
+      // The pod ran it; then A's model call goes on under a new lease, whose calls wait for the earlier run's shells to be killed.
+      const shell = Number((await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", a.ws)))!.id);
+      await db.run(db.k.updateTable("workspace_calls").set({ n: 1 }).where("id", "=", shell));
+      const next = a.runId! + 1000;
+      await db.run(db.k.updateTable("remote_calls").set({ run_id: next }).where("id", "=", a.id));
+      const waiting = relayWorkspaceCall(db, { id: a.id, runId: next }, "read", {}, { live });
+      const other = relayWorkspaceCall(db, b, "read", {}, { live });
+      await serveUntil(other);
+      assert.equal((await other).text, "read ran by b", "the other workspace's call is served");
+      assert.equal(stopping, 1, "A's kill has started");
+      const open = await db.get(db.k.selectFrom("workspace_calls").select("state").where("workspace_id", "=", a.ws).where("tool", "=", "read"));
+      assert.equal(open!.state, "running", "while A's call still waits for it");
+      await serveUntil(waiting);
+      const r = await waiting;
+      assert.ok(r.isError && /not run: .*still being stopped/.test(r.text), r.text);
+      assert.ok(!ran.some((x) => x.tool === "read" && x.by === "a"), "A's call did not run before the kill");
+    } finally {
+      WAIT_LIMIT.ms = was;
+      await host.close();
+      for (const c of [a, b]) await submitCall(db, c.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+    }
+  });
+
   test("rows a live process runs (the job serving the workspace when the setting moved to pool) are left to it, and taken over once it exits", { timeout: 30_000 }, async () => {
     const s = await session();
     const ran: { row: number; tool: string; by: string }[] = [];

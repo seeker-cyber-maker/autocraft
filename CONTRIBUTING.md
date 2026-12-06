@@ -27,7 +27,8 @@ Key directories:
 pnpm test           # Run the test suite on SQLite (scripts/test.ts); file names after it run only those
 pnpm test:pg:suite  # Run the suite on a throwaway Postgres in Docker (scripts/pg-test.sh)
 pnpm test:pg        # Run only the Postgres tests
-pnpm check          # TypeScript and generated-document checks
+pnpm check          # TypeScript, lint and generated-document checks
+pnpm lint           # Oxlint with the rules in oxlint.config.ts
 pnpm docs           # Regenerate marked documentation blocks
 pnpm -C web dev     # Frontend development server with mock data; no backend integration
 ```

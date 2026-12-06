@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { calls, detail, image, list, output } from "../src/dash/api/workspaces.ts";
+import { agentBuilds, calls, detail, image, list, output } from "../src/dash/api/workspaces.ts";
 import { SECURITY_WORKSPACE_OWNER } from "../src/data/build/index.ts";
 import { TOPICS } from "../src/db/live.ts";
 import { securityRepo } from "../src/security/rules.ts";
@@ -88,4 +88,20 @@ test("an agent workspace's calls, output and screenshots are its starter's; anot
   assert.equal((await list(db, as("op", "operator"))).workspaces.length, 1);
   await calls(db, as("op", "operator", { id: "1" }));
   assert.deepEqual(await audits(), ["op"]);
+});
+
+test("the agent build share answers operators and maintainers, naming other users' workspaces only to operators, and refuses viewers", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "ws-")), "t.db"));
+  const at = "2026-01-01T00:00:00Z";
+  await db.run(db.k.insertInto("workspaces").values({ id: 1, repo: "app", base_sha: "a".repeat(40), env_id: "cluster", state: "ready", state_at: at, owner: "agent:alice", created_at: at, updated_at: at }));
+  await db.run(db.k.insertInto("agent_build_slots").values({ workspace_id: 1, n: 2, env_id: "cluster", login: "alice", state: "granted", created_at: at, granted_at: at, seen_at: at }));
+  const as = (login: string, role: "operator" | "maintainer" | "viewer"): Req =>
+    ({ params: {}, query: new URLSearchParams(), user: { login, role, canRead: async () => true, canWrite: async () => true } }) as unknown as Req;
+
+  const maint = await agentBuilds(db, as("bob", "maintainer"));
+  assert.equal(maint.slots.inUse, 1);
+  assert.deepEqual(maint.logins.map((u) => [u.login, u.running, u.workspaces]), [["alice", 1, [{ state: "ready", count: 1 }]]]);
+  assert.deepEqual(maint.running.map((r) => [r.login, r.workspace, r.call]), [["alice", null, null]], "another user's workspace is not named");
+  assert.deepEqual((await agentBuilds(db, as("op", "operator"))).running.map((r) => [r.workspace, r.call]), [[1, 2]]);
+  await assert.rejects(agentBuilds(db, as("v", "viewer")), (e: { status?: number }) => e.status === 403);
 });

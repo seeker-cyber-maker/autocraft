@@ -14,8 +14,8 @@ import { scaled } from "../remote/time-scale.ts";
 import { assertFence, isFenced } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
 import type { WorkspaceCallRow } from "../data/build/types.ts";
-import { OWN_CALLS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
-import { capJson, cleanOutput, isWorkspaceInfra, LIVE_STATES } from "./workspaces.ts";
+import { OWN_CALLS, WAIT_LIMIT, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
+import { CALL_GRACE_MS, capJson, cleanOutput, isWorkspaceInfra, LIVE_STATES } from "./workspaces.ts";
 import { INFRA_LAYERS, type InfraLayer } from "../task/contract.ts";
 import { atomically, retryRows } from "../db/rows.ts";
 
@@ -88,23 +88,25 @@ export const STOPPED_STREAK = 3;
 /**
  * Whether the workspace stopped answering a model call whose tool calls, in order, are `rows`: its last STOPPED_STREAK calls
  * all failed in the workspace's infrastructure (the pod, the exec connection to it, or no job serving it; marked `infra` on the
- * row). Returns the last failure's text, else null.
+ * row). Returns the last failure's text and the layer that failed: `cluster` when every one of them is marked so (their exec into
+ * the pod never started: the cluster's exec), else `workspace`; null when the workspace did not stop.
  */
-export function workspaceStopped(rows: readonly { result: string | null }[]): string | null {
+export function workspaceStopped(rows: readonly { result: string | null }[]): { text: string; layer: "workspace" | "cluster" } | null {
   if (rows.length < STOPPED_STREAK) return null;
   const tail = rows.slice(-STOPPED_STREAK).map((r) => {
     try {
-      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown };
-      return o.infra === true && typeof o.text === "string" ? o.text : null;
+      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown; layer?: unknown };
+      return o.infra === true && typeof o.text === "string" ? { text: o.text, cluster: o.layer === "cluster" } : null;
     } catch {
       return null;
     }
   });
-  return tail.every((t) => t !== null) ? tail.at(-1)! : null;
+  if (!tail.every((t) => t !== null)) return null;
+  return { text: tail.at(-1)!.text, layer: tail.every((t) => t.cluster) ? "cluster" : "workspace" };
 }
 
 /** workspaceStopped over the tool calls that model call `callId`'s own leases made in workspace `workspaceId`. */
-export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<string | null> {
+export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<{ text: string; layer: "workspace" | "cluster" } | null> {
   return workspaceStopped((await loadWorkspaceCallSince(db, workspaceId, callId, OWN_CALLS, { own: true })).stats);
 }
 
@@ -208,6 +210,14 @@ async function relayPoll(db: Db, workspaceId: number, lease: { runId: number | n
     // The session gets its images even when the row's bytes could not be dropped; the prune drops them later.
     if (out.images) await settleImages(db, workspaceId, lease.runId, id, r.result).catch((e: unknown) => { if (isFenced(e)) throw e; console.error(`workspace call ${id}: its images were not settled: ${(e as Error)?.message ?? e}`); });
     return { out };
+  }
+  // A claimed call has a deadline from its claim (the waits before its exec) and then from its exec (its time limit and start).
+  // Past it the session is told, and the call's own later result no longer replaces that (the settles are compare-and-sets).
+  if (r?.state === "running" && r.deadline_at !== null && Date.parse(r.deadline_at) < Date.now()) {
+    const out: WorkspaceToolResult = { text: `failed: no result by the call's deadline; it may still run in the workspace (for a shell command: shell_status ${id})`, isError: true };
+    if ((await markCalls(db, [{ id, where: ["running"], set: { state: "failed", result: JSON.stringify({ ...out, infra: true, start: "relay" }), finished_at: iso() } }])).size) return { out };
+    // It settled meanwhile: the next poll reads its result.
+    return { running: false };
   }
   if (r?.state === "queued" && Date.now() - queuedAt >= QUEUED_LIMIT_MS) {
     const why = `no job took the call within ${Math.round(QUEUED_LIMIT_MS / 60_000)} min, so nothing serves the workspace now; the call did not run`;
@@ -317,11 +327,14 @@ export class WorkspaceRows {
    * re-attaches instead of running it again; any other such call is failed, since its outcome is unknown and its stored
    * arguments are cut. The workspace's seed fetch it left running is fetched again on its row (WorkspaceSession.adoptSeedFetch).
    * The caller passes only rows whose holder has exited (src/build/holder.ts mayTakeOver); a re-attached row is held by this process.
+   * A row handed back gets WAIT_LIMIT.ms more past its deadline (or now), for the session's status calls and kill, so the relay
+   * does not fail a call that is still being followed.
    */
   async takeOver(left: readonly WorkspaceCallRow[]): Promise<void> {
     for (const r of left) {
       if (this.#running.has(r.id)) continue;
-      if (r.n !== null && (await markCalls(this.db, [{ id: r.id, where: ["running"], set: { held_by: this.holder } }])).has(r.id)) this.#run(r.id, r.tool, parseArgs(r.args));
+      const deadline = new Date(Math.max(r.deadline_at ? Date.parse(r.deadline_at) || 0 : 0, Date.now()) + WAIT_LIMIT.ms).toISOString();
+      if (r.n !== null && (await markCalls(this.db, [{ id: r.id, where: ["running"], set: { held_by: this.holder, deadline_at: deadline } }])).has(r.id)) this.#run(r.id, r.tool, parseArgs(r.args));
       else if (r.n !== null) continue;
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
@@ -333,13 +346,17 @@ export class WorkspaceRows {
   /**
    * Claims with `claim` (in one transaction: a call claimed by a pass that then fails would stay running with nothing that runs
    * it) and starts the rows; `callOf` names the model call of a run. `siblingOf` says whether a model call is a read-only
-   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call).
+   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). The claim writes `deadlineAt` on the
+   * rows it claims: the call's wait limit (WAIT_LIMIT) and CALL_GRACE_MS, which the session moves on once the call's exec starts.
+   * Each row waits for the kill of an earlier run's shells within its own wait limit, so nothing here waits for an exec.
    */
-  async serve(claim: () => Promise<{ id: number; tool: string; args: string; runId: number | null }[]>, callOf: (runId: number) => number | undefined, siblingOf?: (callId: number) => boolean | Promise<boolean>): Promise<void> {
+  async serve(claim: (deadlineAt: string) => Promise<{ id: number; tool: string; args: string; runId: number | null }[]>, callOf: (runId: number) => number | undefined, siblingOf?: (callId: number) => boolean | Promise<boolean>): Promise<void> {
     const { db } = this;
+    const waitUntil = Date.now() + WAIT_LIMIT.ms;
+    const deadlineAt = new Date(waitUntil + CALL_GRACE_MS).toISOString();
     // Row writes only (the claim's compare-and-set and the rows' arguments): serving a tool call never waits for the writer lock.
     const parsed = await retryRows(db, () => atomically(db, 2, async () => {
-      const rows = (await claim()).filter((r) => !this.#running.has(r.id));
+      const rows = (await claim(deadlineAt)).filter((r) => !this.#running.has(r.id));
       // The session gets the whole arguments; the row keeps them cut to its record size.
       const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args) }));
       if (parsed.length) await markCalls(db, parsed.map((r) => ({ id: r.id, set: { args: JSON.stringify(capJson(r.parsed ?? {})) } })));
@@ -352,38 +369,60 @@ export class WorkspaceRows {
       const old = this.#runs.get(call);
       if (old === runId) continue;
       this.#runs.set(call, runId);
-      if (old !== undefined) {
-        const kill = this.#stopRun(old).catch(() => { /* the pod's own limits end them */ });
-        this.#stopping = this.#stopping ? Promise.all([this.#stopping, kill]).then(() => {}) : kill;
-      }
+      if (old !== undefined) this.#stopInBackground(old);
     }
-    if (this.#stopping) await this.#stopping;
+    const before = this.#stopping ?? undefined;
     for (const r of parsed) {
       const call = r.runId === null ? undefined : callOf(r.runId);
-      this.#run(r.id, r.tool, r.parsed, call !== undefined && siblingOf !== undefined && await siblingOf(call));
+      const sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      this.#run(r.id, r.tool, r.parsed, { waitUntil, before, sibling });
     }
+  }
+
+  /** Starts the kill of run `runId`'s shells (#stopRun) without waiting for it; the calls started after it wait for it (#stopping). */
+  #stopInBackground(runId: number): void {
+    const kill = this.#stopRun(runId).catch(() => { /* the pod's own limits end them */ });
+    const all: Promise<void> = this.#stopping ? Promise.all([this.#stopping, kill]).then(() => {}) : kill;
+    this.#stopping = all;
+    void all.finally(() => { if (this.#stopping === all) this.#stopping = null; });
   }
 
   /**
    * Model call `callId` has ended: refuses the calls of its last lease that nobody will run. Refusing needs no live lease,
    * since nothing runs. Calls running on the session finish and settle their rows. A call that failed (stopped at its limits,
    * its lease lost for good, withdrawn) has the shell commands of its last run killed: no session reads them, and their builds
-   * would hold cargo's locks against the next run. A call still queued or leased (a job restart) keeps them.
+   * would hold cargo's locks against the next run. A call still queued or leased (a job restart) keeps them. With `background`
+   * (a workspace tool host's pass, which must not wait for an exec) the kill is started and not waited for; calls served after it
+   * still wait for it, within their wait limit.
    */
-  async endCall(callId: number): Promise<void> {
+  async endCall(callId: number, o: { background?: boolean } = {}): Promise<void> {
     const { db } = this;
     this.#runs.delete(callId);
     const refused = await refuseQueuedCalls(db, this.workspaceId, callId, JSON.stringify(refusal("the model call is over")));
     for (const id of refused) await db.notify(REPLY_CHANNEL, String(id));
     const failed = await loadFailedRunOf(db, callId);
-    if (failed !== null) await this.#stopRun(failed);
+    if (failed === null) return;
+    if (o.background) this.#stopInBackground(failed);
+    else await this.#stopRun(failed);
   }
 
-  /** Runs one claimed row on the session and wakes the dashboard. A row the session left unsettled gets the result it returned. */
-  #run(id: number, tool: string, args: unknown, sibling = false): void {
+  /**
+   * Runs one claimed row on the session and wakes the dashboard. A row the session left unsettled gets the result it returned.
+   * `before`: the kill of an earlier run's shells, waited for until `waitUntil` (the call's wait limit, which the session's own
+   * waits share); past it the call is not run.
+   */
+  #run(id: number, tool: string, args: unknown, o: { waitUntil?: number; before?: Promise<void>; sibling?: boolean } = {}): void {
     this.#running.add(id);
-    void this.session.call(tool, args, id, ...(sibling ? [{ sibling: true }] as const : []))
-      .then(async (res) => { await this.#settle(id, "done", res); }, async (e: unknown) => {
+    const waitUntil = o.waitUntil ?? Date.now() + WAIT_LIMIT.ms;
+    let state: "done" | "failed" = "done";
+    void (async (): Promise<WorkspaceToolResult> => {
+      if (o.before && !await settlesBy(o.before, waitUntil)) {
+        state = "failed";
+        return { text: `not run: the shell commands of the model call's earlier run are still being stopped (it waited ${Math.round(WAIT_LIMIT.ms / 1000)} s); call it again`, isError: true };
+      }
+      return await this.session.call(tool, args, id, { waitUntil, ...(o.sibling && { sibling: true }) });
+    })()
+      .then(async (res) => { await this.#settle(id, state, res); }, async (e: unknown) => {
         await this.#settle(id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true, ...(isWorkspaceInfra(e) && { infra: true as const }) });
       })
       .then(async () => await this.db.notify(REPLY_CHANNEL, String(id)))
@@ -401,6 +440,16 @@ export class WorkspaceRows {
     if (!this.session.stopShells) return;
     const rows = await loadRunShells(this.db, this.workspaceId, runId);
     if (rows.length) await this.session.stopShells(rows);
+  }
+}
+
+/** Whether `p` settles before epoch ms `until`. */
+async function settlesBy(p: Promise<unknown>, until: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p.then(() => true, () => true), new Promise<boolean>((r) => { timer = setTimeout(() => r(false), Math.max(0, until - Date.now())); })]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -450,7 +499,7 @@ export class WorkspaceServer {
   }
 
   async serve(): Promise<void> {
-    await this.#rows.serve(async () => await claimQueuedCalls(this.db, this.workspaceId, this.callId, holderId()), () => this.callId, () => this.sibling);
+    await this.#rows.serve(async (deadlineAt) => await claimQueuedCalls(this.db, this.workspaceId, this.callId, holderId(), deadlineAt), () => this.callId, () => this.sibling);
   }
 
   /** The call has ended: stops listening and answers what is still queued (WorkspaceRows.endCall). */

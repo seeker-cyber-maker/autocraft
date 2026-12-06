@@ -8,6 +8,10 @@ import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import type { RunEnd, SessionInput, SessionReport, Task } from "../src/task/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { planPrompt } from "../src/task/kinds/plan.ts";
+import { implementPrompt } from "../src/task/kinds/implement.ts";
+import { recommendedImplement, withInstructions } from "../src/commands/apply.ts";
+import { COMMAND_TEXT_MAX } from "../src/commands/parsed.ts";
 import { DELTA_PATH } from "../src/task/review/prompts.ts";
 import type { Db } from "../src/db/index.ts";
 import { codeBody } from "../src/prompts/index.ts";
@@ -94,4 +98,79 @@ test("a maintainer's edit of a review scope and the repo's guidance reach the re
   assert.notEqual(ours.version, plain.version, "the turn's version follows the edit and the guidance");
   assert.equal(ours.system, plain.system, "the system prompt is item.session's, the same for every task");
   await db.close();
+});
+
+test("an issue review's recommendation is one decision: a close beside the implementation is dropped, a backlog beside it fails the try", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  // The session's JSON as written: its commands are text, read by reviewEnd.
+  const report = (commands: string) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: "Implement a smaller fix.", commands } })) as SessionReport;
+  const implement = reviewKind.end(issueTask, report("close as completed, then implement: (1) read the lease, (2) store the cut"));
+  assert.ok(implement.end === "outcome" && implement.outcome === "replied");
+  assert.deepEqual(implement.result?.recommendation?.commands, [{ word: "implement", thenMerge: false, instructions: "(1) read the lease, (2) store the cut" }], "a yes runs only the implementation, with its instructions");
+  const closed = reviewKind.end(issueTask, report("close as not planned"));
+  assert.ok(closed.end === "outcome" && closed.result?.recommendation?.commands.some((c) => c.word === "close"), "a close alone stays a close");
+  const mixed = reviewKind.end(issueTask, report("implement, backlog"));
+  assert.ok(mixed.end === "outcome" && mixed.outcome === "failed", "work beside a backlog is no single decision: the review runs again");
+});
+
+test("an issue review whose recommendation does not read fails the try instead of coming back as a question", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const report = (recommendation?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", ...(recommendation !== undefined && { recommendation }) })) as SessionReport;
+  const plain = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document" }));
+  assert.ok(plain.end === "outcome" && plain.outcome === "replied");
+  assert.deepEqual(plain.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
+  const thenMerge = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document, then merge" }));
+  assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "replied", "words after the colon are the instructions, however they read");
+  assert.deepEqual(thenMerge.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
+  const unread = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement it, maybe later" }));
+  assert.ok(unread.end === "outcome" && unread.outcome === "failed", "an implement the parser cannot read runs the review again");
+  assert.match(unread.end === "outcome" ? unread.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
+  assert.equal(unread.end === "outcome" && unread.outcome === "failed" ? unread.why : "", "an issue review gave no recommendation whose commands read: `implement it, maybe later`");
+  const noText = reviewKind.end(issueTask, report({ commands: "implement" }));
+  assert.ok(noText.end === "outcome" && noText.outcome === "failed", "a recommendation without text runs the review again");
+  assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
+  const none = reviewKind.end(issueTask, report());
+  assert.ok(none.end === "outcome" && none.outcome === "failed", "an issue review with no recommendation runs again");
+  // A pull request's full review without a recommendation still replies (it closes on the merge line).
+  const full = reviewKind.end({ ...task, scope: "full", trigger: {} }, report());
+  assert.ok(full.end === "outcome" && full.outcome === "replied");
+});
+
+test("an issue review's implement instructions longer than the display limits reach the plan and implement prompts whole", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const steps = Array.from({ length: 30 }, (_, i) => `(${i + 1}) in src/store/lease${i + 1}.ts read the lease row and store its cut in the new column`);
+  const long = `${steps.join(", ")}. Last of all, name the lease table in the operations guide.`;
+  assert.ok(long.length > 2000);
+  const words = `Implement the lease store. ${"Each step keeps the row it reads. ".repeat(25)}`;
+  assert.ok(words.length > 600);
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: words, commands: `implement: ${long}` } })) as SessionReport;
+  const end = reviewKind.end(issueTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const implement = end.result.recommendation?.commands.find((c) => c.word === "implement");
+  assert.equal(implement?.word === "implement" ? implement.instructions : undefined, long, "the instructions are not cut");
+
+  // The hand-off as src/commands/apply.ts makes it: the stored recommendation's implement gives the planned part.
+  const parts = withInstructions([], recommendedImplement(end.result.recommendation)?.instructions);
+  assert.equal(parts.filter((p) => p.state === "planned").length, 1, "the recommendation's implement gives one planned part");
+  const input = (kind: Task["kind"]): SessionInput => ({
+    task: { ...issueTask, id: 2, kind, scope: null }, item: { title: "Store the lease", body: "", comments: [] }, diff: null, ciLogs: [], instruction: "",
+    parts, ownerStatements: [], earlier: null, context: null,
+  });
+  for (const prompt of [planPrompt(input("plan")), implementPrompt(input("implement"))]) {
+    assert.ok(prompt.includes(long) && prompt.includes("name the lease table in the operations guide."), "the prompt holds the whole instructions");
+  }
+
+  const line = (end.result.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
+  assert.ok(line.endsWith("…"), "the posted review still shortens its recommendation");
+  assert.ok(!(end.result.reply ?? "").includes(words.trim()));
+});
+
+test("an issue review whose recommended commands are over the limit a command takes fails the try instead of passing on cut instructions", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const over = `implement: ${"Read the lease row and store its cut. ".repeat(200)}`;
+  assert.ok(over.length > COMMAND_TEXT_MAX);
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: "Implement it.", commands: over } })) as SessionReport;
+  const end = reviewKind.end(issueTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "failed");
+  assert.match(end.why, new RegExp(`longer than the ${COMMAND_TEXT_MAX} characters`));
 });

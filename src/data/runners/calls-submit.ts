@@ -71,9 +71,10 @@ export async function failLease(db: Db, lease: LiveLease, f: { error: string; sk
 /**
  * A run its helper stopped at a progress limit (Submit.limit): the call fails at once, with no retry of its own and no cool-off
  * strike, since neither the runner nor the call's text failed; `stop` (JSON {limit, lastText}) tells its caller to go on from the
- * workspace (src/task/session.ts). The attempt's run keeps the tokens and the failure text. False when the lease was not the one named.
+ * workspace (src/task/session.ts). The attempt's run keeps the tokens and the failure text, with `summary` when given. False when the lease
+ * was not the one named.
  */
-export async function stopLease(db: Db, lease: LiveLease, a: { error: string; stop: string; usage: Tokens | null; duration: number; output?: Uint8Array }, now: number): Promise<boolean> {
+export async function stopLease(db: Db, lease: LiveLease, a: { error: string; stop: string; usage: Tokens | null; duration: number; output?: Uint8Array; summary?: string }, now: number): Promise<boolean> {
   const q = queryDb(db);
   const ok = await callsWrite(db, leaseEnd(lease), async () => {
     const up = await q.run(q.k.updateTable("main.remote_calls").set({
@@ -83,7 +84,7 @@ export async function stopLease(db: Db, lease: LiveLease, a: { error: string; st
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
     await wakeJobs(db, [wakeKey.call(lease.id)]);
-    if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: "stopped at its limit", ...(a.output && { output: a.output }) }]);
+    if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: a.summary ?? "stopped at its limit", ...(a.output && { output: a.output }) }]);
     return true;
   });
   if (ok) dropQueueCache(db);

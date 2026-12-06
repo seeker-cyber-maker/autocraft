@@ -5,7 +5,7 @@
 // guard ran right before. Transports (querier, exec, git, merge command) stay
 // injected so tests fake them and assert the rows.
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
-import { auditIdentity, githubIdentity, identityFor, type WriteKind } from "./identity.ts";
+import { auditIdentity, githubIdentity, identityFor, ownLoginTest, type WriteKind } from "./identity.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
 export type AskKind = "fixup" | "conflict" | "cifix";
@@ -336,9 +336,9 @@ export class UnsettledError extends Error {}
 const onceKey = (...parts: unknown[]): string => createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 
 /** What tells two comments with the same text apart: what they answer (a decision, card, comment, command, action, call or repin), or the commit they are about: the `head` an ask is made at, the commit a push note reports (`to`). */
-const answered = (d: Details): unknown[] => ["decision", "card", "comment", "command", "action", "call", "repin", "head", "to"].map((k) => d[k] ?? null);
-/** Whether the details name by id what the comment answers: a comment with the same text and id is then the same one. */
-const answersOne = (d: Details): boolean => ["decision", "card", "comment", "action", "call", "repin"].some((k) => d[k] !== undefined && d[k] !== null);
+const answered = (d: Details): unknown[] => [...["decision", "card", "comment", "command", "action", "call", "repin", "head", "to"].map((k) => d[k] ?? null), ...(d.groom === undefined ? [] : [d.groom])];
+/** Whether the details name by id what the comment answers: a comment with the same text and id is then the same one. `groom`: the references a grooming comment names (src/groom/act.ts). */
+const answersOne = (d: Details): boolean => ["decision", "card", "comment", "action", "call", "repin", "groom"].some((k) => d[k] !== undefined && d[k] !== null);
 
 const earlier = new WeakMap<Db, Map<string, Promise<Awaited<ReturnType<typeof loadMadeBefore>>>>>();
 /** A resumed job's rows from before its run started: they cannot change while it runs, so every write of the run shares one read. */
@@ -487,6 +487,7 @@ const UNASSIGN = `mutation($id: ID!, $user: ID!) {
 }`;
 const TRANSFER_ISSUE = `mutation($id: ID!, $repo: ID!) { transferIssue(input: { issueId: $id, repositoryId: $repo }) { issue { url number } } }`;
 const CREATE_LABEL = `mutation($input: CreateLabelInput!) { createLabel(input: $input) { label { id } } }`;
+const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullRequestReview(input: { pullRequestReviewId: $id, message: $message }) { pullRequestReview { state } } }`;
 
 /** One aliased `addLabelsToLabelable` per item, with variables `i<k>` (node id) and `l<k>` (label ids). */
 export function addLabelsMutation(count: number): string {
@@ -552,6 +553,27 @@ export async function transferIssue(w: Writer, g: Grant, gTo: Grant, q: Querier,
     (x) => ({ url: x.transferIssue?.issue?.url ?? undefined }), undefined,
     { key: onceKey(to.repo), replay: (d) => ({ transferIssue: { issue: { url: typeof d.url === "string" ? d.url : "" } } }) });
   return r.transferIssue?.issue?.url ?? "";
+}
+
+/**
+ * Dismisses a review on a PR with a message (GraphQL dismissPullRequestReview), under a grant for that PR at `head`: a live read
+ * that finds the PR anywhere else refuses it, so a dismissal never lands on code its proof did not read. Made once per job and
+ * review (a review already dismissed is not dismissed again). Audited as `core-dismiss-review`.
+ */
+export async function ghDismissReview(w: Writer, g: Guarded<"dismiss-review">, q: Querier, live: Live, o: { repo: string; number: number; reviewId: string; head: string; message: string }, note: Note, details: Details = {}): Promise<{ state: string | null } | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (g.action.kind !== "dismiss-review") throw new Error(`a grant for ${g.action.kind} does not allow dismissing a review`);
+  if (g.head !== o.head) throw new Error(`the grant holds ${o.repo}#${o.number} at ${g.head.slice(0, 7)}, not ${o.head.slice(0, 7)}`);
+  const read = await live(o.repo, o.number);
+  if (!read || read.state !== "OPEN") return { refused: `${o.repo}#${o.number}: ${read ? `no longer open on GitHub (${read.state.toLowerCase()})` : "GitHub returned no such PR"}` };
+  if (read.head !== o.head) return { refused: `${o.repo}#${o.number}: the head moved from ${o.head.slice(0, 7)} to ${read.head.slice(0, 7)}` };
+  const message = posted(note, o.message);
+  q = await laneQuery(w, g, q);
+  const r = await recorded(w, idOf(w, g), "core-dismiss-review", refOf(o.repo, o.number), { ...details, review: o.reviewId, head: o.head, text: message },
+    () => q.query(DISMISS_REVIEW, { id: o.reviewId, message }) as Promise<{ dismissPullRequestReview?: { pullRequestReview?: { state?: string } | null } | null }>,
+    (x) => ({ state: x.dismissPullRequestReview?.pullRequestReview?.state ?? null }), undefined,
+    { key: onceKey(o.reviewId), replay: (d) => ({ dismissPullRequestReview: { pullRequestReview: { state: typeof d.state === "string" ? d.state : "DISMISSED" } } }) });
+  return { state: r.dismissPullRequestReview?.pullRequestReview?.state ?? null };
 }
 
 export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: string, repoId: string, label: { name: string; color: string; description: string }, retry: Retry = direct, details: Details = {}): Promise<void> {
@@ -648,6 +670,81 @@ export async function ghEditComment(w: Writer, g: CommentGrant, exec: Exec, acti
   const body = posted(note, text);
   return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body, comment: o.commentId },
     ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/issues/comments/${o.commentId}`, "-F", "body=@-"], body);
+}
+
+/** Replaces an issue's title and body (`gh issue edit`); `action` is the audit action of the caller's stage. */
+export async function ghEditIssue(w: Writer, g: Grant, exec: Exec, action: string, o: { repo: string; number: number; title: string; body: string }, note: Note, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo, o.number);
+  exec = await laneExec(w, g, exec);
+  const body = posted(note, o.body), title = scrub(o.title);
+  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, title, text: body },
+    ["issue", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
+}
+
+/** A PR description's text as compared: line ends as `\n`. */
+const lf = (s: string): string => s.replace(/\r\n?/g, "\n");
+
+/** Where `text` (whatever line ends it has) is in `body`, as far as the second place: none, one, or more than one. */
+function placesOf(body: string, text: string): { at: number; len: number }[] {
+  const re = new RegExp(lf(text).split("\n").map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(?:\\r\\n|\\r|\\n)"), "g");
+  const first = re.exec(body);
+  if (!first) return [];
+  const at = { at: first.index, len: first[0].length };
+  re.lastIndex = first.index + 1;
+  const second = re.exec(body);
+  return second ? [at, { at: second.index, len: second[0].length }] : [at];
+}
+
+/**
+ * The body after `edits`, spliced into the body as it is (its line ends and every text no edit touches stay): each edit's `old`
+ * found exactly once is replaced, its new text written with the body's line ends. An edit already made counts as made: its new
+ * text is there and its `old` is gone or inside it (a resend after the edit), or it deletes text that is no longer there. An
+ * edit that cannot be placed is left out and named in `skipped` (its number and why); the others are made.
+ */
+export function editedBody(body: string, edits: readonly { old: string; new: string }[]): { body: string; skipped: string[] } {
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const skipped: string[] = [];
+  let out = body;
+  for (const [i, e] of edits.entries()) {
+    const now = lf(e.new);
+    if (!e.old) { skipped.push(`edit ${i + 1}: it has no text to replace`); continue; }
+    const olds = placesOf(out, e.old);
+    if (now && placesOf(out, now).length && (!olds.length || now.includes(lf(e.old)))) continue;
+    if (olds.length === 1) { out = `${out.slice(0, olds[0]!.at)}${now.replace(/\n/g, eol)}${out.slice(olds[0]!.at + olds[0]!.len)}`; continue; }
+    if (!olds.length && !now) continue;
+    skipped.push(`edit ${i + 1}: its text is ${olds.length ? "in the description more than once" : "not in the description"}`);
+  }
+  return { body: out, skipped };
+}
+
+/**
+ * Edits the title and description of one of AutoCraft's own PRs (a fix's description-only parts, effect `pr-description`). The PR
+ * is read live first: one whose author is not AutoCraft's is refused. An edit whose text is not in the body once is left out
+ * (editedBody) and named in `left`; the other edits and the title are still made, and when none can be made the call is refused.
+ * The rest of the body, its note line and line ends included, stays as it is, and only the new texts are scrubbed; an edit
+ * already made is not made again, and with nothing left to change nothing is sent. Audited as `core-pr-description`.
+ */
+export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { repo: string; number: number; title?: string; edits: readonly { old: string; new: string }[] }, details: Details = {}): Promise<(ExecResult & { left?: string[] }) | { refused: string } | { unchanged: string }> {
+  covers(g, o.repo, o.number);
+  exec = await laneExec(w, g, exec);
+  const ref = refOf(o.repo, o.number);
+  const read = await exec("gh", ["api", `repos/${slugOf(o.repo)}/pulls/${o.number}`]);
+  if (read.code !== 0) return read;
+  let pr: { user?: { login?: string } | null; title?: string; body?: string | null };
+  try { pr = JSON.parse(read.stdout) as typeof pr; } catch { return { code: 1, stdout: "", stderr: `${ref}: GitHub's answer for the pull request is not JSON`, sent: false }; }
+  const author = pr.user?.login ?? null;
+  if (!(await ownLoginTest(w.db, o.repo))(author)) return { refused: `${ref}: its author ${author ?? "(unknown)"} is not AutoCraft, so its description is not edited` };
+  const body = pr.body ?? "";
+  const edited = editedBody(body, o.edits.map((e) => ({ old: e.old, new: scrub(e.new) })));
+  const title = o.title ? scrub(o.title) : undefined;
+  const patch: { title?: string; body?: string } = {
+    ...(title && title !== pr.title && { title }),
+    ...(edited.body !== body && { body: edited.body }),
+  };
+  if (!Object.keys(patch).length) return edited.skipped.length ? { refused: `${ref}: ${edited.skipped.join("; ")}` } : { unchanged: `${ref}: the description already says it` };
+  const sent = await viaGh(w, idOf(w, g), exec, "core-pr-description", ref, { ...details, ...patch, ...(edited.skipped.length && { skipped: edited.skipped }) },
+    ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/pulls/${o.number}`, "--input", "-"], JSON.stringify(patch));
+  return edited.skipped.length ? { ...sent, left: edited.skipped } : sent;
 }
 
 /** Opens a PR from the pipeline's own branch; `draft` opens it as a draft. */
@@ -927,10 +1024,30 @@ export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o
 /** Workflow run states GitHub gives a run that has not ended. */
 const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
 
+/** What a cancel of a run that had already completed gives: nothing was left to cancel. */
+const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
+
+/**
+ * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that completed between the read and the cancel
+ * (GitHub answers HTTP 409 "Cannot cancel a workflow run that is completed") counts as done, recorded with `completed: true` and no
+ * error; `completed` says so. Every other failure is recorded as failed.
+ */
+async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean }> {
+  const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
+    async () => {
+      const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
+      return x.code !== 0 && httpStatus(x) === 409 && /completed/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
+    },
+    (x) => (x === COMPLETED ? { completed: true } : {}),
+    (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
+    { key: onceKey("cancel", o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
+  return { r, completed: r === COMPLETED };
+}
+
 /**
  * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
  * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
- * uses no runner and is left alone.
+ * uses no runner and is left alone. A run that completed before its cancel counts as done and is not in `cancelled`.
  */
 export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
   covers(g, b.repo, undefined, { closeOwn: true });
@@ -949,9 +1066,9 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
   const open = (reply.workflow_runs ?? []).filter((x) => x.head_sha === o.head && RUN_OPEN.has(x.status ?? ""));
   const cancelled: number[] = [];
   for (const run of open) {
-    const c = await viaGh(w, identity, exec, "ci-cancel", `${o.repo}:${o.head.slice(0, 8)}`, { ...details, run: run.id, head: o.head },
-      ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${run.id}/cancel`], undefined, onceKey("cancel", run.id));
-    if (c.code !== 0) return { off: c };
+    const c = await cancelRun(w, identity, exec, { repo: o.repo, target: `${o.repo}:${o.head.slice(0, 8)}`, runId: run.id, head: o.head }, details);
+    if (c.completed) continue;
+    if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }
   return { cancelled };
@@ -960,7 +1077,8 @@ export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: 
 /**
  * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
  * cancelled, and each first-attempt run that ended cancelled is rerun in full, once (the rerun is attempt 2, which a later call
- * leaves alone). A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
+ * leaves alone). A run that completed before its cancel counts as done: it is not in `cancelled`, and it is rerun only if it
+ * ended cancelled. A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
  * maintainer's approval are left to the fork-run approval.
  */
 export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, details: Details = {}): Promise<{ runs: number; cancelled: number[]; rerun: number[]; waiting: number[] } | { off: ExecResult }> {
@@ -977,13 +1095,16 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
   if ("off" in before) return before;
   const first = before.filter((x) => x.attempt === 1);
   const cancelled: number[] = [], rerun: number[] = [], waiting: number[] = [];
+  let asked = false;
   for (const run of first.filter((x) => RUN_OPEN.has(x.status))) {
-    const r = await viaGh(w, identity, exec, "ci-cancel", refOf(g.repo, g.number), { ...details, run: run.id, head: g.head },
-      ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${run.id}/cancel`], undefined, onceKey("cancel", run.id));
-    if (r.code !== 0) return { off: r };
+    const c = await cancelRun(w, identity, exec, { repo: g.repo, target: refOf(g.repo, g.number), runId: run.id, head: g.head }, details);
+    asked = true;
+    if (c.completed) continue;
+    if (c.r.code !== 0) return { off: c.r };
     cancelled.push(run.id);
   }
-  const after = cancelled.length ? await read() : before;
+  // A run that completed before its cancel still reads as open in `before`: read again whenever a cancel was asked.
+  const after = asked ? await read() : before;
   if ("off" in after) return after;
   for (const run of after.filter((x) => x.attempt === 1 && (x.status === "completed" ? x.conclusion === "cancelled" : RUN_OPEN.has(x.status)))) {
     if (run.status !== "completed") { waiting.push(run.id); continue; }

@@ -1,14 +1,17 @@
 // A default branch head the train did not put there invalidates every car built on the old one: cancel the runs, close the
 // integration PRs and rebuild the whole train on the new head as one layered batch, started at once. `rebuildFrom` is that rebuild
-// from any car of the stack upward (land.ts uses it when a member left the queue).
-import { ACTIVE_BATCH } from "../../data/merge/types.ts";
+// from any car of the stack upward (pass.ts uses it when a member left the queue, and for the ejections of a red car).
+import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
+import { loadTask } from "../../data/task/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
+import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
+import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
@@ -64,7 +67,7 @@ export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string
       ctx.log(`merge ${ctx.repo}: the default branch could not be fetched: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass rebuilds`);
       return train;
     }
-    train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, reason, o);
+    train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, o);
   }
   await saveMainMark(ctx.db, ctx.repo, mark);
   return { ...train, main: mark };
@@ -79,15 +82,33 @@ export type RebuildOptions = {
   who?: { name: string; email: string };
   /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): the rebuilt cars carry `silentRebuilt`. */
   silent?: boolean;
+  /**
+   * The rebuild after a red car, or after a member left a car (pass.ts leftQueue, whether its CI started or not): the old cars'
+   * boundaries are not kept. Their PRs left in the queue and every other queued PR in no car are packed as waiting PRs
+   * (order.ts orderLayers as on a quiet close: layers of the car size within the runs left),
+   * and every rebuilt car names the first old car as its parent, so the ejections made from it are settled by the rebuilt cars.
+   */
+  pack?: boolean;
+  /**
+   * The PRs of the stack's car `from` that go on top of the rebuilt cars as one car of their own, built last in the same layered
+   * batch with car `from` as its parent (failure.ts moveRed), with the fields `car` carries over. They are no PRs of the rebuilt cars,
+   * need not be queued, and send no `left-car` (one for car `from` cancels its triage), unless a repin below holds them out.
+   */
+  onTop?: { members: CarMember[]; car: CarCarry };
 };
 
+/** What a car built on top by a rebuild carries over from the red car it moved (RebuildOptions.onTop). */
+export type CarCarry = Pick<NewCar, "moved" | "fixAt" | "fixTask" | "culpritCall" | "ciReruns" | "ciRerunAt" | "summary">;
+
 /**
- * Ends the stack's cars from index `from` up (their integration PRs closed with `reason`, which cancels their runs, and the rows
+ * Ends the stack's cars from index `from` up (their integration PRs closed with `why.text`, which cancels their runs, and the rows
  * superseded) and rebuilds their PRs that are still queued at the same head on `base`, one layer per old car, as one layered batch
  * whose CI starts at once. A PR in `o.drop`, or no longer queued at its car head, leaves (`left-car`); a PR that conflicts onto its
- * new base with no resolution there asks for one (`needs-resolution`). Returns the train after.
+ * new base with no resolution there asks for one (`needs-resolution`). `why.cause` is stored on the superseded cars (the Overview
+ * page counts rebuilds by it). Returns the train after.
  */
-export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base: string, reason: string, o: RebuildOptions = {}): Promise<Train> {
+export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base: string, why: { text: string; cause: RebuildReason }, o: RebuildOptions = {}): Promise<Train> {
+  const reason = why.text;
   const stack = stackOf(train);
   const old = stack.slice(from);
   const kept = stack.slice(0, from);
@@ -103,18 +124,48 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       ctx.log(`  ${c.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
     }
   }
-  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400) }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH })));
 
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w]));
-  const layers: { parent: Car; members: CarMember[] }[] = [];
-  for (const c of old) {
+  const layers: { parent: Car; members: CarMember[]; carry?: CarCarry }[] = [];
+  const onTop = new Set(o.onTop?.members.map((m) => m.number) ?? []);
+  // A PR leaves its car. A moved car's running triage was asked for the red car it moved from, which `left-car` of this car does not
+  // name: the triage ends with that car, so no session runs on for a car that is gone.
+  const leave = async (m: CarMember, c: Car, why: string): Promise<void> => {
+    await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: why });
+    const task = c.moved && c.fixTask !== null ? await loadTask(ctx.db, c.fixTask) : null;
+    const asked = task?.trigger.carFix?.car;
+    if (task && (task.state === "queued" || task.state === "running") && task.item.number === m.number && task.headAtStart === m.head && asked !== undefined && asked !== c.id) {
+      await ctx.emit({ kind: "car-fix-ended", item: { repo, number: m.number }, head: m.head, car: asked, reason: `its car left the train: ${why}` });
+    }
+  };
+  for (const [i, c] of old.entries()) {
     const members: CarMember[] = [];
     for (const m of c.members) {
+      if (i === 0 && onTop.has(m.number)) continue;
       if (!o.drop?.has(m.number) && queued.get(m.number)?.head === m.head) { members.push(m); continue; }
-      await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: o.drop?.has(m.number) ? reason : "it left the merge queue" });
+      await leave(m, c, o.drop?.has(m.number) ? reason : "it left the merge queue");
     }
     if (members.length) layers.push({ parent: c, members });
   }
+  if (o.pack) {
+    const inCar = new Set(kept.flatMap((c) => c.members.map((m) => m.number)));
+    const rest = new Set(layers.flatMap((l) => l.members.map((m) => m.number)));
+    const oldNumbers = new Set(old.flatMap((c) => c.members.map((m) => m.number)));
+    const fresh = ctx.queue.filter((w) => !ctx.gone?.has(`${w.item.number}@${w.head}`)
+      && (rest.has(w.item.number) || (!inCar.has(w.item.number) && !oldNumbers.has(w.item.number) && !o.drop?.has(w.item.number))));
+    const running = kept.filter((c) => c.prAt !== null).length;
+    // The car on top (onTop) runs too: it takes one of the free slots, so the cars started never exceed the runs allowed.
+    const free = ctx.params.runs - running - (o.onTop?.members.length ? 1 : 0);
+    const packed = fresh.length && (free >= 1 || !o.onTop?.members.length) ? orderLayers(fresh, { on: "quiet", layer: ctx.params.layer, freeSlots: free }) : [];
+    const inPack = new Set(packed.flat().map((w) => w.item.number));
+    for (const l of layers) {
+      for (const m of l.members) if (!inPack.has(m.number)) await leave(m, l.parent, "the rebuild's cars had no room for it; it waits for the next car");
+    }
+    layers.length = 0;
+    for (const l of packed) layers.push({ parent: old[0]!, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
+  }
+  if (o.onTop?.members.length) layers.push({ parent: old[0]!, members: o.onTop.members, carry: o.onTop.car });
   if (!layers.length) return { ...train, cars: [...kept, ...others] };
 
   const build = o.build ?? buildCar;
@@ -126,6 +177,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const root = kept.length ? kept[0]!.root : base;
   const repin = o.build ? undefined : repinHook(await repinEnvFor(ctx, root, who));
   const cars: NewCar[] = [];
+  const heldTips = new Set<string>();
   let tip = base;
   for (const [i, l] of layers.entries()) {
     const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, ...(repin ? { repin } : {}) });
@@ -134,13 +186,19 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     // waits in the queue for the next one.
     for (const x of built.later) await ctx.emit({ kind: "left-car", item: { repo, number: x.number }, car: l.parent.id, reason: x.why });
     if (!built.merged.length) continue;
+    // A risky PR packed alone names why; a one-for-one rebuild of a car of one keeps its parent's reason.
+    const same = !o.pack && built.merged.length === 1 && l.parent.members.length === 1 && l.parent.members[0]!.number === built.merged[0]!.number;
+    // (the parent's reason stands only when the PR is not in the queue to ask: one in the queue and no longer risky has none)
+    const inQueue = same && ctx.queue.some((x) => x.item.number === built.merged[0]!.number && x.head === built.merged[0]!.head);
+    const alone = aloneOf(ctx.queue, built.merged) ?? (same && !inQueue ? l.parent.alone : null);
     cars.push({
-      repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent ? { silentRebuilt: true } : {}),
+      repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent ? { silentRebuilt: true } : {}), ...l.carry,
       ...(built.held ? { summary: built.held } : {}),
-      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged),
+      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged), alone,
     });
     tip = built.tip;
     if (built.held) {
+      heldTips.add(built.tip);
       // The layers above would be built on a tip the repin replaces: their PRs wait for the next car.
       for (const up of layers.slice(i + 1)) for (const m of up.members) await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: up.parent.id, reason: REPIN_BELOW });
       break;
@@ -149,8 +207,12 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const opened = await openBurst(ctx.db, cars, at, `train:${repo}:${at}`);
   const live = [...kept, ...opened].map((c) => c.id);
   for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
-  const heldTips = new Set(cars.filter((c) => c.summary).map((c) => c.tip));
-  const all = [...kept, ...await startCars(ctx, opened.filter((c) => !heldTips.has(c.tip))), ...opened.filter((c) => heldTips.has(c.tip))];
+  // A car with a member out of the merge queue cannot start (a car's start needs every member queued at its head): the moved car
+  // whose running triage took its last PR out (failure.ts moveRed). It stays `checking`, with the summary it carries, and the
+  // pass's start step (startPending) starts it once the PR is back.
+  const notQueued = (c: Car): boolean => c.members.some((m) => queued.get(m.number)?.head !== m.head);
+  const waits = (c: Car): boolean => heldTips.has(c.tip) || notQueued(c);
+  const all = [...kept, ...await startCars(ctx, opened.filter((c) => !waits(c))), ...opened.filter(waits)];
   for (const [i, c] of all.entries()) {
     if (i < kept.length) continue;
     for (const m of c.members) {
@@ -161,15 +223,18 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   return { ...train, cars: [...all, ...others] };
 }
 
-/** Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary. */
+/**
+ * Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary. The
+ * summary a car carries (RebuildOptions.onTop) stays when it starts.
+ */
 async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
   const out: Car[] = [];
   for (const c of cars) {
     const at = ctx.now.toISOString();
     const r = await ctx.ci.start(c);
     if (r.ok) {
-      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
-      out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null });
+      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: c.summary }, onlyIf: ACTIVE_BATCH }]);
+      out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
     } else {
       const summary = `CI not started: ${r.error}`.slice(0, 400);
       ctx.log(`  ${c.branch}: ${summary}`);

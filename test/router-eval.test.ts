@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readingRuns, routeMessage, type ReadContext, type ReadDeps, type ReadText } from "../src/commands/read.ts";
+import { classifyText } from "../src/commands/classify.ts";
 import { planRisk, type RunPlan } from "../src/commands/plan.ts";
 import { loadCases, loadRecording, replay, report, runCase, score, type CaseResult } from "../scripts/router-eval.ts";
 
@@ -99,4 +100,15 @@ test("drops alone answer the open question with the rest of its recommendation, 
   const drop: RunPlan = { kind: "skills", skills: [{ skill: "drop", parts: [3] }], weight: null, answersQuestion: true };
   assert.equal(planRisk(drop, { text: "Fix all four, then merge.", merges: true }), "high");
   assert.equal(planRisk(drop, { text: "Fix all four.", merges: false }), "medium");
+});
+
+test("on a plan question, every message the exact match cannot read changes the plan with its words, and no reader is asked", async () => {
+  const silent: ReadDeps = { choose: async () => { throw new Error("asked Jev"); }, translate: async () => { throw new Error("asked Haiku"); }, score: async () => { throw new Error("asked Jev"); } };
+  const cases = loadCases().filter((c) => c.item.planQuestion && classifyText(c.message, { slug: "autocraftbot", repo: "photocraft" }).kind === "ambiguous");
+  assert.ok(cases.length >= 2);
+  for (const c of cases) {
+    const { got } = await runCase(c, silent);
+    assert.deepEqual(got.kind === "skills" && got.skills!.map((s) => [s.skill, s.instructions]), [["plan", c.message]], c.id);
+    assert.equal(score(c, got, "exact").outcome, "correct", c.id);
+  }
 });

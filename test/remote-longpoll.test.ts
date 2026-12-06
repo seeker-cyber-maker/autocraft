@@ -58,6 +58,19 @@ describe("long-polling claims", async () => {
     bundle: { promptId: "review.opus", promptVersion: "t", tier: "top", effort: "high", timeoutSeconds: 600, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} },
   });
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const idleAt = async (login: string) => (await db.prepare("SELECT idle_claim_at FROM remote_helpers WHERE token_id = ?").get(tokens[login]!.id) as { idle_claim_at: number | null } | undefined)?.idle_claim_at;
+  /**
+   * Starts a claim and returns once the server holds it: its first try found nothing and recorded its helper idle. A loaded
+   * run gets there late. Returns early when the claim is answered first, which its caller then sees.
+   */
+  const heldClaim = async (login: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) => {
+    await db.prepare("UPDATE remote_helpers SET idle_claim_at = NULL WHERE token_id = ?").run(tokens[login]!.id);
+    const reply = claim(login, extra, signal);
+    let answered = false;
+    void reply.then(() => (answered = true), () => (answered = true));
+    for (const end = Date.now() + 20_000; !answered && !(await idleAt(login)); await sleep(20)) assert.ok(Date.now() < end, `${login}'s claim was not held within 20 s`);
+    return { reply };
+  };
   const state = async (id: number) => (await db.prepare("SELECT state FROM remote_calls WHERE id = ?").get(id) as { state: string }).state;
 
   test("a held claim takes a call queued by another process within a second; a repeat of its request id gets the same lease", async (t) => {
@@ -93,10 +106,11 @@ describe("long-polling claims", async () => {
     const r = claim("bob", { wait: 2 });
     await sleep(100);
     await db.prepare("UPDATE remote_helpers SET idle_claim_at = NULL WHERE token_id = ?").run(tokens.bob!.id);
-    const { reply, held } = await r;
+    const { reply, held, ms } = await r;
     assert.equal(reply.lease, null);
     assert.equal(reply.retryAfter, 0.2);
-    assert.ok(held >= 350 && held < 4000, `held ${held} ms of a 400 ms hold (a hold without the requested wait would run 5 s)`);
+    // The hold ends 400 ms after the claim arrived; its first try and idle record, before the hold starts, come out of that.
+    assert.ok(ms >= 400 && ms < 5000 && held > 0 && held < 4000, `answered after ${ms} ms, held ${held} ms of a 400 ms hold (a hold without the requested wait would run 5 s)`);
     assert.ok((await db.prepare("SELECT idle_claim_at FROM remote_helpers WHERE token_id = ?").get(tokens.bob!.id) as { idle_claim_at: number | null }).idle_claim_at !== null);
   });
 
@@ -110,8 +124,7 @@ describe("long-polling claims", async () => {
 
   test("a held claim whose client left takes nothing; the next claim with the same request id gets the call", async () => {
     const ac = new AbortController();
-    const gone = claim("bob", { requestId: "longpoll-gone-0001" }, ac.signal).catch(() => null);
-    await sleep(200);
+    const gone = (await heldClaim("bob", { requestId: "longpoll-gone-0001" }, ac.signal)).reply.catch(() => null);
     ac.abort();
     await gone;
     await sleep(100);
@@ -124,8 +137,7 @@ describe("long-polling claims", async () => {
 
   test("a runner's max calls at once and a cool-off end a held claim with their reason", async () => {
     await setRunnerMaxCalls(db, "carol", tokens.carol!.id, 1);
-    const full = claim("carol");
-    await sleep(200);
+    const { reply: full } = await heldClaim("carol");
     // The runner leases a call meanwhile (another of its slots): queued and leased in one transaction, so the held claim never sees it queued.
     await other.write(async () => {
     const id = await enqueue();
@@ -136,8 +148,7 @@ describe("long-polling claims", async () => {
     assert.match(a.reply.reason ?? "", /its Max calls at once/);
     assert.ok(a.ms < 4000, `answered after ${a.ms} ms of a 5 s hold`);
 
-    const cooled = claim("dave");
-    await sleep(200);
+    const { reply: cooled } = await heldClaim("dave");
     await other.prepare("INSERT INTO remote_runner_cooloffs (token_id, login, until, reason) VALUES (?, 'dave', ?, 'testing cool-off')").run(tokens.dave!.id, Date.now() + 60_000);
     const b = await cooled;
     assert.equal(b.reply.reason, "testing cool-off");
@@ -145,8 +156,7 @@ describe("long-polling claims", async () => {
   });
 
   test("a held claim whose credential is removed meanwhile leases nothing", async () => {
-    const r = claim("frank");
-    await sleep(200);
+    const { reply: r } = await heldClaim("frank");
     await other.prepare("DELETE FROM mcp_tokens WHERE id = ?").run(tokens.frank!.id);
     const id = await enqueue();
     const { reply } = await r;
@@ -176,8 +186,7 @@ describe("long-polling claims", async () => {
   });
 
   test("shutting down answers held claims with a short retry, not a reset", async () => {
-    const r = claim("erin");
-    await sleep(200);
+    const { reply: r } = await heldClaim("erin");
     const t = Date.now();
     closed = true;
     await s.close();

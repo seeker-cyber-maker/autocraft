@@ -5,7 +5,7 @@
 // the merge's push goes is chosen before the gate (`pushTarget`): a branch that cannot take it from AutoCraft records why
 // (src/data/landing), and the PR goes on through a merge batch.
 import type { Db } from "../../db/index.ts";
-import { addGateRecord } from "../../data/task/index.ts";
+import { addGateRecord, pinMergedDefault } from "../../data/task/index.ts";
 import { recordRefusal, type RefusalWhy } from "../../data/landing/index.ts";
 import { loadItems, loadRepos, refKey } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
@@ -18,12 +18,18 @@ import { ownerOf } from "../../owners.ts";
 import { deniedPush, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
-import { superseded } from "../session.ts";
+import { HarnessFault, superseded } from "../session.ts";
+import { StoppedError } from "../../agents/call.ts";
+import { ParkedError } from "../../runner/park.ts";
+import { TAKEOVER_BEHIND_COMMITS } from "../takeover-text.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
 export type MergeSide = { git: Git; head: string; defaultBranch: string; defaultHead: string };
-/** Fetches the two sides of the merge for a task: the PR at the task's head and the default branch as GitHub has it now. */
-export type MergeSource = (db: Db, task: Task) => Promise<MergeSide>;
+/**
+ * Fetches the two sides of the merge for a task: the PR at the task's head and the default branch as GitHub has it now, or the
+ * commit `pin` when given and the branch still holds it (`defaultHeadOf`).
+ */
+export type MergeSource = (db: Db, task: Task, pin?: string) => Promise<MergeSide>;
 /** The harness merge of the default branch into the head: nothing to merge, a clean tree, or a tree with conflict markers. */
 export type Merge =
   | { state: "up-to-date" }
@@ -36,6 +42,8 @@ export type MergeDeps = {
   gate?: GateDeps;
   recordGate?: (db: Db, runId: number, record: GateRecord) => Promise<void>;
   source?: MergeSource;
+  /** Records the default-branch head an open run merged (TaskRun.mergedDefault); `pinMergedDefault` when absent. */
+  pinDefault?: (db: Db, runId: number, sha: string) => Promise<void>;
   /** The author and committer of a merge commit AutoCraft pushes. */
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
   /** What the mirror and the identity say of the PR's branch (`branchOf`). */
@@ -111,7 +119,19 @@ function forkRefusal(g: Parameters<typeof deniedPush>[0], b: BranchOf): { why: R
 
 const short = (sha: string): string => sha.slice(0, 8);
 
-export const mergeSource: MergeSource = async (db, task) => {
+/**
+ * The default-branch head to merge: the pinned commit while the branch's tip, as GitHub has it now, still holds it, else the tip.
+ * A pin a force-push took off the branch gives way to the tip, so a commit removed from the branch is never merged. The branch's
+ * fetch brings every commit the tip holds, so a pin it holds needs no fetch of its own; a failed fetch of the branch throws
+ * (it is no sign that the pin is gone).
+ */
+export async function defaultHeadOf(g: Pick<Git, "fetchBase" | "git">, org: string, repo: string, branch: string, pin?: string): Promise<string> {
+  const tip = await g.fetchBase(org, repo, branch);
+  if (pin && (await g.git(["merge-base", "--is-ancestor", pin, tip])).code === 0) return pin;
+  return tip;
+}
+
+export const mergeSource: MergeSource = async (db, task, pin) => {
   const { repo } = task.item;
   const head = task.headAtStart;
   if (!head) throw new Error(`task ${task.id} (${task.kind}) has no head to merge into`);
@@ -122,7 +142,7 @@ export const mergeSource: MergeSource = async (db, task) => {
   try {
     await g.init();
     if (!await g.fetchCommit(org, repo, head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
-    return { git: g, head, defaultBranch: branch, defaultHead: await g.fetchBase(org, repo, branch) };
+    return { git: g, head, defaultBranch: branch, defaultHead: await defaultHeadOf(g, org, repo, branch, pin) };
   } catch (e) {
     if (e instanceof InfraError) throw e;
     throw new InfraError("github", (e as Error).message, { cause: e });
@@ -193,8 +213,13 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
   return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }
 
-/** A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as AutoCraft's own. */
+/**
+ * A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as
+ * AutoCraft's own. A park (the gate waits for a build task), a stop of the job or the task, and AutoCraft's own fault are no end of
+ * the try: they go on to the task step, as a session run's do (src/task/session.ts runTask), so a parked run goes on when woken.
+ */
 export function harnessError(e: unknown): RunEnd {
+  if (e instanceof ParkedError || e instanceof StoppedError || e instanceof HarnessFault) throw e;
   const layer = infraLayerOf(e);
   if (layer) return { end: "infra", layer, error: (e as Error).message };
   return ownFailed(`the harness failed: ${(e as Error).message}`);
@@ -210,19 +235,42 @@ export const updateKind: KindModule = {
   run: (db, task, run, deps) => runUpdate(db, task, run, { gate: deps.gate }),
 };
 
+/** How many commits of the default branch the head lacks. */
+async function behindBy(side: MergeSide): Promise<number> {
+  return Number((await side.git.must(["rev-list", "--count", `${side.head}..${side.defaultHead}`])).trim());
+}
+
 /**
  * The harness merge of the default branch: a clean merge is pushed through the gate; a branch that already holds the default
- * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`; a branch that cannot
+ * branch head has nothing to do; a conflict ends it with nothing to do, naming the files (TaskResult.unclean), and next() starts
+ * `conflict` on that whatever GitHub's mergeability says; a branch that cannot
  * take the merge from AutoCraft (`pushTarget`) takes nothing, and the PR goes on through a merge batch. No model runs.
+ *
+ * The update a review takeover starts first (TaskTrigger.takeover) merges only a branch at least TAKEOVER_BEHIND_COMMITS behind
+ * the default branch, so the takeover's session works on a current tree; a conflict ends it with nothing to do, and the conflict
+ * takes its own course in next().
+ *
+ * An open run merges the same default-branch head on every execution: the first one records it on the run (TaskRun.mergedDefault)
+ * and later ones fetch that commit again, so a run woken from a park makes the same merge and the gate finds the build task it
+ * parked on. A recorded head the branch no longer holds (a force-push took it off) gives way to the branch's tip, which is recorded instead.
  */
 export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDeps = {}): Promise<RunEnd> {
   try {
-    const side = await (deps.source ?? mergeSource)(db, task);
+    const side = await (deps.source ?? mergeSource)(db, task, run.mergedDefault);
+    if (side.defaultHead !== run.mergedDefault) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
     const m = await mergeDefault(side);
     if (m.state === "up-to-date") return upToDate(side);
+    if (task.trigger.takeover) {
+      const behind = await behindBy(side);
+      if (behind < TAKEOVER_BEHIND_COMMITS) return { end: "outcome", outcome: "nothing-to-do", result: { summary: `The branch is ${behind} commits behind ${side.defaultBranch}, fewer than ${TAKEOVER_BEHIND_COMMITS}: the review takeover works on it as it is.` } };
+      if (m.state === "conflict") return { end: "outcome", outcome: "nothing-to-do", result: { summary: `${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly (conflicts in ${m.files.join(", ")}): the review takeover works on the branch as it is.` } };
+    }
     const target = await pushTarget(db, task, side, m.tree, deps.branch);
     if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, deps.now ?? (() => new Date().toISOString()));
-    if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);
+    if (m.state === "conflict") {
+      const summary = `${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}. A conflict fix merges it.`;
+      return { end: "outcome", outcome: "nothing-to-do", result: { summary, unclean: { base: side.defaultHead, files: m.files } } };
+    }
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {
     return harnessError(e);

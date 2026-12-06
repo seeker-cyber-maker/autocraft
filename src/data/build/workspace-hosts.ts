@@ -68,13 +68,14 @@ export async function loadHostWork(db: Db, holder: string): Promise<ServeLease[]
 /**
  * Starts the queued calls of the workspace that belong to any leased model call's run, while `holder` holds its serve lease: one
  * `UPDATE ... RETURNING`, oldest first. The arguments returned are the stored ones in full, as claimQueuedCalls returns them.
+ * `deadlineAt`: the claimed rows' deadline until their exec starts (null: none).
  */
-export async function claimHostedCalls(db: Db, workspaceId: number, holder: string): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
+export async function claimHostedCalls(db: Db, workspaceId: number, holder: string, deadlineAt: string | null = null): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
   // A row write: the claim locks the workspace row for share, so a takeover of the serve lease (which updates that row) waits for
   // it, and a claim after a takeover sees the new holder and takes nothing.
   const lease = q.k.selectFrom("main.workspaces").select((eb) => eb.lit(1).as("one")).where("id", "=", workspaceId).where("served_by", "=", holder);
-  const rows = await atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
+  const rows = await atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder, deadline_at: deadlineAt })
     .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "in", leasedRuns(db))
     .where((eb) => eb.exists(db.dialect === "postgres" ? lease.forShare() : lease))
     .returning(["id", "tool", "args", "run_id"])));

@@ -29,6 +29,13 @@ export type TaskStep = {
   bare?: boolean;
   /** A Postgres server runs beside the step; only build pods provide one, so the container runtime refuses it. */
   postgres?: boolean;
+  /** A test runner that sets its concurrency from the pod's CPU request (Node test scripts), so build pods size it from its CPU-seconds. */
+  cpuFromRequest?: boolean;
+  /**
+   * Consecutive offline steps with the same key run at the same time in build pods, and the next step starts when all of them
+   * have ended; a runtime without pods runs them in order.
+   */
+  parallel?: string;
 };
 
 export type StepResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; oomKilled?: boolean };
@@ -42,6 +49,8 @@ export type ClaimedTask = {
   requires: Requires;
   plan: TaskStep[];
   sourceUrl: string;
+  /** The largest tree the source may unpack to: the repo's source size limit (setting `source_max_mib`); absent from an older coordinator. */
+  sourceMaxBytes?: number;
   /** Every repo owner the server knows, by repo name: a worker has no database to look up the task's repo or the repos its CI gate reads. */
   owners?: Record<string, string>;
   /** The instance's gate workflow and extra checkouts (ext-checkouts.ts); absent: no gate. */

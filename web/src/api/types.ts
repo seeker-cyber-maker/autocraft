@@ -89,12 +89,15 @@ export interface Progress {
   mainCi: MainCiSummary;
 }
 
-/** CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; none = no checks. */
-export type MainCiState = "green" | "red" | "optional" | "running" | "none";
+/**
+ * CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; superseded = the run ended
+ * untested because a newer commit became the tip; none = no checks.
+ */
+export type MainCiState = "green" | "red" | "optional" | "running" | "superseded" | "none";
 export type MainCiSummary = Record<MainCiState, number>;
 export interface MainCiRepo {
   repo: RepoName;
-  /** What the branch counts as: red also while the newest head's checks run after a red head. */
+  /** What the branch counts as: red also while the newest head's checks run, or its run was superseded, after a red head. */
   state: MainCiState;
   /** The newest head's own state. */
   headState: MainCiState;
@@ -113,7 +116,7 @@ export interface MainCiRepo {
   /** What AutoCraft is doing about the red head ("rerunning failed jobs", "asked an operator", "needs a fix", ...); null when nothing. */
   autocraft: string | null;
 }
-/** GET /api/main-ci: red first, then optional, running, none, green; each group by name. */
+/** GET /api/main-ci: red first, then optional, running, superseded, none, green; each group by name. */
 export interface MainCi {
   summary: MainCiSummary;
   repos: MainCiRepo[];
@@ -276,6 +279,10 @@ export interface AccessEntry {
   note: string | null;
   /** active sessions */
   sessions: number;
+  /** An operator's limit for the login's live agent workspaces; null: the instance setting. */
+  agentWorkspaces: number | null;
+  /** An operator's limit for the login's agent build pods at once; null: the instance setting. */
+  agentBuilds: number | null;
 }
 
 export interface SessionInfo {
@@ -412,6 +419,8 @@ export interface AccessOverview {
   entries: AccessEntry[];
   sessions: SessionInfo[];
   tokens: AccessToken[];
+  /** The instance settings a login without an operator's limit gets: agent_workspaces_per_login and agent_build_slots_per_login. */
+  agentDefaults: { workspaces: number; builds: number };
 }
 
 export interface AuditEntry {
@@ -894,7 +903,7 @@ export type AgentRunTranscript = {
 export type TranscriptEntry = {
   at: string | null;         // arrival of the event on the Task Runner
   kind: "system" | "user" | "text" | "thinking" | "tool" | "result" | "final" | "event";
-  name?: string;             // tool: the tool's name
+  name?: string;             // tool: the tool's name; user: the sender of a message steered into the running call
   text: string;              // capped; `truncated` counts the characters left out
   truncated?: number;
   isError?: boolean;
@@ -1082,7 +1091,7 @@ export type KubeSettings = {
   capacity: "cluster" | "fixed";
   /** CPU and memory per node that capacity leaves free for others. */
   nodeReserveCpu: string; nodeReserveMemory: string;
-  /** The priority class of every build pod; null: the cluster's default. */
+  /** An operator's priority class for every build pod; null: each pod's own class (src/build/pods.ts buildPriorityClass). */
   priorityClassName: string | null;
   /** Size and storage class of the task's volume. */
   storage: string; storageClass: string;
@@ -1090,6 +1099,10 @@ export type KubeSettings = {
   deadlineSec: number;
   /** Longest one step may run, below its own limit. */
   maxStepSec: number;
+  /** The wall time a test step's CPU request is sized for, from its measured CPU-seconds (src/build/pods.ts testStepCpu); never enforced. */
+  testTargetSec: number;
+  /** The most cores a test step requests (at least cpuRequest still applies). */
+  testCpuMax: number;
   runtimeClassName: string | null;
   arch: "x86_64" | "aarch64";
   /** Workspace pods: how many run at once in the environment, and each one's resources and volume size. */
@@ -1128,10 +1141,13 @@ export type TaskStep = {
   artifacts?: string[];                 // globs under /out to return
   bare?: boolean;                       // run without the /target and /cache mounts
   postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
+  cpuFromRequest?: boolean;             // a test runner that sets its concurrency from the CPU request (Node test scripts): sized from its CPU-seconds (src/build/pods.ts stepCpuOf)
+  parallel?: string;                    // consecutive offline steps with one key run at the same time in build pods (the next step waits for all); other runtimes run them in order
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
 /** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
-export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; oomKilled?: boolean };
+/** `jobs`: the cargo job count a build pod's step ran with when AutoCraft set it from the step's CPU request. */
+export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; jobs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
   id: number; jobId: number | null; step: string;   // pipeline step that created it
@@ -1429,6 +1445,20 @@ export type WorkspaceSummary = {
   canSee: boolean;
 };
 export type WorkspacePage = { workspaces: WorkspaceSummary[]; next: string | null };
+
+/**
+ * The agent build share (GET /api/agent-builds, operators and maintainers): build pods of agent workspaces run within `total`
+ * slots over all users and `perLogin` per user; the rest wait in a line that takes users in turn. `workspace` and `call` (the
+ * command's number in its workspace) are null for other users' builds unless the reader is an operator.
+ */
+export type AgentBuildQueue = {
+  slots: { inUse: number; total: number; free: number; perLogin: number };
+  logins: { login: string; workspaces: { state: string; count: number }[]; running: number; waiting: number }[];
+  running: { login: string; workspace: number | null; call: number | null; since: string }[];
+  line: { place: number; login: string; workspace: number | null; call: number | null; since: string }[];
+  /** The reader's own caps: build pods at once and live agent workspaces, and whether each is an operator's limit for the reader. */
+  limits: { builds: number; workspaces: number; buildsOverride: boolean; workspacesOverride: boolean };
+};
 
 export type WorkspaceSession = {
   id: number;

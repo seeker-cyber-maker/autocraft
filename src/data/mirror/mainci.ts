@@ -96,6 +96,23 @@ export async function loadMainHeadTimes(db: Db, repo: string): Promise<{ head_sh
   return await q.all(q.k.selectFrom("main.main_ci as m").select(["m.head_sha", "m.first_seen_at", "m.committed_at"]).where("m.repo", "=", repo).orderBy("m.first_seen_at"));
 }
 
+/**
+ * The newest head of `head`'s repo before it (in derive's order: commit time, else first seen, then first seen) whose checks
+ * ended or once had a result: the last commit before `head` that CI actually tested. Null when none is kept.
+ */
+export async function loadTestedMainHeadBefore(db: Db, head: Pick<MainHeadRow, "repo" | "head_sha" | "committed_at" | "first_seen_at">): Promise<MainHeadRow | null> {
+  const q = queryDb(db);
+  const key = head.committed_at ?? head.first_seen_at;
+  const rows = await q.all(q.k.selectFrom("main.main_ci as m").select(kx.cols("main_ci", "m")).where("m.repo", "=", head.repo).where("m.head_sha", "!=", head.head_sha)
+    .where((eb) => eb.or([eb("m.state", "in", SETTLED), eb("m.settled_state", "is not", null)]))
+    .where((eb) => eb.or([
+      eb(eb.fn.coalesce("m.committed_at", "m.first_seen_at"), "<", key),
+      eb.and([eb(eb.fn.coalesce("m.committed_at", "m.first_seen_at"), "=", key), eb("m.first_seen_at", "<", head.first_seen_at)]),
+    ]))
+    .orderBy((eb) => eb.fn.coalesce("m.committed_at", "m.first_seen_at"), "desc").orderBy("m.first_seen_at", "desc").limit(1), { label: "mirror.loadTestedMainHeadBefore" });
+  return rows[0] ?? null;
+}
+
 /** Heads keyed "repo@sha" (missing ones have no entry). */
 export async function loadMainCiAt(db: Db, pairs: { repo: string; sha: string }[]): Promise<Map<string, MainHeadRow>> {
   const out = new Map<string, MainHeadRow>();

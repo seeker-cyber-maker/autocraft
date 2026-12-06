@@ -70,13 +70,12 @@ const tailsOf = (f: CiFailure): string => f.checks.flatMap((c) => c.steps.map((s
 
 /**
  * The PRs the failure's locations trace to in red car `car` (no model): a blamed line in exactly one member's commits, or a located
- * file only one member changed. None when the car has one member, when the trace names none or all of them, or more than
- * MAX_SUSPECTS: a trace that broad is no trace.
+ * file only one member changed. None when the trace names none, all of the members of a car of several, or more than MAX_SUSPECTS:
+ * a trace that broad is no trace. The one PR of a car of one is named when a location traces to it.
  */
 export async function traceCulprits(git: BatchGit, car: Car, failure: CiFailure): Promise<Culprit[]> {
-  if (car.members.length < 2) return [];
   const found = await suspects(git, { base_sha: car.base, commit_sha: car.tip }, car.members.map((m) => ({ number: m.number, head_oid: m.head })), failureLocations(tailsOf(failure), MAX_LOCATIONS));
-  if (!found.size || found.size >= car.members.length || found.size > MAX_SUSPECTS) return [];
+  if (!found.size || (car.members.length > 1 && found.size >= car.members.length) || found.size > MAX_SUSPECTS) return [];
   return car.members.filter((m) => found.has(m.number)).map((m) => ({ number: m.number, head: m.head, car: car.id, source: "trace" as const, reason: found.get(m.number)! }));
 }
 

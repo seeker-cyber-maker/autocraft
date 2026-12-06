@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { ciPass } from "../src/autoci/index.ts";
-import { finalOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
+import { finalOutput, liveOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
 import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
 import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
 import { parseChecks } from "../src/github/pr-checks.ts";
@@ -139,4 +139,52 @@ test("a failed run's check text holds the failed step's end first, then the othe
   assert.ok(text.includes("earlier lines left out"));
   assert.ok(text.indexOf("### test") < text.indexOf("### build"));
   assert.equal((text.match(/^```/gm) ?? []).length % 2, 0);
+});
+
+test("the live check names the step the log is on, before the build pod records its stage's results", () => {
+  const plan = ["fetch deps", "build", "test"].map((name) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60 }));
+  const t = { state: "running", plan, results: [{ step: "fetch deps", exitCode: 0, durationMs: 1000, timedOut: false }] } as unknown as Parameters<typeof liveOutput>[0];
+  const out = liveOutput(t, "ok 12 - suite", "test");
+  assert.equal(out.title, "Running test");
+  assert.match(out.summary, /done: build/);
+});
+
+test("a parallel run's verdict follows a step that failed on its own, and every failed step is named, annotated and kept in the log", () => {
+  const plan = ["check", "test"].map((name): TaskStep => ({ name, cmd: ["true"], network: "none", timeoutSec: 60, parallel: "ci" }));
+  const results: TaskResult[] = [{ step: "check", exitCode: null, durationMs: 60_000, timedOut: true }, { step: "test", exitCode: 1, durationMs: 1000, timedOut: false }];
+  const tail = "src/a.ts(1,1): error TS1: broken";
+  const logs = [{ step: "check", text: `src/b.ts(2,2): error TS2: also broken\n${"slow\n".repeat(LOG_TEXT_MAX / 4)}src/c.ts(3,3): error TS3: last` }, { step: "test", text: tail }];
+  const out = finalOutput({ state: "failed", summary: null, plan, results }, tail, 0, logs);
+  assert.equal(out.conclusion, "failure", "a known failure is a verdict on the code, whatever the earlier step's timeout says");
+  assert.ok(out.title.indexOf("test failed") === 0 && out.title.includes("check timed out"), out.title);
+  assert.deepEqual(out.annotations?.map((a) => a.path).includes("src/c.ts"), true, "the other failed step is annotated too");
+  assert.ok(out.text!.indexOf("### test") < out.text!.indexOf("### check") && out.text!.includes("error TS3"), "both failed steps' logs are shown, the verdict's first");
+});
+
+test("the steps of a parallel run show together, each with its own time, and all run while the log is on one of them", () => {
+  const plan: TaskStep[] = [
+    { name: "fetch deps", cmd: ["true"], network: "fetch", timeoutSec: 60 },
+    ...["check", "test", "test:pg:ci"].map((name): TaskStep => ({ name, cmd: ["true"], network: "none", timeoutSec: 60, parallel: "ci" })),
+  ];
+  const ok = (step: string, durationMs: number): TaskResult => ({ step, exitCode: 0, durationMs, timedOut: false });
+  const results = [ok("fetch deps", 11_000), ok("check", 33_000), { ...ok("test", 132_000), exitCode: 1 }, ok("test:pg:ci", 180_000)];
+  const report = (of: TaskResult[]) => finalOutput({ state: "failed", summary: null, plan, results: of }, "not ok 1");
+  const out = report(results);
+  const lines = out.summary.split("\n");
+  const group = lines.findIndex((l) => /^- .*same time/.test(l));
+  assert.ok(group > lines.findIndex((l) => l.startsWith("- fetch deps")), "the run is one item after the step before it");
+  for (const step of ["check", "test", "test:pg:ci"]) {
+    const at = lines.findIndex((l) => l.trimStart().startsWith(`- ${step}:`));
+    assert.ok(at > group && /^\s+- /.test(lines[at]!), `${step} is under the run`);
+    const longer = report(results.map((r) => (r.step === step ? { ...r, durationMs: r.durationMs * 2 } : r))).summary.split("\n");
+    assert.deepEqual(longer.flatMap((l, i) => (l === lines[i] ? [] : [i])), [at], `${step}'s line, and only it, follows its time`);
+  }
+  assert.equal(out.title, "test failed");
+
+  const live = liveOutput({ state: "running", plan, results: results.slice(0, 1) } as unknown as Parameters<typeof liveOutput>[0], "ok 3 - suite", "test");
+  for (const step of ["check", "test", "test:pg:ci"]) {
+    assert.ok(live.summary.includes(`running: ${step}`), `${step} runs`);
+    assert.ok(live.title.includes(step));
+  }
+  assert.ok(!/done: (check|test)/.test(live.summary), "no step of the run is done before its result");
 });

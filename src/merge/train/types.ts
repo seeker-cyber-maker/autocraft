@@ -61,7 +61,19 @@ export type Waiting = {
    * live review read lets a reviewer's own later instruction overrule their changes-requested review. Absent: none.
    */
   instructed?: Instructions;
+  /**
+   * Why the PR is risky (src/merge/train/risk.ts): it rides in a car of its own on top of the train (order.ts), so a failure of it
+   * holds back no other PR. Absent or empty: not risky. A red-main PR gets none: it rides alone at the bottom anyway.
+   */
+  alone?: AloneWhy[];
 };
+
+/**
+ * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
+ * `ci-red`: its own CI is red at the head; `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
+ * branch AutoCraft cannot update; `review`: the newest code review at the head left changed files unread, or the newest stored review at the head has doubts it did not settle. `text`: one public-safe line.
+ */
+export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "ci-stale" | "fork" | "review"; text: string };
 
 // ---- cars -----------------------------------------------------------------------
 
@@ -127,8 +139,15 @@ export type Car = {
   fixTask: number | null;
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
+  /**
+   * The PRs of red car `parentId` moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that
+   * car's triage, culprit call, reruns and first failed job. A moved car is never moved again.
+   */
+  moved: boolean;
   /** One public-safe line: why it waits, ended or failed. */
   summary: string | null;
+  /** Why it rides alone: its only member was risky when it was packed (risk.ts aloneText); null: not so. */
+  alone: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -162,6 +181,17 @@ export type NewCar = {
   carFixes?: number[];
   buildState?: Car["buildState"];
   summary?: string | null;
+  /** Car.alone. */
+  alone?: string | null;
+  /** Car.moved, with the diagnosis it carries over from the red car it moved. */
+  moved?: boolean;
+  fixAt?: string | null;
+  fixTask?: number | null;
+  culpritCall?: number | null;
+  ciReruns?: number;
+  ciRerunAt?: string | null;
+  firstFailedAt?: string | null;
+  failedJob?: string | null;
 };
 
 // ---- parameters and metrics -----------------------------------------------------
@@ -210,7 +240,7 @@ export type Params = {
  * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin";
+export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 
 /** A car in flight as the close rule sees it. */
@@ -278,7 +308,21 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
  * of a PR, so a car that did not fail waits and is never ejected or split for it.
  */
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[] };
+/**
+ * In a repo whose CI AutoCraft runs, its AutoCraft CI run at a car's tip while the run's final check is not on GitHub: `running`
+ * since it started (or restarted), or `ended` at `since` with its end not written yet. A failed check of it on GitHub may be the one
+ * this run replaces.
+ */
+export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
+
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; ownCi?: OwnCi };
+
+/**
+ * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
+ * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first failure), `used` (no rerun can start:
+ * nothing can be rerun, the refusal is final, or it went on past that bound; the car is handled as one whose rerun was used).
+ */
+export type RerunStart = "started" | "again" | "used";
 
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
@@ -291,10 +335,10 @@ export interface CarCi {
   read(car: Car): Promise<CarCiReading>;
   /** The failing tests and locations of the car's tip (stored in pr_head_failures); `unread` while a log is not read yet. */
   failing(car: Car): Promise<FailingTest[] | "unread">;
-  /** Reruns the failed jobs of the runs; whether GitHub took it. */
-  rerunFailed(car: Car, runIds: readonly number[]): Promise<boolean>;
-  /** Cancels the car's runs still going. */
-  cancel(car: Car): Promise<void>;
+  /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
+  rerunFailed(car: Car, runIds: readonly number[]): Promise<RerunStart>;
+  /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
+  cancel(car: Car): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */
   close(car: Car, reason: string): Promise<void>;
   /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
@@ -392,6 +436,8 @@ export type PassCtx = {
   params: Params;
   /** The repo's queue, rank order. */
   queue: readonly Waiting[];
+  /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
+  gone?: ReadonlySet<string>;
   now: Date;
   /** Applies an item event and resolves once it is written. */
   emit: (e: MergeEvent) => Promise<void>;

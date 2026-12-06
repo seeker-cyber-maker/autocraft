@@ -354,6 +354,8 @@ export type AskOptions = {
   onFailed?: (error: string, spent: boolean) => void;
   /** User-local mode, for a prompt with a sandbox: the call works in this workspace instead of a checkout (WorkspaceAsk). */
   workspace?: WorkspaceAsk;
+  /** User-local mode, a discord.* call: repos its data comes from beyond its items (src/remote/calls.ts NewCall.dataRepos). */
+  dataRepos?: string[];
 };
 
 /**
@@ -553,7 +555,7 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
     const sent = stdin === parts.stdin ? stdin : stripMarks(stdin);
     const callId = pod ? await queueInPod(pod, sent, after, lean) : await enqueueCall(db, {
       promptId: id, promptVersion: version, tier, effort: p.effort, askedModel: model, items, level, maxAttempts: p.limits.attempts, ...(after !== null && { parentId: after }), ...(reference && { referenceRepo: basename(opts.reference!) }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
-      ...(opts.fallbackLogin !== undefined && { fallbackLogin: opts.fallbackLogin }),
+      ...(opts.fallbackLogin !== undefined && { fallbackLogin: opts.fallbackLogin }), ...(opts.dataRepos !== undefined && { dataRepos: opts.dataRepos }),
       bundle: {
         promptId: id, promptVersion: version, tier, effort: p.effort, timeoutSeconds, maxTurns: sandboxed ? (lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns) : null,
         stdin: sent, system: parts.system, mounts, mcpServers: servers, keepSession: persist, ...(after !== null && { resume: { parentCallId: after } }),

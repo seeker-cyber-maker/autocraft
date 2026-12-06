@@ -1,5 +1,5 @@
-// Jobs share worker processes (src/runner/pool.ts), so module state a job's code changes is shared by every job of its worker.
-// This scan lists the module-level mutable state reachable from the worker's entry: `let`/`var` bindings, `const` object and
+// Jobs share worker processes (src/runner/pool.ts) and job worker processes (src/jobworker/main.ts), so module state a job's code
+// changes is shared by every job of its process. This scan lists the module-level mutable state reachable from their entries: `let`/`var` bindings, `const` object and
 // array literals and class instances (`new X(...)`); constants in UPPER_CASE or typed Readonly* are left out. Each must be in ALLOWED with why sharing it is safe, or
 // move into the job's scope (src/runner/job-scope.ts `scoped`).
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { dirname, relative, resolve } from "node:path";
 import { test } from "node:test";
 
 const ROOT = resolve(import.meta.dirname, "..");
-const ENTRY = "src/runner/worker-main.ts";
+const ENTRIES = ["src/runner/worker-main.ts", "src/jobworker/main.ts"];
 
 /** Read-through memos and TTL caches keyed by their input: any job may use another's answer, as a later read would. */
 const CACHE = "cache keyed by its input";
@@ -39,7 +39,16 @@ const ALLOWED: Record<string, string> = {
   "agents/runs.ts:endWakers": KEYED,
   "autoci/index.ts:failures": KEYED,
   "build/launcher.ts:pendingPods": KEYED,
+  "build/workspace-build.ts:helperBuilds": CACHE,
+  "build/workspace-build.ts:lanes": KEYED,
+  "build/workspace-build.ts:quotaHeld": KEYED,
+  "build/workspace-build.ts:runningPods": KEYED,
   "build/workspace-cpu.ts:workspaceCpu": KEYED,
+  "build/workspace-move.ts:moveTiming": TEST,
+  "build/workspace-move.ts:moves": KEYED,
+  "build/workspace-move.ts:started": KEYED,
+  "build/workspace-move.ts:failedAt": KEYED,
+  "build/workspace-move.ts:warmStatuses": CACHE,
   "build/workspace-fetch.ts:seedFetches": KEYED,
   "build/workspace-host.ts:modes": CACHE,
   "build/workspace-relay.ts:sessions": KEYED,
@@ -74,6 +83,8 @@ const ALLOWED: Record<string, string> = {
   "data/prompts/active.ts:cache": CACHE,
   "data/prompts/active.ts:served": CACHE,
   "data/runners/calls-shared.ts:queueCaches": CACHE,
+  "data/sched/estimates.ts:cache": CACHE,
+  "data/sched/estimates.ts:oddsCache": CACHE,
   "data/runners/calls-shared.ts:parsedCalls": CACHE,
   "data/runners/runner-snapshot.ts:lastSignature": CACHE,
   "data/runners/snapshot-cache.ts:caches": CACHE,
@@ -137,6 +148,7 @@ const ALLOWED: Record<string, string> = {
   "item/facts.ts:diffUnread": KEYED,
   "item/facts.ts:knownBuildCache": CACHE,
   "item/facts.ts:testedCache": CACHE,
+  "item/facts.ts:reviewIdReads": PROCESS,
   "item/step-stats.ts:origins": KEYED,
   "item/step-stats.ts:counts": PROCESS,
   "loop-sections.ts:lastTurn": PROCESS,
@@ -150,14 +162,16 @@ const ALLOWED: Record<string, string> = {
   "mainci/emit.ts:unreadSince": KEYED,
   "mainci/no-new.ts:headReads": CACHE,
   "memory/statements.ts:collectedAt": KEYED,
+  "merge/changes-requested.ts:reviewIdsClient": SETUP,
   "merge/adapter.ts:passing": PROCESS,
   "merge/day-limit.ts:held": PROCESS,
   "merge/day-limit.ts:turn": PROCESS,
-  "merge/train/ci.ts:requiredMemo": CACHE,
+  "merge/required-checks.ts:memo": CACHE,
   "merge/train/pass.ts:singleTried": PROCESS,
   "merge/train/pass.ts:placeTold": PROCESS,
   "merge/train/pass.ts:dryTold": PROCESS,
   "merge/train/repin.ts:repinEnvs": KEYED,
+  "merge/train/risk.ts:staleMemo": CACHE,
   "mirror.ts:pollSeen": PROCESS,
   "mirror.ts:syncFailures": PROCESS,
   "owners.ts:cache": CACHE,
@@ -182,6 +196,8 @@ const ALLOWED: Record<string, string> = {
   "remote/permission.ts:inflight": CACHE,
   "remote/started.ts:startedCache": CACHE,
   "remote/view.ts:takerCache": CACHE,
+  "sched/score-read.ts:envUnits": CACHE,
+  "sched/score-read.ts:runnerUnits": CACHE,
   "runner/autopilot.ts:warned": PROCESS,
   "runner/core-health.ts:version": CACHE,
   "runner/core-pass-faults.ts:kindOf": CACHE,
@@ -213,6 +229,8 @@ const ALLOWED: Record<string, string> = {
   "agents/runs.ts:ends": PROCESS,
   "autoci/index.ts:commands": TABLE,
   "build/worker-update.ts:sshAdmin": TABLE,
+  "build/workspace-pods.ts:buildReseeds": KEYED,
+  "build/workspace-pods.ts:podSecurity": TABLE,
   "build/workspace-tool-specs.ts:id": TABLE,
   "commands/read.ts:routerJevBodies": TABLE,
   "data/control/settings.ts:pass": ALS,
@@ -245,6 +263,7 @@ const ALLOWED: Record<string, string> = {
   "sandbox/workspace.ts:commands": TABLE,
   "task/gate.ts:gateDeps": TABLE,
   "task/kinds/autorepin.ts:repinDeps": TABLE,
+  "task/takeover.ts:takeoverDeps": TABLE,
   "task/kinds/ci-fix.ts:ciFixKind": TABLE,
   "task/kinds/conflict.ts:conflictKind": TABLE,
   "task/kinds/do.ts:doKind": TABLE,
@@ -256,6 +275,7 @@ const ALLOWED: Record<string, string> = {
   "task/review/classify.ts:modelBlockingJudge": TABLE,
   "task/review/context.ts:reviewContextDeps": TABLE,
   "task/review/lint.ts:reviewLintDeps": TABLE,
+  "task/review/steer.ts:steerReviewDeps": TABLE,
   "task/session.ts:inputDeps": TABLE,
   "task/session.ts:sessionDeps": TABLE,
   "task/workspace.ts:workspaceDeps": TABLE,
@@ -264,10 +284,10 @@ const ALLOWED: Record<string, string> = {
   "worker/node.ts:out": SCRIPT,
 };
 
-/** The src files reachable from `entry` by static and literal dynamic imports (type-only imports left out). */
-function reachable(entry: string): Set<string> {
+/** The src files reachable from `entries` by static and literal dynamic imports (type-only imports left out). */
+function reachable(entries: readonly string[]): Set<string> {
   const seen = new Set<string>();
-  const queue = [resolve(ROOT, entry)];
+  const queue = entries.map((e) => resolve(ROOT, e));
   while (queue.length) {
     const f = queue.pop()!;
     if (seen.has(f) || !existsSync(f)) continue;
@@ -306,7 +326,7 @@ function declared(rest: string): string[] {
 /** `file:name` of each module-level mutable binding of the reachable files. */
 function mutableGlobals(): string[] {
   const out: string[] = [];
-  for (const f of [...reachable(ENTRY)].sort()) {
+  for (const f of [...reachable(ENTRIES)].sort()) {
     const rel = relative(resolve(ROOT, "src"), f);
     for (const line of readFileSync(f, "utf8").split("\n")) {
       const v = /^(?:export )?(?:let|var) (.*)$/.exec(line);

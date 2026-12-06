@@ -9,6 +9,7 @@ import type { Db } from "../db/index.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { TASK_PROMPT_IDS } from "../prompts/tasks.ts";
 import { scoped } from "../runner/job-scope.ts";
+import { weightTier } from "../remote/level.ts";
 
 /** Set by the job process: which job and step the calls belong to, and whether a cancel was asked. */
 export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean> };
@@ -53,7 +54,7 @@ const PROMPT_STEP: Record<string, { step: string; stage: number }> = {
   "discord.result.haiku": { step: "discord-result", stage: 3 },
   "command.read": { step: "command-read", stage: 3 }, "interactive.command-read": { step: "command-read", stage: 3 }, "command.read.jev": { step: "command-read", stage: 3 },
   "lint.reference.jev": TASK_STEP, "lint.reference.haiku": TASK_STEP,
-  "item.session": TASK_STEP, "task.push-check": TASK_STEP, "interactive.ask": TASK_STEP,
+  "item.session": TASK_STEP, "task.push-check": TASK_STEP, "interactive.ask": TASK_STEP, "takeover.classify": TASK_STEP, "takeover.proof": TASK_STEP,
   // Queued by a merge pass with no job (it outlives the pass): the item core's effects step.
   "merge.culprit": { step: "effects", stage: 6 },
   ...Object.fromEntries(TASK_PROMPT_IDS.map((id) => [id, TASK_STEP])),
@@ -101,8 +102,9 @@ export const LEVEL_AGING_MS = 30 * 60_000;
 export const agedLevel = (level: number, sinceMs: number, nowMs: number): number => level + Math.min(4, Math.floor(Math.max(0, nowMs - sinceMs) / LEVEL_AGING_MS));
 
 /**
- * Calls in claim order: class, then fewest running calls of the call's repo (one repo cannot take every slot), then the item's
- * priority level raised by the time waited (P0 first), then fewest running calls of its step, then oldest. `clsOf` gives the
+ * Calls in claim order: class, then the item's weight tier (urgent, then high, then the rest; an urgent item is never passed by
+ * a default one from a quieter repo), then fewest running calls of the call's repo (one repo cannot take every slot), then the
+ * item's priority level raised by the time waited (P0 first), then fewest running calls of its step, then oldest. `clsOf` gives the
  * class a call ranks with (the user-local queue raises gating and long-waiting small calls, src/remote/claim-class.ts).
  * Sorts `rows` in place.
  */
@@ -121,7 +123,7 @@ export async function runningCounts(db: Db, nowMs: number): Promise<RunningCount
 /** queueOrder with its counts already read. */
 export function sortQueue<T extends Waiter>(rows: T[], { repoN, stepN }: RunningCounts, nowMs: number, clsOf: (r: T) => number = (r) => r.cls): T[] {
   const cls = new Map(rows.map((r) => [r, clsOf(r)]));
-  return rows.sort((x, y) => cls.get(y)! - cls.get(x)! || (repoN.get(x.repo ?? "") ?? 0) - (repoN.get(y.repo ?? "") ?? 0) || agedLevel(y.level, y.since, nowMs) - agedLevel(x.level, x.since, nowMs) || (stepN.get(x.step) ?? 0) - (stepN.get(y.step) ?? 0) || x.since - y.since || x.id - y.id);
+  return rows.sort((x, y) => cls.get(y)! - cls.get(x)! || weightTier(y.level) - weightTier(x.level) || (repoN.get(x.repo ?? "") ?? 0) - (repoN.get(y.repo ?? "") ?? 0) || agedLevel(y.level, y.since, nowMs) - agedLevel(x.level, x.since, nowMs) || (stepN.get(x.step) ?? 0) - (stepN.get(y.step) ?? 0) || x.since - y.since || x.id - y.id);
 }
 
 /**

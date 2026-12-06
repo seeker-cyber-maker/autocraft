@@ -148,3 +148,10 @@ export async function reportKubeEnv(db: Db, r: { id: string; caps: unknown; slot
     } : {}),
   })).where("id", "=", r.id));
 }
+
+/** Stores the workspace pool size the launcher derived from cluster capacity (null: the `workspaceSlots` setting); writes only a change. 1 statement. */
+export async function reportWorkspaceSlots(db: Db, id: string, slots: number | null): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("build_envs").set({ reported_workspace_slots: slots })
+    .where("id", "=", id).where((eb) => slots === null ? eb("reported_workspace_slots", "is not", null) : eb.or([eb("reported_workspace_slots", "is", null), eb("reported_workspace_slots", "!=", slots)])));
+}
