@@ -12,6 +12,7 @@ import { OFF, stageOfStep } from "../stages/registry.ts";
 import { byOfJob } from "../github/guard.ts";
 import { stepDeadlineMin } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
+import type { ClaimRules } from "../data/jobs/index.ts";
 
 /** `cliOnly`: set from the command line only; the dashboard's run-step form does not offer it and refuses it. */
 type Base = { name: string; label: string; help?: string; required?: boolean; cliOnly?: boolean };
@@ -60,6 +61,25 @@ export const perItemLane = (params: Params | string | null | undefined): boolean
   const lane = laneOf(params);
   return lane === APPROVED_LANE || lane === ITEM_LANE;
 };
+
+/** The `number` param of a job (a security finding), or null. */
+export function numberOfParams(params: string): number | null {
+  try { const n = (JSON.parse(params) as { number?: unknown }).number; return typeof n === "number" ? n : null; } catch { return null; }
+}
+
+/** The `task` param of a core task job (src/runner/core-schedule.ts), or null. */
+export function taskOfParams(params: string): number | null {
+  try { const n = (JSON.parse(params) as { task?: unknown }).task; return typeof n === "number" ? n : null; } catch { return null; }
+}
+
+/**
+ * What the claim of queued job `job` checks beside its row (claimJob): its step, repo, item, task and lane, the step's repo cap
+ * (`cap`, the setting step_parallel: Infinity for none), the steps of its exclusive group, and its log file `logPath`.
+ */
+export function claimRulesOf(job: { step: string; repo: string | null; params: string }, step: StepDef, steps: ReadonlyMap<string, StepDef>, cap: number, logPath: string): ClaimRules {
+  const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
+  return { step: step.name, repo: job.repo, number: numberOfParams(job.params), task: taskOfParams(job.params), lane: laneOf(job.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath };
+}
 
 export type StepContext = {
   db: Db;
@@ -240,7 +260,7 @@ export const STEPS: StepDef[] = [
   {
     name: "main-ci",
     title: "Read CI on the default branches",
-    description: "Reads the head commit and the checks of the default branch of every synced repo from GitHub in one query, and stores the state of each: green, red, optional failing, running or no CI. Writes nothing to GitHub.",
+    description: "Reads the head commit and the checks of the default branch of every synced repo from GitHub in one query, and stores the state of each: green, red, optional failing, running, superseded or no CI. Writes nothing to GitHub.",
     stage: runStage("main-ci"),
     requires: "operator",
     params: [{ name: "repo", label: "Repo", kind: "repo", help: "every synced repo when empty" }],
@@ -479,6 +499,26 @@ export const STEPS: StepDef[] = [
       return line;
     },
   },
+  {
+    name: "groom",
+    title: "Groom AutoCraft's own issues",
+    description: "Finds the open issues AutoCraft filed itself that a pull request merged into the default branch names, or (on the daily sweep) a commit on the default branch refers to, and has Sonnet check with a checkout of the default branch whether everything the issue asks for is done. Done closes the issue as completed with a comment naming the change; partly comments what is still missing, once per new reference; not done writes nothing. Never touches issues people opened.",
+    stage: runStage("groom"),
+    requires: "operator",
+    models: ["sonnet"],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "sweep", label: "Sweep", kind: "enum", options: ["no", "yes"], default: "no", help: "also read the issues' timelines for commits on the default branch (the daily sweep)" },
+    ],
+    run: async (ctx) => {
+      const { runGroom } = await import("../groom/index.ts");
+      const r = await runGroom(ctx.db, { repo: String(ctx.params.repo), sweep: ctx.params.sweep === "yes", by: byOfJob(ctx.job.requestedBy), onHandled: ctx.handled, stopping: ctx.stopping }, ctx.log);
+      if (r.note) throw new Error(r.note);
+      ctx.usageRun(r.runId);
+      ctx.acted(r.newRefs + r.closed + r.commented + (r.swept ? 1 : 0));
+      return `${r.issues} own open issues, ${r.candidates} with references (${r.newRefs} new); ${r.checked} checked: ${r.done} done, ${r.partly} partly, ${r.notDone} not done, ${r.noAnswer} without an answer, ${r.waiting} waiting; ${r.closed} closed, ${r.commented} commented${r.failed ? `, ${r.failed} writes failed` : ""}`;
+    },
+  },
   // The item core (core v2). Each step does nothing while the core_v2 setting is off; src/runner/core-schedule.ts queues them.
   {
     name: "item",
@@ -543,7 +583,7 @@ export const STEPS: StepDef[] = [
   {
     name: "effects",
     title: "Send item writes and run merge passes",
-    description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items.",
+    description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. A job stops starting writes and merge passes at half its deadline and leaves the rest to the next one.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,
@@ -551,7 +591,7 @@ export const STEPS: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { effectsStep } = await import("./core-steps.ts");
-      const r = await effectsStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const r = await effectsStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
       return r.note ?? `${r.did} writes and merge events`;
     },
@@ -559,7 +599,7 @@ export const STEPS: StepDef[] = [
   {
     name: "sweep",
     title: "Sweep the item core",
-    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. A sweep that a runner restart interrupted goes on where it stopped. Calls no model and writes nothing to GitHub.",
+    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. A sweep that uses its time slice stops after the item it is on, and the next sweep goes on where it stopped; so does one that a runner restart interrupted. Calls no model and writes nothing to GitHub.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,
@@ -567,9 +607,25 @@ export const STEPS: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { sweepStep } = await import("./core-steps.ts");
-      const r = await sweepStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const r = await sweepStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
       return r.note ?? `${r.did} items corrected`;
+    },
+  },
+  {
+    name: "estimates",
+    title: "Measure resource estimates",
+    description: "Every hour measures what each stage of a task needed over the last 7 days (workspace seeding and session time, model call time, gate build time with its CPU and memory, GitHub writes per task) per repo and task kind, and replaces the resource estimates the scheduler reads. Calls no model and writes nothing to GitHub.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { refreshEstimates } = await import("../sched/estimates.ts");
+      const n = await refreshEstimates(ctx.db);
+      ctx.acted(n);
+      return `${n} estimate rows`;
     },
   },
 ];

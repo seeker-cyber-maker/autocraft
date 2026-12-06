@@ -1,8 +1,8 @@
 // The work on the items a thread (or a command reply) follows, posted where the command was answered (src/discord/threads.ts).
 //
-// What is posted: for each followed item, its status line whenever it changes (the item's label and state line from view(), the
-// same words as its GitHub status comment: "Working: Reviewing the PR (on mira's Task Runner); ends when the run finishes.",
-// "Merged."), and its result when it comes back to a person with a question: the numbered parts and the question's line word for
+// What is posted: for each followed item, its status line whenever it changes (the item's label and the state's public form from
+// view(), never a runner, Task Runner owner or infrastructure detail: "Working: Reviewing the PR.", "Waiting to start." (the
+// label is not repeated where the public form starts with it), "Merged."), and its result when it comes back to a person with a question: the numbered parts and the question's line word for
 // word, with a link button to the status comment (to the item where none is known). The status lines of one target that changed
 // together go in one message. A result that changes while its question stays open edits its message; a new link edits only the
 // button.
@@ -88,10 +88,13 @@ const plain = (s: string): string => s.replace(/[<>]/g, " ").replace(/\s+/g, " "
 /** What is read of every followed item each pass: its view, visibility and status comment id; `sig` changes when any does. */
 type Glance = { v: View | undefined; detail: DiscordDetail; commentId: string | undefined; sig: string };
 
-/** The status line: the label and the state line, or the label alone while a question waits (its line goes in the result) or where the line repeats it. */
-export function statusOf(v: Pick<View, "state" | "label" | "line">): string {
+/**
+ * The status line: the label and the state's public form (View.public: no runner, login, slot, quota or infrastructure detail),
+ * or the label alone while a question waits (its line goes in the result) or where the public form repeats it.
+ */
+export function statusOf(v: Pick<View, "state" | "label" | "public">): string {
   if (v.state === "asking") return `${v.label}.`;
-  return v.line.startsWith(v.label) ? v.line : t("{label}: {line}", { label: v.label, line: v.line });
+  return v.public.startsWith(v.label) ? v.public : t("{label}: {line}", { label: v.label, line: v.public });
 }
 
 export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<string, Glance>> {
@@ -103,7 +106,8 @@ export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<str
     const key = itemId(k);
     const v = shown.get(key);
     const d = detail.get(key) ?? "status", commentId = commentIds.get(key);
-    const seen = v ? `${v.state}|${hash(v.line)}|${hash(JSON.stringify(v.parts))}|${v.question?.id ?? ""}` : "-";
+    // What is posted: the public form, and the state line only as a question's recommendation.
+    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify(v.parts))}|${v.question?.id ?? ""}` : "-";
     out.set(key, { v, detail: d, commentId, sig: `${seen}|${d}|${commentId ?? ""}` });
   }
   return out;

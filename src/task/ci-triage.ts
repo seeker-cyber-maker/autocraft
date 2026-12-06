@@ -2,6 +2,7 @@
 // model: a network or runner error with no error in the code is transient (its jobs are rerun), and failed tests that nothing in
 // the log ties to the PR's changed files look flaky (rerun once before a code fix). Anything unclear is the CI fix's.
 import type { CheckFailures } from "../data/merge/index.ts";
+import { isRustTest } from "../core/failure-locations.ts";
 
 /** A network, runner or service error: the run broke whatever the PR contains. */
 const INFRA_LOG = /the operation was canceled|has exceeded the maximum execution time|the job was not acquired by runner|could not resolve host|temporary failure in name resolution|connection (reset|timed out|refused)|network is unreachable|tls handshake|failed to download|unable to access 'https|spurious network error|\b50[234] (bad gateway|service unavailable|gateway time-?out)|rate limit exceeded|runner has received a shutdown signal|lost communication with the server|no space left on device|ETIMEDOUT|ECONNRESET|failed to fetch|error: failed to get `|couldn't connect to server/i;
@@ -33,14 +34,17 @@ export function infraOnly(read: Readonly<Record<string, CheckFailures>>, failing
 
 /**
  * The failing tests, when the failure is tests only and nothing in the log ties them to the PR's changed files (`prFiles`,
- * repo-relative): every failing check was read with its signals, none shows a build or lint error, each names a failed test, no
- * failed test's module path is a changed file's, and no panic or backtrace location is in a changed file. Empty otherwise.
+ * repo-relative): every failing check was read with its signals, none shows a build or lint error, each names a failed test, every
+ * failed test is a Rust path and none's module path is a changed file's, and no panic or backtrace location is in a changed file.
+ * Empty otherwise.
  */
 export function unrelatedTests(read: Readonly<Record<string, CheckFailures>>, failing: readonly string[], prFiles: readonly string[]): string[] {
   if (!failing.length || !prFiles.length) return [];
   const checks = failing.map((c) => read[c]);
   if (checks.some((c) => !c || c.bad || !c.signals || c.signals.build || !c.tests.length)) return [];
   const tests = [...new Set(checks.flatMap((c) => c!.tests))];
+  // Only a Rust test's module path ties it to a file: a node:test failure (`<file>: <name>`) is never taken for flaky.
+  if (!tests.every(isRustTest)) return [];
   // `a::b::tests::c` lives in `a/b.rs` or `a/b/mod.rs` (or in a file of an integration test named `a`).
   const modules = prFiles.map((p) => p.replace(/\.rs$/, "").replace(/\/mod$/, ""));
   const tied = tests.some((n) => {

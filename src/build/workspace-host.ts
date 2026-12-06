@@ -87,15 +87,24 @@ export class WorkspaceHost {
     return [...this.#held.keys()].sort((a, b) => a - b);
   }
 
-  /** One pass: renews the leases when due, takes the workspaces that need a host, serves every one held, gives idle ones up. */
+  /**
+   * One pass: renews the leases when due, takes the workspaces that need a host, serves every one held, gives idle ones up. The
+   * takes and the workspaces' passes run side by side, so one workspace whose pass waits (a takeover, a slow database read) never
+   * holds the others' calls back; each one's failure is logged.
+   */
   async tick(nowMs: number = Date.now()): Promise<void> {
     await this.#renew(nowMs);
+    const work: Promise<void>[] = [...this.#held.keys()].map(async (id) => await this.pass(id, nowMs).catch((e: unknown) => this.#failed(`workspace ${id}`, e)));
     if (await this.#o.accepting()) {
-      const work = await loadHostWork(this.db, this.holder);
-      const waited = work.length ? await this.#yield() : 0;
-      for (const w of work) await this.#take(w, nowMs + waited);
+      const found = await loadHostWork(this.db, this.holder);
+      const waited = found.length ? await this.#yield() : 0;
+      for (const w of found) work.push(this.#take(w, nowMs + waited).catch((e: unknown) => this.#failed(`workspace ${w.workspaceId}`, e)));
     }
-    for (const id of [...this.#held.keys()]) await this.pass(id, nowMs);
+    await Promise.allSettled(work);
+  }
+
+  #failed(what: string, e: unknown): void {
+    (this.#o.log ?? ((l: string) => console.error(l)))(`workspace host: ${what}: ${(e as Error)?.stack ?? e}`);
   }
 
   /** A tool call was queued in workspace `id`: serves it when held, else tries to take it. */
@@ -207,13 +216,14 @@ export class WorkspaceHost {
     for (const c of [...h.calls]) {
       if (open(c)) continue;
       h.calls.delete(c);
-      await h.rows.endCall(c);
+      // The kill of a failed call's shells execs in the pod: it runs in the background, and the calls served after it wait for it.
+      await h.rows.endCall(c, { background: true });
     }
     for (const c of calls.keys()) if (open(c)) h.calls.add(c);
     await this.#adoptLeft(id, h);
     const callOfRun = new Map([...calls].flatMap(([c, v]) => (v.runId === null ? [] : [[v.runId, c] as const])));
     // A call the workspace does not name as its own (workspaces.remote_call_id) is a read-only sibling's.
-    await h.rows.serve(async () => await claimHostedCalls(this.db, id, this.holder), (run) => callOfRun.get(run), async (call) => {
+    await h.rows.serve(async (deadlineAt) => await claimHostedCalls(this.db, id, this.holder, deadlineAt), (run) => callOfRun.get(run), async (call) => {
       const own = (await loadWorkspaces(this.db, { ids: [id] })).get(id)?.remote_call_id;
       return own === null || own === undefined || Number(own) !== call;
     });

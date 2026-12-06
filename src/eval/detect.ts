@@ -1,8 +1,10 @@
 // The self-evaluation's detectors: deterministic rules over what the records show, each yielding candidate groups keyed by
 // the cause (never by an item), with their evidence. Pure: the facts come from src/data/eval, the health checks from the caller.
 import { createHash } from "node:crypto";
-import type { EvalEvidence, EvalFacts } from "../data/eval/index.ts";
+import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { PACED_SUMMARY } from "../data/jobs/index.ts";
+import { SOURCE_SIZE_LAYER } from "../data/task/index.ts";
+import { GIVEN_BACK, INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
 export const MIN = 60_000;
@@ -27,18 +29,39 @@ export const EVAL_LIMITS = {
   ciSlowMinBuilds: 3,
   podStartMs: 3 * MIN,
   taskStartGapMs: 2 * MIN,
+  taskRunnerWaitMs: 5 * MIN,
+  /** Give-backs of one task in a row that make them a step failure even when each next try started at once. */
+  giveBacksInRow: 3,
 };
 
 export { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "./rules.ts";
 
-export type Group = { key: string; detector: Detector; summary: string; evidence: EvalEvidence[] };
+/**
+ * One cause's candidate group. The monitor's detectors also give `blocked` (the items it holds up beyond its evidence's), `marks`
+ * (names of what it is, such as `batch:<id>`, beside its key) and `causes` (the keys or marks of what it waits behind), from which
+ * the report folds a finding under the one that causes it. The eval stores none of them.
+ */
+export type Group = {
+  key: string; detector: Detector; summary: string; evidence: EvalEvidence[];
+  blocked?: { repo: string; number: number }[]; marks?: string[]; causes?: string[];
+};
 export type HealthCheck = { id: string; state: "ok" | "warn" | "fail"; brief: string; since: string | null };
-export type DetectInput = { facts: EvalFacts; checks: HealthCheck[]; nowMs: number; runnerFreshMs: number };
+/**
+ * A queued item task whose item waits for a Task Runner for it, since `since`, with each login's answer for it (src/runner/why-queued.ts
+ * runnerWaitsNow): whether routing takes it now, else `why` not (src/runner/core-route.ts RunnerReasonWhy), `text` that answer in
+ * one line, the user's Max calls at once and leases when the room was counted, and each of its runners as it reported, `skip` null
+ * for one that passes every check but room.
+ */
+export type RunnerWaitFact = {
+  taskId: number; kind: string; item: { repo: string; number: number }; since: string;
+  reasons: { login: string; takes: boolean; why: string | null; text: string; numbers: { maxCalls: number; userLeased: number } | null; runners: { slots: number | null; busy: number | null; skip: string | null }[] }[];
+};
+export type DetectInput = { facts: EvalFacts; checks: HealthCheck[]; nowMs: number; runnerFreshMs: number; runnerWaits?: readonly RunnerWaitFact[]; monitor?: MonitorFacts };
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 const mins = (ms: number): number => Math.floor(ms / MIN);
 const plural = (n: number, w: string): string => `${n} ${w}${n === 1 ? "" : "s"}`;
-const hash8 = (s: string): string => createHash("sha1").update(s).digest("hex").slice(0, 8);
+export const hash8 = (s: string): string => createHash("sha1").update(s).digest("hex").slice(0, 8);
 const REF = /^([A-Za-z0-9._-]+)#([1-9][0-9]*)$/;
 const refOf = (s: string | null): { repo: string; number: number } | undefined => {
   const m = s ? REF.exec(s) : null;
@@ -126,7 +149,7 @@ export function detect(x: DetectInput): Group[] {
     for (const a of rows) collect(out, `write-failed:${action}:${hash8(norm)}`, "refused-write", { id: `audit:${a.rowid}`, at: a.at, note: `${action} failed: ${a.error!.slice(0, 200)}`, ...(refOf(a.target) && { ref: refOf(a.target)! }) });
   }
 
-  taskRunDetectors(out, f, day);
+  taskRunDetectors(out, f, day, now);
 
   for (const c of x.checks) {
     if (c.state === "ok" || !c.since || now - Date.parse(c.since) < L.healthOnMs) continue;
@@ -143,6 +166,7 @@ export function detect(x: DetectInput): Group[] {
   ciSlow(out, f, now);
   podStartSlow(out, f);
   taskStartGap(out, f, now);
+  runnerWaits(out, x.runnerWaits ?? [], now);
 
   for (const g of out.values()) g.summary = `${plural(g.evidence.length, "piece")} of evidence: ${DETECTOR_RULES[g.detector]}`;
   return [...out.values()].sort((a, b) => a.key.localeCompare(b.key));
@@ -213,16 +237,55 @@ const phasesBy = (f: Facts, kind: Phase["kind"]): Map<string, Phase[]> => groupB
 const phasesOf = (m: Map<string, Phase[]>, id: number): Phase[] => m.get(String(id)) ?? [];
 const runRef = (r: Run): Ref => ({ repo: r.repo, number: r.number });
 
-/** step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task runs. */
-function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number): void {
+/** A run that ended because its Task Runner gave the call back (src/runner/core-route.ts giveBackCheck). */
+const givenBack = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith(GIVEN_BACK);
+
+/** A run that ended at the source size limit: the task waits for the limit or the head to change, so it is neither a failure nor a retry. */
+const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOURCE_SIZE_LAYER;
+
+/** A run that ended because its task was cancelled: the runner layer's end for a stopped job (src/runner/core-steps.ts). */
+const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
+
+/**
+ * Whether a given-back run counts as a failure of its step: the designed hand-off retries the task at once on whichever runner can
+ * take it (src/task/retry.ts), so it counts only when the task's next run was not claimed within the first infra backoff
+ * (INFRA_BACKOFF_MS) of its end, judged once that time has passed, or when it is one of giveBacksInRow or more give-backs of the
+ * task in a row (with no other end between them). A give-back does not raise the task's try count, so the runs are in claim order,
+ * not try order. `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
+ */
+function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
+  const end = Date.parse(runs[i]!.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
+  const next = runs[i + 1];
+  if (next ? Date.parse(next.claimedAt) - end > slack : now - end > slack) return true;
+  let from = i, to = i;
+  while (from > 0 && givenBack(runs[from - 1]!)) from--;
+  while (to < runs.length - 1 && givenBack(runs[to + 1]!)) to++;
+  return to - from + 1 >= EVAL_LIMITS.giveBacksInRow;
+}
+
+/**
+ * step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task
+ * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: a burst of give-backs whose tries went on
+ * elsewhere is no failure. A run that ended because its task was cancelled, or at the source size limit, is none either.
+ */
+function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: number): void {
   const L = EVAL_LIMITS;
-  const failed = f.taskRuns.filter((r) => r.error && r.endedAt && Date.parse(r.endedAt) >= day && (r.endKind === "infra" || r.outcome === "failed"));
+  const byTask = groupBy(f.taskRuns, (r) => String(r.taskId));
+  // Each task's runs once, in claim order, with each run's place in it.
+  const place = new Map<Run, { runs: Run[]; i: number }>();
+  for (const rows of byTask.values()) {
+    const runs = [...rows].sort((a, b) => Date.parse(a.claimedAt) - Date.parse(b.claimedAt) || a.id - b.id);
+    runs.forEach((r, i) => place.set(r, { runs, i }));
+  }
+  const failed = f.taskRuns.filter((r) => r.error && r.endedAt && Date.parse(r.endedAt) >= day && (r.endKind === "infra" || r.outcome === "failed")
+    && !stopped(r) && !sourceSize(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
   for (const [k, rows] of groupBy(failed, (r) => `${r.kind}\u0000${normalizeError(r.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [kind, norm] = k.split("\u0000") as [string, string];
     for (const r of rows) collect(out, `task-failed:${kind}:${hash8(norm)}`, "step-failing", { id: `run:${r.id}`, at: r.endedAt!, note: `${kind} task ${r.taskId} try ${r.try} failed${r.endKind === "infra" ? ` (infrastructure${r.layer ? `: ${r.layer}` : ""})` : ""}: ${r.error!.slice(0, 200)}`, ref: runRef(r) });
   }
-  for (const [, rows] of groupBy(f.taskRuns, (r) => String(r.taskId))) {
+  for (const [, all] of byTask) {
+    const rows = all.filter((r) => !sourceSize(r));
     if (rows.length < L.taskRunsPerDay) continue;
     for (const r of rows) {
       const end = r.endedAt === null ? "running" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
@@ -305,5 +368,31 @@ function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
     else parts.push(`still queued after ${dur(now - call.since)}`);
     if (call.leasedAt !== null && call.startedAt !== null) parts.push(`taken → running ${dur(call.startedAt - call.leasedAt)}`);
     collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"} ${dur(start - ready)} after ${ready === claimed ? "the claim" : "the workspace was ready"}: ${parts.join("; ")}`, ref: runRef(r) });
+  }
+}
+
+// ---- tasks waiting for a Task Runner ------------------------------------------------------------------------------------------
+
+/**
+ * Tasks that have waited for a Task Runner 5 minutes or more while a login that may take them reports free slots on a runner that
+ * passes every check but room: the login takes the task now (it should have been bound), or holds it for no free slot (`busy`), for
+ * slots held by runs bound to it without a call (`reserved`), or for Max calls at once while its leases are under that limit (the
+ * runs about to make a call fill it). Max calls at once reached by leases alone is the user's own limit, not a defect.
+ */
+function runnerWaits(out: Map<string, Group>, waits: readonly RunnerWaitFact[], now: number): void {
+  for (const w of waits) {
+    const age = now - Date.parse(w.since);
+    if (!(age >= EVAL_LIMITS.taskRunnerWaitMs)) continue;
+    for (const [place, r] of w.reasons.entries()) {
+      const room = r.takes || r.why === "busy" || r.why === "reserved" || (r.why === "at-limit" && r.numbers !== null && r.numbers.userLeased < r.numbers.maxCalls);
+      if (!room) continue;
+      // A runner's slots as routing counts them (freeSlotsOf): the fast lane is no room when it has two or more slots.
+      const free = r.runners.reduce((n, x) => n + (x.skip === null ? Math.max(0, (x.slots ?? 1) - ((x.slots ?? 1) >= 2 ? 1 : 0) - (x.busy ?? 0)) : 0), 0);
+      if (free <= 0) continue;
+      collect(out, `runner-wait:${r.takes ? "unbound" : r.why}`, "task-waits-free-runner", {
+        id: `task:${w.taskId}:${place}`, at: w.since, ref: w.item,
+        note: `${w.kind} task ${w.taskId} waited ${mins(age)} min for a Task Runner while ${r.login}'s reported ${plural(free, "free slot")}: ${r.text}`.slice(0, 600),
+      });
+    }
   }
 }

@@ -199,9 +199,10 @@ const ABANDON_MS = 6 * 3600_000;
 
 /**
  * Re-reads the queued items from GitHub with the writer the sync uses, one at a time: requests someone waits for (an item opened
- * or changed, a comment, a review, a read a person asked for) before CI events, oldest first within each (loadSyncRequests). The
- * next row is picked after each read, so one queued during the drain goes before older CI rows. Reads until `limit` rows,
- * `budgetMs` or an empty queue; with `only: "person"` CI rows are left for a later drain. A failed read leaves the request for the
+ * or changed, a comment, a review, a read a person asked for) before CI events, oldest first within each (loadSyncRequests); a CI
+ * event waits behind them only until it is CI_WAIT_CAP_MS old, then is read in time order with them. The next row is picked after
+ * each read, so one queued during the drain goes before CI rows still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or an empty queue;
+ * with `only: "person"` every CI row is left for a later drain. A failed read leaves the request for the
  * next drain until it is old; the regular poll covers it either way. Stops at the first rate-limit or transport failure.
  */
 export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
@@ -211,7 +212,7 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
   const handled = new Set<string>();
   let done = 0;
   for (let n = 0; n < limit && Date.now() < until; n++) {
-    const [r] = await loadSyncRequests(db, 1, opts.only ? { only: opts.only } : {});
+    const [r] = await loadSyncRequests(db, 1, { ...(opts.only ? { only: opts.only } : {}), now: opts.now ?? new Date() });
     if (!r) break;
     const key = `${r.repo}#${r.number}@${r.requested_at}`;
     if (handled.has(key)) break;

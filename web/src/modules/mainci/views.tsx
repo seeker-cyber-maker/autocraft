@@ -2,6 +2,7 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
 import { Link } from "react-router-dom";
 import { useQuery } from "../../api/client";
+import { t } from "../../../../src/i18n/index.ts";
 import type { MainCiRepo, MainCiState } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { MainCiBadge, MAIN_CI_LABEL } from "../../ui/atoms/MainCiBadge";
@@ -13,7 +14,7 @@ import { FailingChecks } from "./parts";
 import { ownerOfRepo } from "../../lib/links";
 import { safeHref } from "../../ui/safeHref";
 
-const STATES: MainCiState[] = ["red", "optional", "running", "none", "green"];
+const STATES: MainCiState[] = ["red", "optional", "running", "superseded", "none", "green"];
 const rank = (s: MainCiState) => STATES.indexOf(s);
 const sha7 = (s: string) => s.slice(0, 7);
 /** A page of the repo on GitHub, or null when its owner is not known. */
@@ -54,12 +55,12 @@ function Culprit({ r }: { r: MainCiRepo }) {
   return <Commit sha={c.sha} headline={c.headline} repo={r.repo} />;
 }
 
-/** The branch's state, and when it is red from an earlier head, that the newest head is still checking. */
+/** The branch's state, and when it is red from an earlier head, that the newest head is still checking or its run was superseded. */
 function StateCell({ r }: { r: MainCiRepo }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
       <MainCiBadge state={r.state} />
-      {r.headState !== r.state && <span className="text-xs text-ink/60">newest head checking</span>}
+      {r.headState !== r.state && <span className="text-xs text-ink/60">{r.headState === "superseded" ? t("newest head superseded") : "newest head checking"}</span>}
     </span>
   );
 }
@@ -181,7 +182,7 @@ export function MainCiView(_: ViewProps) {
         </Chip>
         {STATES.filter((s) => count(s) > 0 || s === stateFilter).map((s) => (
           <Chip key={s} active={stateFilter === s} count={count(s)} onClick={() => update({ state: stateFilter === s ? null : s })}>
-            {MAIN_CI_LABEL[s]}
+            {t(MAIN_CI_LABEL[s])}
           </Chip>
         ))}
         {repoFilter && (

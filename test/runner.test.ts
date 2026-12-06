@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import { after, describe, test } from "node:test";
+import { after, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -23,7 +23,9 @@ const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
 const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
-const { noteStopping } = await import("../src/runner/lifecycle.ts");
+const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
+const { beatJobWorker, claimJob } = await import("../src/data/jobs/index.ts");
+const { saveSettings } = await import("../src/data/control/settings.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
@@ -46,7 +48,9 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function until(cond: () => Promise<boolean>, ms = 60_000): Promise<void> {
+// Ceilings, not timings: job processes start slowly on a busy CI node.
+const WAIT_MS = 120_000;
+async function until(cond: () => Promise<boolean>, ms = 180_000): Promise<void> {
   const end = Date.now() + ms;
   while (!await cond()) {
     if (Date.now() > end) throw new Error("timed out");
@@ -117,7 +121,7 @@ describe("runner", () => {
     const job = await enqueue(db, "test-remote", {}, "boss");
     const callOf = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where("job_id", "=", job.id));
     let lease = null;
-    for (let i = 0; i < 400 && !lease; i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !lease; i++) {
       await first.tick();
       if ((await callOf()).length) lease = (await claimCall(db, bob, { requestId: `resume-${i}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
       if (!lease) await new Promise((r) => setTimeout(r, 50));
@@ -133,7 +137,7 @@ describe("runner", () => {
     const second = new Runner(opts);
     try {
       await second.recover();
-      for (let i = 0; i < 400 && !["done", "failed"].includes(await state(job.id)); i++) {
+      for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !["done", "failed"].includes(await state(job.id)); i++) {
         await second.tick();
         await new Promise((r) => setTimeout(r, 50));
       }
@@ -182,6 +186,42 @@ describe("runner", () => {
     assert.equal((await getJob(db, id)).error, RUNNER_STOPPED, "with no stop begun, a runner that is gone crashed");
   });
 
+  test("a runner start leaves a job another live process holds, with its work leases, and the runner takes it back once its lease runs out", async () => {
+    const at = new Date().toISOString();
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "running", started_at: at, held_by: "other-pod:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
+    await db.run(db.k.insertInto("work_leases").values({ key: `held:${id}`, job_id: id, step: "test-echo", taken_at: at }));
+    const free = { skip: () => false, stop: () => {}, log: () => {} };
+    // This process's clock runs 5 minutes fast; leases are judged on the database's clock, so the lease is still live.
+    mock.timers.enable({ apis: ["Date"], now: Date.now() + 300_000 });
+    try {
+      await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
+      assert.equal((await getJob(db, id)).state, "running", "a live holder keeps its job");
+      assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 1, "and its work leases");
+      assert.deepEqual(await reclaimExpired(db, free), [], "a lease that has not run out is not taken back");
+    } finally {
+      mock.timers.reset();
+    }
+    // The holder is gone and renews nothing: its lease runs out.
+    await db.run(db.k.updateTable("jobs").set({ held_until: new Date(Date.now() - 1000).toISOString() }).where("id", "=", id));
+    assert.deepEqual(await reclaimExpired(db, free), [id]);
+    const row = (await db.get(db.k.selectFrom("jobs").select(["state", "held_by", "crash_resumes"]).where("id", "=", id)))!;
+    assert.deepEqual([row.state, row.held_by, Number(row.crash_resumes)], ["queued", null, 1], "a lease that ran out is a crash resume");
+    assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 0);
+    await db.run(db.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "=", id));
+  });
+
+  test("a process whose job lease another process took records no end for the job", async () => {
+    const at = new Date().toISOString();
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "queued" }).returning("id")))!.id);
+    const rules = { id, step: "test-echo", repo: null, number: null, cap: null, mutexSteps: [], logPath: join(dir, `job-${id}.log`) };
+    const first = (await claimJob(db, { ...rules, holder: "pod-a:1" }))!;
+    assert.ok(await resumeJob(db, id, "the worker stopped", "handover"));
+    const second = (await claimJob(db, { ...rules, holder: "pod-b:1" }))!;
+    assert.equal(await endJob(db, id, 0, null, null, false, { holder: "pod-a:1", epoch: first }), null);
+    assert.equal((await getJob(db, id)).state, "running", "the job runs on under its new holder");
+    assert.equal((await endJob(db, id, 0, null, null, false, { holder: "pod-b:1", epoch: second }))?.state, "done");
+  });
+
   test("a graceful stop resumes a job at the resume cap that only waits for a Task Runner to take its queued call, and fails one whose call runs", async () => {
     const mk = async (callState: string) => {
       const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString(), resumes: 12 }).returning("id")))!.id);
@@ -199,7 +239,7 @@ describe("runner", () => {
     const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
     const job = await enqueue(db, "test-writes", { n: 5 }, "boss");
     const states = async () => (await db.all(db.k.selectFrom("audit").select("details").orderBy(rowid("audit")))).map((r) => JSON.parse(r.details || "{}") as { jobId?: number; state?: string }).filter((d) => d.jobId === job.id).map((d) => d.state!);
-    for (let i = 0; i < 400 && !(await states()).includes("started"); i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !(await states()).includes("started"); i++) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -217,7 +257,7 @@ describe("runner", () => {
     const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
     const job = await enqueue(db, "test-notes", {}, "boss");
     const noted = async () => { try { return readFileSync(join(dir, "logs", `job-${job.id}.log`), "utf8").includes("handled before the stop"); } catch { return false; } };
-    for (let i = 0; i < 1000 && !await noted(); i++) {
+    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await noted(); i++) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -234,7 +274,7 @@ describe("runner", () => {
     const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: async () => ({ proposals: [], logs: [] }) });
     const job = await enqueue(db, "test-sleep", { ms: 600_000 }, "boss");
     const tickUntil = async (cond: () => Promise<boolean>) => {
-      for (let i = 0; i < 600 && !await cond(); i++) {
+      for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await cond(); i++) {
         await r.tick();
         await new Promise((ok) => setTimeout(ok, 30));
       }
@@ -246,7 +286,7 @@ describe("runner", () => {
     assert.equal((await check()).state, "ok");
     // A job whose end could not be recorded when its process exited.
     const left = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-other", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString() }).returning("id")))!.id);
-    (r as unknown as { unrecorded: Map<number, object> }).unrecorded.set(left, { code: 0, signal: null, spawnError: null });
+    (r as unknown as { host: { unrecorded: Map<number, object> } }).host.unrecorded.set(left, { e: { code: 0, signal: null, spawnError: null }, epoch: 0 });
     const broken = t.mock.method(db, "seqs", async () => { throw new Error("no such column"); });
     try {
       await requestCancel(db, job.id, "boss");
@@ -335,6 +375,91 @@ describe("runner", () => {
     assert.equal(refused, 1);
     assert.ok(lines.some((l) => /heartbeat not stored: lock timeout/.test(l)), lines.join("\n"));
     await r.stop();
+  });
+
+  test("under job_host workers the start pass dispatches into the fresh job workers' room and starts nothing; a restart leaves the jobs workers hold and takes back an expired one; under runner it starts them", async () => {
+    const wDir = mkdtempSync(join(dir, "workers-"));
+    const wFile = join(wDir, "jobs.db");
+    const wDb = await connectDb(wFile);
+    const w = new Runner({ db: wDb, dbTarget: wFile, logs: join(wDir, "logs"), killAfterMs: 2000, log: () => {}, detect: async () => ({ proposals: [], logs: [] }) });
+    try {
+      await saveSettings(wDb, [{ key: "job_host", value: "workers" }], "test");
+      const now = () => new Date().toISOString();
+      // Three jobs of three steps, so no block rule holds one back.
+      const ids: number[] = [];
+      for (const step of ["test-sleep", "test-other", "test-echo"]) ids.push(Number((await wDb.get(wDb.k.insertInto("jobs").values({ step, params: "{}", requested_by: "boss", requested_at: now(), state: "queued" }).returning("id")))!.id));
+      const rows = async () => await wDb.all(wDb.k.selectFrom("jobs").select(["id", "state", "held_by", "dispatched_at", "dispatch_rank", "crash_resumes"]).where("id", "in", ids).orderBy("id"));
+      const dispatched = async () => (await rows()).filter((r) => r.dispatched_at !== null);
+      await w.tick();
+      assert.deepEqual(await dispatched(), [], "with no job worker running nothing is dispatched");
+      const beat = (room: number, over: string | null = null) => beatJobWorker(wDb, { id: "pod-x:1", version: "v", saved_version: 1, started_at: now(), beat_at: now(), active: 0, room, rss_mb: 100, lag_ms: 0, draining: false, over_since: over });
+      await beat(2, now());
+      await w.tick();
+      assert.deepEqual(await dispatched(), [], "a worker over its limits claims nothing, so its free room takes nothing");
+      await beat(2);
+      await w.tick();
+      const first = await dispatched();
+      assert.equal(first.length, 2, "dispatched up to the workers' room");
+      assert.ok(first.every((r) => r.dispatch_rank !== null), "each with its place in the order");
+      assert.equal(w.running.size, 0, "the runner runs nothing");
+      assert.ok((await rows()).every((r) => r.state === "queued" && r.held_by === null), "and claims nothing");
+      await beat(2);
+      await w.tick();
+      assert.equal((await dispatched()).length, 2, "the dispatched jobs no worker claimed yet take the room");
+
+      // A worker claims the job ahead: the one behind keeps its rank, its order being unchanged.
+      const [head, behind] = (await dispatched()).sort((a, b) => Number(a.dispatch_rank) - Number(b.dispatch_rank));
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "running", held_by: "pod-x:1", held_until: new Date(Date.now() + 60_000).toISOString() }).where("id", "=", head!.id));
+      await beat(2);
+      await w.tick();
+      assert.equal((await rows()).find((r) => r.id === behind!.id)!.dispatch_rank, behind!.dispatch_rank, "its rank is not rewritten");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "queued", held_by: null, held_until: null }).where("id", "=", head!.id));
+
+      // A dispatched job whose step is gone (a deploy removed it) is failed, as no worker claims it.
+      const gone = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "no-such-step", params: "{}", requested_by: "boss", requested_at: now(), state: "queued", dispatched_at: now(), dispatch_rank: 1 }).returning("id")))!.id);
+      await w.tick();
+      assert.equal((await wDb.get(wDb.k.selectFrom("jobs").select("state").where("id", "=", gone)))!.state, "failed");
+
+      // Under inflight, a new task job dispatched and not claimed yet holds its place under the limit.
+      await saveSettings(wDb, [{ key: "task_admission", value: "inflight" }, { key: "task_admission_limit", value: "1" }], "test");
+      const tasks: number[] = [];
+      for (const task of [1, 2]) tasks.push(Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task }), requested_by: "boss", requested_at: now(), state: "queued" }).returning("id")))!.id));
+      const sentTasks = async () => (await wDb.all(wDb.k.selectFrom("jobs").select("id").where("id", "in", tasks).where("dispatched_at", "is not", null))).length;
+      await beat(24);
+      await w.tick();
+      await beat(24);
+      await w.tick();
+      assert.equal(await sentTasks(), 1, "one task run in flight at a limit of 1");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "in", tasks));
+
+      // A runner restart: a job a live worker holds is left to it, with its work lease and its call; one whose lease ran out is taken back.
+      const live = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: now(), state: "running", started_at: now(), held_by: "pod-x:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1, dispatched_at: now(), dispatch_rank: 1 }).returning("id")))!.id);
+      await wDb.run(wDb.k.insertInto("work_leases").values({ key: `held:${live}`, job_id: live, step: "test-echo", taken_at: now() }));
+      await wDb.run(wDb.k.insertInto("remote_calls").values({ job_id: live, step: "fixup", stage: 7, prompt_id: "fixup.patch", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: "queued", items: "[]", repo: "app", since: 1, seen_at: 1, queued_since: 1, max_attempts: 2, timeout_ms: 1_200_000 }));
+      const expired = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "test-echo", params: "{\"n\":2}", requested_by: "boss", requested_at: now(), state: "running", started_at: now(), held_by: "pod-y:1", held_until: new Date(Date.now() - 1000).toISOString(), hold_epoch: 1, dispatched_at: now(), dispatch_rank: 2 }).returning("id")))!.id);
+      await new Runner({ db: wDb, dbTarget: wFile, logs: join(wDir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
+      const held = (await wDb.get(wDb.k.selectFrom("jobs").select(["state", "held_by"]).where("id", "=", live)))!;
+      assert.deepEqual([held.state, held.held_by], ["running", "pod-x:1"], "the worker keeps its job");
+      assert.equal((await wDb.all(wDb.k.selectFrom("work_leases").select("key").where("job_id", "=", live))).length, 1, "and its work lease");
+      assert.equal((await wDb.get(wDb.k.selectFrom("remote_calls").select("state").where("job_id", "=", live)))!.state, "queued", "and its call");
+      const back = (await wDb.get(wDb.k.selectFrom("jobs").select(["state", "held_by", "dispatched_at", "crash_resumes"]).where("id", "=", expired)))!;
+      assert.deepEqual([back.state, back.held_by, Number(back.crash_resumes)], ["queued", null, 1], "a lease that ran out is taken back as a crash resume");
+      assert.notEqual(back.dispatched_at, null, "and stays dispatched for a worker to claim");
+
+      // Switched back to runner, the runner starts the jobs itself; one it never dispatched stays undispatched.
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "in", [live, expired]));
+      await saveSettings(wDb, [{ key: "job_host", value: "runner" }], "test");
+      for (let end = Date.now() + WAIT_MS; (await rows()).some((r) => r.state !== "done");) {
+        if (Date.now() > end) throw new Error(`the jobs did not end: ${JSON.stringify(await rows())}`);
+        await w.tick();
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal((await rows()).filter((r) => r.dispatched_at === null).length, 1, "the job the runner started itself was never dispatched");
+    } finally {
+      await w.stop();
+      await wDb.close();
+      await watchRepoOwners(db);
+    }
   });
 
   test("a resumed job does not post again a comment its earlier run posted", async () => {

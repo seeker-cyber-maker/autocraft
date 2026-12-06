@@ -20,6 +20,8 @@ const MAINTAINER_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
 const CI: Record<string, string[]> = { green: ["SUCCESS"], red: ["FAILURE", "ERROR"], pending: ["PENDING", "EXPECTED"] };
 const GH_STATE: Record<string, string> = { open: "OPEN", closed: "CLOSED", merged: "MERGED" };
 const LIVE_TASK = ["queued", "running"];
+/** The states `unmoved:` looks at: the open ones, whose `updated_at` is the row's last write of any kind, not only a state change. */
+const UNMOVED_STATES = ["working", "waiting", "asking", "parked"];
 const one = (eb: kx.AnyEb) => eb.lit(1).as("one");
 
 /** The derived table of the items of `repos`; `inner` adds conditions on the item_state row `s` and the mirror row `i`. */
@@ -148,7 +150,7 @@ function stepExpr(eb: kx.AnyEb, v: StepValue): Expression<SqlBool> {
   const e = eb as any;
   switch (v) {
     case "implement": return liveTask(eb, ["implement"]);
-    case "review": return liveTask(eb, ["review"], ["full", "issue"]);
+    case "review": return liveTask(eb, ["review"], ["full", "issue", "investigate"]);
     case "review-again": case "new-commits": return liveTask(eb, ["review"], ["delta", "final"]);
     case "fix-up": return liveTask(eb, ["fix", "do"]);
     case "update": return liveTask(eb, ["update"]);
@@ -187,6 +189,12 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
     ]);
     case "autocraft": return any(vs.map((v) => autocraftExpr(eb, v)));
     case "step": return any(vs.map((v) => stepExpr(eb, v as StepValue)));
+    case "wait": return e(e.fn.coalesce("x.wait_kind", e.val("")), "in", vs);
+    // The values are alternatives: the shortest time matches the most items.
+    case "unmoved": {
+      const hours = Math.min(...vs.map((v) => Number.parseInt(v, 10)));
+      return e.and([e("x.state", "in", UNMOVED_STATES), e("x.updated_at", "<", new Date(Date.now() - hours * 3_600_000).toISOString())]);
+    }
     case "items": {
       // A written owner must be the tracked repo's owner; an item of another owner's repo of the same name matches nothing.
       const refs = vs.flatMap((v) => {

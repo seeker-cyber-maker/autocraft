@@ -1,6 +1,6 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; eight kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/contract.ts";
+import type { By, CannotRule, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
@@ -12,8 +12,14 @@ import type { UpstreamClones } from "./upstreams.ts";
 export const TASK_KINDS = ["review", "fix", "ci-fix", "conflict", "update", "implement", "plan", "do"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
 
-export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue"] as const;
+/**
+ * `investigate`: the issue review of a bug (task.investigate): it reproduces the bug at the default branch's head, finds its root
+ * cause and writes a test that fails there. It is an issue review in every other respect (isIssueReview).
+ */
+export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
+/** A review of an issue against its default branch: the issue review, or the investigation of a bug. */
+export const isIssueReview = (task: { kind: TaskKind; scope: TaskScope | null }): boolean => task.kind === "review" && (task.scope === "issue" || task.scope === "investigate");
 /** A do task pushes when its instructions ask for a change; `ask` and questions run read-only. */
 export type DoForm = "push" | "read-only";
 export type TaskScope = ReviewScope | DoForm;
@@ -32,6 +38,33 @@ export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
 
 /** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
 export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
+
+/**
+ * What a task's stage holds while it runs (the resource-aware scheduler): a workspace pod, Task Runner inference, a build pod,
+ * GitHub's write budget, or the repo's external CI.
+ */
+export const STAGE_RESOURCES = ["workspace", "inference", "build", "github", "ci"] as const;
+export type StageResource = (typeof STAGE_RESOURCES)[number];
+export type KindStage = { stage: string; resource: StageResource };
+
+const SEEDED: readonly KindStage[] = [{ stage: "seed", resource: "workspace" }, { stage: "session", resource: "workspace" }, { stage: "calls", resource: "inference" }];
+// The build stage names are build_tasks.step of the gate's builds (src/task/build-check.ts LINT_STEP and LICENCES_STEP,
+// src/data/build/types.ts BUILD_CHECK_STEP), repeated here so the contract imports nothing.
+const GATED: readonly KindStage[] = [
+  { stage: "gate-licences", resource: "build" }, { stage: "gate-lint", resource: "build" }, { stage: "ci-build-test", resource: "build" },
+];
+const PUSHED: readonly KindStage[] = [{ stage: "push", resource: "github" }, { stage: "ci", resource: "ci" }];
+const PUSHING: readonly KindStage[] = [...SEEDED, ...GATED, { stage: "push-check", resource: "inference" }, ...PUSHED];
+
+/**
+ * Each kind's stages in order, with the resource each holds. Shapes only, no amounts: the hourly `estimates` job measures those
+ * per (resource, repo, kind, stage) into resource_estimates (src/sched/estimates.ts). `update` runs without a workspace or a model.
+ */
+export const KIND_STAGES: Record<TaskKind, readonly KindStage[]> = {
+  review: SEEDED, plan: SEEDED,
+  fix: PUSHING, "ci-fix": PUSHING, conflict: PUSHING, implement: PUSHING, do: PUSHING,
+  update: [...GATED, ...PUSHED],
+};
 
 /** The push check's scope sentence by kind (design 3.3); a do task's is the maintainer's instructions. */
 export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
@@ -52,6 +85,11 @@ export type TaskTrigger = {
   ciAt?: string;
   /** `ci-fix`: the merge batch the PR failed alone in, with its summary (the failure's tail when no check names it). */
   failedBatch?: { id: number; summary: string | null };
+  /**
+   * `ci-fix` of a car the PR was ejected from (`failedBatch`), after a CI fix of it ended at the head and the default branch moved
+   * past the car's base: the default-branch head the PR is merged with in place of that base. Its tries count as `ci-fix:main`.
+   */
+  onMain?: string;
   /**
    * `ci-fix` of a red merge train car whose log traced no culprit (`needs-car-fix`), on the car's last PR: the triage session works on
    * the car's `tip` (also `ciAt`), with the car's PRs `prs` (absent on older tasks), judges the failure, and only a clear fix is kept,
@@ -86,8 +124,8 @@ export type TaskTrigger = {
   redMain?: true;
   /** `implement`: the plan task whose plan the implementation follows (IssueFacts.plan). */
   plan?: number;
-  /** A preset of `do` (autorepin). */
-  preset?: "autorepin";
+  /** A preset of `do`: autorepin, or the takeover of a standing changes-requested review (src/task/takeover.ts). */
+  preset?: "autorepin" | "takeover";
   /**
    * An autorepin's upstream pull request in a tracked repo and the branch its merge must reach (`via`), set where the task is
    * made: from the command's target, or by next() for a found link. Absent: the target names no tracked repo, or is `off`.
@@ -122,6 +160,11 @@ export type TaskTrigger = {
    * (PrFacts.afterUpdate, src/item/reduce.ts afterUpdateDropped).
    */
   afterUpdate?: string;
+  /**
+   * A review takeover (src/task/takeover.ts): the standing changes-requested reviews it takes over and the clock they were due by
+   * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it.
+   */
+  takeover?: { reviews: StandingReview[]; clock: string };
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -175,13 +218,21 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 /**
  * A finding of a review, as the session reports it with its file and line claim. `class`: why it blocks, with `why` in one
  * sentence; absent on a blocking finding the review gave no valid class (a post-merge one is classed after the review,
- * src/task/review/classify.ts) and on every non-blocking one. `unread`: a blocking post-merge finding with no class that Jev
- * and Haiku could not read (an outage, no Task Runner took the call), as opposed to one both read and could not class.
+ * src/task/review/classify.ts) and on every non-blocking one.
  * `placement`: code the PR adds or changes that belongs upstream; such a finding never blocks.
  */
 /** `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list. */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number; placement?: Placement };
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
+
+/** One find-and-replace in a pull request's description: `old` is text of the current body, `new` its replacement. */
+export type DescriptionEdit = { old: string; new: string };
+/**
+ * A `fix` report's change to the pull request's title or description, for the parts (`parts`, among the task's) that change
+ * nothing else: no file change makes them, so the session reports them here and never asks about them. AutoCraft edits its own
+ * pull request with it after the run; on a contributor's the status comment shows it as a suggestion.
+ */
+export type DescriptionChange = { parts: number[]; title?: string; edits: DescriptionEdit[] };
 
 /**
  * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
@@ -201,6 +252,12 @@ export type ReviewPasses = {
   totals: { step: PassCall["step"]; model: string; calls: number; ms: number; cost: number }[];
   /** Candidates after the merge, those left out of the integrator's list past its limit, and the verdicts it gave. */
   candidates: number; cut: number; rejected: number; unsure: number;
+  /** The candidates the integrator was given to check: those after the merge, less the ones past its limit. */
+  checked?: number;
+  /** Under a variant with the minor floor (VariantConfig.floor): the passes' candidates marked style only and dropped before the merge. */
+  floored?: number;
+  /** The candidates the floor dropped, with their place, so a real defect marked minor can be found: shown to staff, never posted. */
+  flooredCandidates?: { title: string; file?: string; line?: number }[];
 };
 
 export const PLAN_SIZES = ["S", "M", "L", "XL"] as const;
@@ -215,6 +272,29 @@ export type Plan = {
   tests: { path?: string; change: string }[];
   risks: string[];
   size: PlanSize;
+};
+
+export const INVESTIGATION_VERDICTS = ["confirmed", "cannot-reproduce", "already-fixed", "not-a-bug"] as const;
+export type InvestigationVerdict = (typeof INVESTIGATION_VERDICTS)[number];
+/** A place in the code the investigation names, with what it read or ran that shows it. */
+export type InvestigationLocation = { file: string; line: number; evidence: string };
+/**
+ * The report of a bug's investigation (review scope `investigate`), as src/task/investigate.ts keeps it. `confirmed` has the test
+ * that fails at the default branch's head (its path, content, the command that runs it and what it printed), the root cause with
+ * at least one location and a one-sentence `fix` direction. `cannot-reproduce` has the steps `tried` and the one `question` for the
+ * reporter; `already-fixed` the commit or code that fixes it (`fixedBy`); `not-a-bug` the `reason` with what shows it is intended.
+ * `reproduction`: the commands run to reproduce it and the lines they printed.
+ */
+export type Investigation = {
+  verdict: InvestigationVerdict;
+  reproduction: { command: string; output: string }[];
+  rootCause?: { text: string; locations: InvestigationLocation[] };
+  test?: { path: string; content: string; command: string; output: string };
+  fix?: string;
+  tried?: string[];
+  question?: string;
+  fixedBy?: string;
+  reason?: string;
 };
 
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
@@ -239,14 +319,28 @@ export type TaskResult = {
   accepted?: boolean;
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
+  /** `pushed`: the session's report was lost after its push landed, so the push fixed no part for certain and its parts run again. */
+  reportLost?: true;
   /** `implement`: the PR it opened. */
   openedPr?: number;
+  /**
+   * `implement` (pushed): the issue's planned person parts the run never saw, which the hand-over planned on the PR it opened
+   * (`openedPr`). The issue marks them handed to it (Part.handedTo); the parts the run was given are its `fixedParts`.
+   */
+  handedParts?: number[];
   /** `plan`: the implementation plan. */
   plan?: Plan;
+  /** Review scope `investigate`: the bug's investigation, from which the harness builds the recommendation. */
+  investigation?: Investigation;
   /** The model the session ran on (`SessionPrompt.model`), for the note line of a reply posted on GitHub. */
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
+  /**
+   * `update` (nothing-to-do): the default branch at `base` does not merge cleanly into the head (conflicts in `files`), whatever
+   * GitHub's mergeability says. That moves the item on to `conflict` (Tries.unclean), so the end is no try without progress.
+   */
+  unclean?: { base: string; files: string[] };
   /**
    * `update`, `conflict` (nothing-to-do), `ci-fix`: this try found that the PR's branch cannot take the default branch's merge from
    * AutoCraft, and recorded it as the head's landing refusal (src/data/landing): the PR goes on through a merge batch. That moves
@@ -260,6 +354,12 @@ export type TaskResult = {
    * `nothing-to-do` (kept): `commit` is null, the default branch merged cleanly and the batch merges the head as it is.
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
+  /**
+   * `conflict` onto a merge train car's base, outcome `nothing-to-do`: that base cannot take a resolution, because GitHub no longer
+   * has it (`gone`: the car was dissolved and its branch deleted) or the build layer refuses its source (`unbuildable`). The item's
+   * merge refusal onto that base ends, and the merge queue asks again onto its current base when it still needs a resolution.
+   */
+  carBase?: { base: string; why: "gone" | "unbuildable"; detail: string };
   /**
    * `ci-fix` of a merge train car (TaskTrigger.carFix), outcome `pushed` with no pushed head of the PR: the fix commit on the car's
    * `tip`, on AutoCraft's branch `branch` of `remote` (owner/name) and recorded in car_fixes.
@@ -279,12 +379,37 @@ export type TaskResult = {
   unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
   cannot?: CannotBlock;
+  /** A review takeover's `do` (TaskTrigger.takeover): how it read the reviews, and what its proof found (TakeoverResult). */
+  takeover?: TakeoverResult;
   /**
    * `update`, `conflict` on the PR's branch: the default branch's head the branch holds after this try, which it held already
    * (`nothing-to-do`, at the start head) or the pushed merge commit holds (`pushed`).
    */
   mergedDefault?: string;
+  /**
+   * Review kept through someone else's push (src/task/review/steer.ts): the newer head its calls were steered to and took, so the
+   * review covers that head in place of its start head and no delta review of the commits between them follows.
+   */
+  steeredTo?: string;
+  /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
+  description?: DescriptionChange;
 };
+
+/**
+ * What a review takeover found (src/task/takeover.ts). `classification`: the reviews asked for concrete code changes, or object to
+ * the scope or design (`why`). For changes: the points they asked for, each proven or not with path:line evidence at `commit`, the
+ * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
+ */
+export type TakeoverResult = {
+  reviews: StandingReview[];
+  classification: "changes" | "objection";
+  why?: string;
+  points: TakeoverPoint[];
+  commit: string | null;
+  error?: string;
+};
+/** One requested change and its proof: `evidence` are the places at the head that show it made, each checked to exist there. */
+export type TakeoverPoint = { text: string; proven: boolean; evidence: { path: string; line: number }[]; why?: string };
 
 export type Task = {
   id: number;
@@ -340,10 +465,30 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */
-export type CannotBlock = { rule: CannotRule; detail: string };
-export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
+/** `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds). */
+export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer };
+/**
+ * `movedTo`: on the github end of a run whose diff read found the PR's live head moved from the task's start head
+ * (HeadMovedError, headMovedEnd), that live head. The reducer cancels the task on such an end instead of retrying it at the
+ * stale head, and it counts toward no infra bound (triesAt).
+ */
+export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string; movedTo?: string };
 /** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
 export const GIVEN_BACK = "call given back:";
+/**
+ * How the error of a run starts whose resumed try asked a session for a report it gave before, and that session is gone (its
+ * runner refused the resume, or withdrew it): the report was lost, not the work. Such a run counts as neither a work try nor an
+ * infra failure, and the task tries again at once from the item as it is (retry.ts, data/task).
+ */
+export const REPORT_LOST = "the report was lost:";
+/**
+ * How the error of a run starts that ended because no Task Runner or slot had room for its call or build (no taker, the queue's
+ * wait limit, a call nobody took, a full build queue): capacity, not a fault. It backs off and waits as any infra end does, but
+ * never counts toward the infra bound (INFRA_SAME_MAX, INFRA_GIVE_UP_MAX).
+ */
+export const NO_ROOM = "no room:";
+/** What every gate stage's name in a run's journal starts with (src/task/journal.ts gateStage). */
+export const GATE_STAGE_PREFIX = "gate:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**
@@ -370,12 +515,39 @@ export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; n
  */
 export type FaultEnd = { end: "fault"; error: string };
 /**
- * The PR's diff at `head` could be read from neither GitHub nor git (a review, before its seed): no work try and no layer's
- * failure. The task is tried again after INFRA_BACKOFF_MS and the item's wait names the reason; the DIFF_UNREAD_MAX-th such end
- * at one head asks a person `cannot` (rule `diff-unread`). A new head or an answer starts the count again.
+ * The PR's diff at `head` could be read from neither GitHub nor git while the PR was still at `head` (a review, before its seed):
+ * no work try and no layer's failure. The task is tried again after INFRA_BACKOFF_MS and the item's wait names the reason; the
+ * DIFF_UNREAD_MAX-th such end at one head asks a person `cannot` (rule `diff-unread`). A new head or an answer starts the count
+ * again. A head that moved since the task started is no UnreadEnd and does not count toward DIFF_UNREAD_MAX: the read throws
+ * HeadMovedError (headMovedEnd).
  */
 export type UnreadEnd = { end: "unread"; head: string; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd;
+/**
+ * The source the run was to be seeded with is over the repo's source size limit (src/build/source-limit.ts SourceTooLargeError):
+ * `bytes` against `limitBytes`, which setting `setting` gives. `head` is the item's head the seed came from: the PR's head (`on:
+ * "pr"`), or the default branch's for a seed at its head (`on: "default"`, an issue's task). No work try and no layer's failure,
+ * and no backoff: the task stays queued and the item waits on `paused` `source-size:<repo>` while that head is still the item's
+ * and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting re-checks it. `error` says all of it.
+ */
+export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd;
+
+/**
+ * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
+ * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a runner-layer end that the
+ * reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
+ * a github-layer infra end that names the live head (InfraEnd.movedTo): the reducer cancels any PR task on that end instead
+ * of retrying it at the stale head, has the PR read again, and the work of the live head follows once the mirror has it.
+ */
+export class HeadMovedError extends Error {
+  readonly from: string;
+  readonly head: string;
+  constructor(from: string, head: string) {
+    super(`the head moved to ${head.slice(0, 7)} since ${from.slice(0, 7)}`);
+    this.from = from;
+    this.head = head;
+  }
+}
 
 export type TaskRun = {
   id: number;
@@ -396,6 +568,8 @@ export type TaskRun = {
   /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
   costUnreported?: number;
   transcript: string | null;
+  /** The default-branch head an update run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
+  mergedDefault?: string;
 };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
@@ -408,7 +582,9 @@ export type RetryDecision =
   | { type: "fault" }
   | { type: "failed-twice"; tries: number; why: string }
   /** A diff read that failed DIFF_UNREAD_MAX times at one head: the task ends and the item asks `cannot`. */
-  | { type: "cannot"; block: CannotBlock };
+  | { type: "cannot"; block: CannotBlock }
+  /** A source over its size limit (SourceSizeEnd): the task is queued again with no backoff, and the item's wait holds it. */
+  | { type: "hold" };
 
 /**
  * Infra retries: infra failures 1, 2 and 3 at one head retry after 1, 5 and 15 minutes (wait backoff); the fourth is wait
@@ -417,6 +593,19 @@ export type RetryDecision =
 export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
 /** The infra failure at one head that finds no retry left and gives wait infra. */
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
+/**
+ * Where a task's infra retries end: the INFRA_SAME_MAX-th infra end of one task in a row with the same error (infraErrorKey),
+ * or the INFRA_GIVE_UP_MAX-th infra end of any kind since the newest outcome or stop that went on, ends the task and asks a person
+ * `cannot` (rule `infra-repeats`). A dropped or pending stop does not reset the count, nor does a new head or command (a new
+ * `triesSince`) while the task stays queued or running. Past the backoff series a task on a layer with a health check runs again
+ * only once that check passes after its last failure; a layer with none (runner, call, lint, network) runs it again after the backoff alone (next.ts
+ * queuedHold). So the same error again and again is most often the commit's or AutoCraft's, which another retry does not
+ * change. An end that found no room (NO_ROOM) says nothing about the task and counts toward neither.
+ */
+export const INFRA_SAME_MAX = 6;
+export const INFRA_GIVE_UP_MAX = 12;
+/** An infra error with its ids, counts and commits taken out, so two ends of one cause compare equal. */
+export const infraErrorKey = (error: string): string => error.replace(/\b[0-9a-f]{7,40}\b/g, "<sha>").replace(/\d+/g, "#").slice(0, 300);
 /** The diff read at one head that fails for this many runs of a kind in a row asks a person (UnreadEnd). */
 export const DIFF_UNREAD_MAX = 3;
 /** Two failed work tries of one kind at one head ask failed-twice. */
@@ -438,7 +627,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
   | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "too-large" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
-  | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
+  | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted" | "base-unbuildable";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 
 /**
@@ -449,10 +638,13 @@ export type LicenceFailure = { failed: string; tooLarge?: true };
 
 /** One gate pass. A refusal names every problem found up to the step that refused. */
 export type GateResult =
-  /** `pr`: the pull request the push opened (an `implement` task's own branch). */
-  | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
+  /** `pr`: the pull request the push opened (an `implement` task's own branch); `handed`: the issue's parts handed to it (handOver). */
+  | { pass: true; head: string; pr?: number; handed?: number[]; steps: { step: GateStep; ok: true }[] }
   /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
-  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string }; cannot?: CannotBlock };
+  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: GateInfra; cannot?: CannotBlock };
+
+/** A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError). */
+export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean } };
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app
@@ -464,9 +656,19 @@ export function deniedPush(g: GateResult): { detail: string; workflows: boolean 
   return denied.length ? { detail: denied.map((p) => p.detail).join("; "), workflows: denied.some((p) => p.code === "push-workflows") } : null;
 }
 
+/**
+ * What an implement push names on its result: the PR it opened, the parts its session was given (made by the push, so the issue
+ * marks them fixed; empty when it was given none, absent when they are not known), and the issue's parts the hand-over planned on
+ * the PR instead.
+ */
+export function implementedParts(pr: number | undefined, given: readonly number[] | undefined, handed: readonly number[] | undefined): Pick<TaskResult, "openedPr" | "fixedParts" | "handedParts"> {
+  return { ...(pr !== undefined && { openedPr: pr }), ...(given ? { fixedParts: [...given] } : {}), ...(handed?.length ? { handedParts: [...handed] } : {}) };
+}
+
 /** A gate pass as kept on its run (task_runs.gate). */
 /** `commit`: the commit the pass judged (`GateInput.commit`), so a later try can find the change whose push or PR failed. */
-export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string };
+/** `given`: the parts the session was given (`GateInput.given`), which a later try that pushes the same commit made. */
+export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string; given?: number[] };
 
 /** A refusal at steps 2–5 goes back to the session at most twice per try; the third ends the try as failed. */
 export const GATE_REFUSALS_MAX = 2;
@@ -493,6 +695,11 @@ export type GateInput = {
   scopeSentence: string;
   /** The quiet security PR form: no giveaway wording. */
   quiet?: boolean;
+  /**
+   * `implement`: the numbers of the planned parts the session's prompt gave it. Its push makes them; the issue's planned person
+   * parts not among them are handed to the PR it opens (handOver). Absent: not known (a run begun before they were recorded).
+   */
+  given?: number[];
 };
 
 // ---- the item session (3.1) -----------------------------------------------------------------------------------------------
@@ -573,6 +780,11 @@ export type KindContext = {
   upstreams?: string[];
   /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
   planApprovedBy?: string | null;
+  /**
+   * A plan's, an implementation's and a full or final review's of the implementation PR: the newest confirmed investigation of the
+   * bug (src/task/investigate.ts investigationLines), its root cause and the test that failed before the fix.
+   */
+  investigation?: string;
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
@@ -653,8 +865,18 @@ export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(
  */
 export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
 
+/**
+ * How a review run kept through someone else's push was steered to the new head (task_runs.steer_record, src/task/review/steer.ts):
+ * the reviewed head `from`, the new head `to`, when (`at`, epoch ms), each live call that took the message with its seq, and the
+ * live calls that could not take it (`missed`). `done`: every live call was tried. `unchanged`: the new commits leave the pull
+ * request's own diff as it was, so the review covers `to` with no message. The run's executor marks what its own calls did (the
+ * record is the one place that survives a park or restart): `informed`, a call took the record's note in its prompt; `untaken`, a
+ * call ran past the record with no note and was not steered.
+ */
+export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; done?: true; unchanged?: true; untaken?: true; informed?: true };
+
 /** The report a session returns (design 3.1). */
 /** A car triage session's verdict (TaskResult.carTriage). */
 export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
 
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown };

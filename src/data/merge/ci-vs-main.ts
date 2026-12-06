@@ -16,8 +16,9 @@ export type CheckFailures = {
   /** The run of its name a comparison reads (the `pull_request` one, else the newest) passed, though another run of the name failed. */
   passed?: true;
   /**
-   * The step a check whose build stops at its first failed step (AutoCraft CI) stopped at: the steps after it never ran. Its failures
-   * compare only with a default-branch head where the same check stopped at the same step. Absent for other checks.
+   * The step a check whose build stops after a failure (AutoCraft CI) stopped at, its first failed one in plan order: no step after
+   * it, or after its parallel run, ran. Its failures compare only with a default-branch head where the same check stopped at the
+   * same step. Absent for other checks.
    */
   stoppedAt?: string;
 };

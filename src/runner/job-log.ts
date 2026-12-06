@@ -4,10 +4,16 @@
 // DELETE of the oldest chunks), never a transaction held across file reads. Only the last JOB_LOG_KEEP_BYTES of a job
 // are kept, for JOB_LOG_KEEP_MS; the file keeps everything. Chunks are scrubbed before they are stored, and again when read.
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Db } from "../db/index.ts";
 import { addLogChunks, dropLogChunks, loadLogTail, pruneLogChunks, type LogCursor } from "../data/jobs/index.ts";
 import { scrub } from "./scrub.ts";
 import { nextTurn } from "../loop-sections.ts";
+import { envVar } from "../env.ts";
+
+/** The directory of the jobs' log files (AUTOCRAFT_RUNNER_LOGS). */
+export const logsDir = (): string => envVar("RUNNER_LOGS") ?? join(homedir(), ".cache/autocraft-logs/jobs");
 
 export const JOB_LOG_KEEP_BYTES = 256 * 1024;
 /** Chunks are dropped once the kept text passes the cap by this much, so the DELETE runs once per this many bytes, not per copy. */

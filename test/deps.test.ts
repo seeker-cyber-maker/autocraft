@@ -290,6 +290,46 @@ test("a pin not on its upstream's default branch is read again once that branch 
   assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: M2, seen: M2, on: true });
 });
 
+test("a pin a PR only inherits from its base (its whole file list touches no manifest) is neither held nor checked again; one its manifest change brings still is", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { recheckOffDefault } = await import("../src/deps/links.ts");
+  const { savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { loadFacts } = await import("../src/item/facts.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40), M2 = "2".repeat(40);
+  const T1 = "2026-12-01T10:00:00.000Z", T2 = "2026-12-01T10:30:00.000Z";
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${T1}');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, changed_files) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '', 1);
+    INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/main.rs', 1, 0, 'MODIFIED');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M1}', 'main', 'success', '[]', '[]', 't1', 't1', 't1');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M2}', 'main', 'success', '[]', '[]', 't2', 't2', 't2');`);
+  const app5 = { repo: "app", number: 5 };
+  await ensureItemRow(db, app5, "pr", "t");
+  const r = (await loadItemRow(db, app5))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins
+    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: M1, on: false, checkedAt: T1 } }));
+  await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
+  let asked = 0;
+  const client = { spent: 0, remaining: null, query: async () => { asked++; return { a0: { defaultBranchRef: { target: { oid: M2 }, compare: { status: "DIVERGED" } } } }; } };
+  const offDefault = async () => (await loadFacts(db, app5, T2))!.links?.offDefault;
+
+  assert.equal(await offDefault(), undefined, "an inherited pin holds nothing");
+  assert.equal(await recheckOffDefault(db, client, T2), 0);
+  assert.equal(asked, 0, "an inherited pin is not checked again though its upstream moved");
+
+  await db.script(`UPDATE items SET changed_files = 2 WHERE repo = 'app' AND number = 5`);
+  assert.ok((await offDefault())?.length, "a partial file list keeps the pin");
+
+  await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'Cargo.toml', 1, 1, 'MODIFIED');`);
+  assert.ok((await offDefault())?.length, "a PR that changes a manifest still has its off-default pin");
+  await recheckOffDefault(db, client, T2);
+  assert.equal(asked, 1, "and it is checked again");
+});
+
 test("a pin checked against a newer head than the mirror's counts no move when the mirror catches up", async () => {
   const { connectDb } = await import("./helpers/raw-db.ts");
   const { recheckOffDefault } = await import("../src/deps/links.ts");
@@ -473,4 +513,78 @@ lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
   assert.equal(await highestNeeded(g, c3, [c3, c1]), c3);
   assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
   assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
+
+  // A running review's start head is kept only when the new head holds it; one git cannot place is left out, never thrown.
+  const { gitStartsUnder } = await import("../src/item/facts.ts");
+  const under = gitStartsUnder(join(dir, "root"), () => g);
+  assert.deepEqual([...await under("lib", 1, c3, [c2, s1])].sort(), [c2, s1].sort(), "a push on top of the review's head");
+  assert.deepEqual([...await under("lib", 1, loose, [c3])], [], "a rewrite: the review's head is not under the new one");
+  assert.deepEqual([...await under("lib", 1, c3, ["not-a-commit", c1])], [c1], "a start that is no commit id is left out");
+  assert.deepEqual([...await under("lib", 1, "not-a-commit", [c1])], [], "an unreadable head keeps none");
+
+  // A full id the clone lacks and cannot fetch (no network here: every fetch fails), as head or as a start; and a merge-base git fails.
+  const offline = (failing: readonly string[] = []): InstanceType<typeof Git> => new Git(async (cmd, args, opts) => {
+    if (args.includes("fetch") || failing.some((c) => args.includes(c))) return { code: 128, stdout: "", stderr: "fatal: refused by the test" };
+    return exec(cmd, args, opts);
+  }, join(dir, "root"), "lib");
+  const missing = "f".repeat(40);
+  const cut = gitStartsUnder(join(dir, "root"), () => offline());
+  assert.deepEqual([...await cut("lib", 1, missing, [c1, c2])], [], "a head the clone cannot fetch keeps none");
+  assert.deepEqual([...await cut("lib", 1, c3, [missing, c1])], [c1], "a start the clone cannot fetch is left out");
+  const unplaced = gitStartsUnder(join(dir, "root"), () => offline(["merge-base"]));
+  assert.deepEqual([...await unplaced("lib", 1, c3, [c1, c2])], [], "a merge-base git fails on is not an ancestor, and nothing is thrown");
+});
+
+test("only a line that states a dependency, or a Depends on section's list, holds an item's work: an issue's and a same-repo PR's links hold, prose, quotes and code do not", async () => {
+  const { holdRefs } = await import("../src/deps/text.ts");
+  const self = { repo: "app", number: 9 };
+  const numbers = (body: string) => holdRefs(body, self, ["app"]).map((k) => `${k.repo}#${k.number}`);
+  assert.deepEqual(numbers("Part of the series.\n\nDepends on #3, #4\nBlocked by: #5."), ["app#3", "app#4", "app#5"]);
+  assert.deepEqual(numbers("## Depends on\n\n- #6\n* #7, #8\nSee the thread.\n\n## Notes\n- #10"), ["app#6", "app#7", "app#8"], "the section's list, up to the next heading");
+  for (const body of [
+    "This depends on #3 for the renderer.", "Depends on #3 and the new API", "> Depends on #3", "```\nDepends on #3\n```", "<!-- Depends on #3 -->",
+    "Depends on other/elsewhere#3", "Depends on lib#3", "Depends on #9",
+  ]) assert.deepEqual(numbers(body), [], body);
+
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { computeLinks } = await import("../src/deps/links.ts");
+  const { loadLinks } = await import("../src/data/deps/index.ts");
+  const db = await connectDb(":memory:");
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
+      ('app', 1, 'issue', 'OPEN', NULL, NULL, NULL, 'Depends on #2, #3, #404'),
+      ('app', 2, 'issue', 'OPEN', NULL, NULL, NULL, ''),
+      ('app', 3, 'pr', 'OPEN', '${"a".repeat(40)}', 'b3', 'acme/app', ''),
+      ('app', 4, 'pr', 'OPEN', '${"b".repeat(40)}', 'b4', 'acme/app', '## Depends on\n- #2'),
+      ('app', 5, 'pr', 'OPEN', '${"c".repeat(40)}', 'b5', 'acme/app', 'This depends on #2 being done first.');`);
+  const at = "2026-11-30T10:00:00Z";
+  for (const n of [1, 4, 5]) await computeLinks(db, { repo: "app", number: n }, at);
+  const from = (await loadLinks(db, [1, 4, 5].map((number) => ({ repo: "app", number })))).from;
+  const shown = (n: number) => (from.get(`app#${n}`) ?? []).map((l) => `${l.on.number}:${l.source}:${l.hold ? "hold" : "merge"}`).sort();
+  assert.deepEqual(shown(1), ["2:body:hold", "3:body:hold"], "an issue's links to an issue and a PR of its repo; an item the mirror does not have holds nothing yet");
+  assert.deepEqual(shown(4), ["2:body:hold"], "a PR's link to an issue of its own repo");
+  assert.deepEqual(shown(5), [], "prose holds nothing");
+  await db.script(`UPDATE items SET body = 'Depends on #3' WHERE repo = 'app' AND number = 1`);
+  const changed = await computeLinks(db, { repo: "app", number: 1 }, at);
+  assert.deepEqual(changed.map((k) => k.number), [2], "the item the text no longer names hears it");
+});
+
+test("a long run of spaces on a Depends on line is read in linear time, and trailing whitespace still holds", async () => {
+  const { holdRefs } = await import("../src/deps/text.ts");
+  const self = { repo: "app", number: 9 };
+  const numbers = (body: string) => holdRefs(body, self, ["app"]).map((k) => `${k.repo}#${k.number}`);
+  const gap = " ".repeat(60_000);
+  const bodies = [`Depends on${gap}x`, `## Depends on${gap}x`, `## Depends on:${gap}#${gap}x`, `## Depends on\n#1${gap}x`];
+  // holdRefs is synchronous, so a timer cannot interrupt a slow one: read the bodies in a child process that the time limit can kill.
+  // The old regexes needed tens of seconds on these bodies; linear ones need milliseconds.
+  const script = `import { holdRefs } from ${JSON.stringify(new URL("../src/deps/text.ts", import.meta.url).href)};
+    const bodies = JSON.parse((await import("node:fs")).readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify(bodies.map((b) => holdRefs(b, { repo: "app", number: 9 }, ["app"]).length)));`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", input: JSON.stringify(bodies), timeout: 10_000 });
+  assert.equal(child.error, undefined, `reading the bodies did not finish within the time limit: ${child.error?.message}`);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), bodies.map(() => 0), "none of the lines is a dependency");
+  assert.deepEqual(numbers("Depends on #3 \nBlocked by: #5. \t"), ["app#3", "app#5"]);
+  assert.deepEqual(numbers("## Depends on: ## \n- #6 \n##  \n- #7"), ["app#6"], "a heading with trailing spaces opens the section, a bare one ends it");
 });

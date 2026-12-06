@@ -46,8 +46,9 @@ export type IssueAsk = {
   (db: Db, id: "discord.issue-questions", input: IssueQuestionsInput): Promise<string | null>;
   (db: Db, id: "discord.issue-draft", input: IssueDraftInput): Promise<string | null>;
 };
+// The call names the repo the person files in: a private one keeps it with people who may write to that repo (NewCall.dataRepos).
 export const askIssueModel: IssueAsk = (async (db: Db, id: "discord.issue-questions", input: IssueQuestionsInput) =>
-  (await askClaude(id, "haiku", [input], db, { maxWaitMs: DISCORD_TAKE_WAIT_MS }))?.text ?? null) as IssueAsk;
+  (await askClaude(id, "haiku", [input], db, { maxWaitMs: DISCORD_TAKE_WAIT_MS, dataRepos: [input.repo] }))?.text ?? null) as IssueAsk;
 
 export async function issueCapUsd(db: Db): Promise<number> {
   const v = Number(await setting(db, ISSUE_CAP_KEY));

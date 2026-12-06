@@ -1,6 +1,6 @@
 // The runner's worker pool: W long-lived worker processes (src/runner/worker-main.ts) that run jobs side by side, so a job costs
-// its own memory and no process, database pool or listening connection of its own. The runner keeps every job's deadline,
-// no-progress stop and cancel (src/runner/runner.ts) and records every end with endJob; the pool maps them onto workers:
+// its own memory and no process, database pool or listening connection of its own. The job host keeps every job's deadline,
+// no-progress stop and cancel (src/runner/job-host.ts) and records every end with endJob; the pool maps them onto workers:
 // - stop: the job stops as SIGTERM stopped its own process (src/runner/exec.ts ScopedJob.stop); `ended` carries its exit code.
 // - kill (a job that did not end within the runner's kill time): its worker is restarted. The worker's other jobs stop
 //   gracefully and resume (endJob with `stopping`); the worker is killed once they ended, or after the kill time.
@@ -19,6 +19,7 @@ import { dbEnv } from "../db/open.ts";
 import { EXCLUSIVE_AT_ONCE, POOL_MAX } from "../db/postgres.ts";
 import { forwardListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
 import { envVar } from "../env.ts";
+import type { JobLease } from "./job-scope.ts";
 import { BEAT_MS, isPoolMessage, POOL_KIND, WORKER_LAG_MAX_MS, type FromWorker, type ToWorker } from "./worker-main.ts";
 
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
@@ -162,9 +163,9 @@ export class WorkerPool {
   /**
    * Starts claimed job `id`: on the fullest worker with fewer than WORKER_PACK jobs, so a few jobs share one worker's memory;
    * once every worker has that many, on a new worker while fewer than `size` run, then on the one with the fewest. Null when no
-   * worker takes one (room() is 0). `onEnd` is called once.
+   * worker takes one (room() is 0). `onEnd` is called once. `lease`: the claim's, which the job's writes are fenced to.
    */
-  start(id: number, logPath: string, deadlineMin: number, onEnd: (e: PoolEnd) => void, step?: string): { pid: number | undefined } | null {
+  start(id: number, logPath: string, deadlineMin: number, onEnd: (e: PoolEnd) => void, step?: string, lease?: JobLease): { pid: number | undefined } | null {
     if (this.#closing) return null;
     const taking = [...this.#workers.values()].filter((x) => this.#takes(x));
     const live = [...this.#workers.values()].filter((x) => !x.retiring && x.killAt === null).length;
@@ -173,14 +174,30 @@ export class WorkerPool {
     w ??= taking.sort((a, b) => a.jobs.size - b.jobs.size)[0];
     if (!w) return null;
     w.jobs.set(id, { id, step: step ?? null, onEnd, killed: false });
-    this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin, ...(step !== undefined && { step }) });
+    this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin, ...(step !== undefined && { step }), ...(lease && { holder: lease.holder, epoch: lease.epoch }) });
     return { pid: w.child.pid };
   }
 
   /** Stops the job (as SIGTERM stopped its process). */
   stop(id: number): void {
     const w = this.#workerOf(id);
-    if (w) this.#send(w, { k: POOL_KIND, op: "stop", id });
+    if (w) this.#stopJob(w, id);
+  }
+
+  /**
+   * Sends the job its stop. A job whose start still waits for its worker to get ready never ran: it ends at once, as a stopped
+   * job, instead of waiting out a worker start that may take longer than the runner's kill time.
+   */
+  #stopJob(w: Worker, id: number): void {
+    const e = w.jobs.get(id);
+    if (!e) return;
+    if (!w.queue.some((m) => m.op === "start" && m.id === id)) {
+      this.#send(w, { k: POOL_KIND, op: "stop", id });
+      return;
+    }
+    w.queue = w.queue.filter((m) => !("id" in m && m.id === id));
+    w.jobs.delete(id);
+    e.onEnd({ code: 143, signal: null, spawnError: null, graceful: w.killAt !== null && !e.killed });
   }
 
   /** The job did not end within the kill time: its worker is restarted, and the job ends as a killed process did. */
@@ -200,7 +217,7 @@ export class WorkerPool {
     if (w.killAt !== null) return;
     w.killAt = Date.now() + this.#o.killAfterMs;
     this.#o.log(`runner: worker ${w.n} (pid ${w.child.pid}) restarts: ${why}; its ${w.jobs.size} jobs stop and resume${w.jobs.size ? `: ${[...w.jobs.values()].map((j) => `${j.id}${j.step ? ` ${j.step}` : ""}`).join(", ")}` : ""}`);
-    for (const id of w.jobs.keys()) this.#send(w, { k: POOL_KIND, op: "stop", id });
+    for (const id of [...w.jobs.keys()]) this.#stopJob(w, id);
     if (!w.jobs.size) this.#killWorker(w);
   }
 
@@ -214,7 +231,7 @@ export class WorkerPool {
     }
   }
 
-  /** Fencing: kills every worker's process group at once, writing nothing (Runner.abandon). */
+  /** Fencing: kills every worker's process group at once, writing nothing (JobHost.abandon, src/runner/job-host.ts). */
   abandon(): void {
     this.#closing = true;
     for (const w of this.#workers.values()) killGroup(w.child.pid, "SIGKILL");

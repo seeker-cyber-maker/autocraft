@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { computeCapacity, feedbackCapacity, podRequest, quotaRoom, toCapNode, toCapPod, type CapNode, type CapPod, type CapacitySettings, type Res } from "../src/build/capacity.ts";
+import { computeCapacity, feedbackCapacity, podRequest, poolRoom, quotaRoom, toCapNode, toCapPod, type CapNode, type CapPod, type CapacitySettings, type Res } from "../src/build/capacity.ts";
 import type { KPod } from "../src/build/kube-api.ts";
+import { BUILD_CLASS_FLOOR } from "../src/build/pods.ts";
+import { FETCH_LABEL, WORKSPACE_APP } from "../src/build/workspace-pods.ts";
 
 const GI = 1024 ** 3;
 const settings: CapacitySettings = { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: -200 };
@@ -44,6 +46,18 @@ test("yield on a pending unschedulable pod above build priority, not below", () 
   assert.equal(cap({ pods: [toCapPod(kpod)] }).yield, true);
 });
 
+test("a workspace's pods never make builds yield; another tenant's pod above the build classes does", () => {
+  const floor = { ...settings, buildPriority: BUILD_CLASS_FLOOR };
+  const pending = (labels: Record<string, string>, priority: number): CapPod => toCapPod({
+    metadata: { name: "p", labels }, spec: { priority },
+    status: { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable" }] },
+  });
+  const workspace = pending({ "app.kubernetes.io/name": WORKSPACE_APP }, 5000);
+  const fetch = pending({ "app.kubernetes.io/name": WORKSPACE_APP, [FETCH_LABEL]: "1" }, 4500);
+  assert.equal(cap({ settings: floor, pods: [workspace, fetch] }).yield, false);
+  assert.equal(cap({ settings: floor, pods: [workspace, fetch, pending({ app: "other" }, 3000)] }).yield, true);
+});
+
 test("quota room caps fit and count", () => {
   const room = quotaRoom([{ metadata: { name: "q" }, status: { hard: { "requests.cpu": "10", "requests.memory": "100Gi" }, used: { "requests.cpu": "7", "requests.memory": "20Gi" } } }]);
   assert.deepEqual(room, req(3, 80));
@@ -82,4 +96,19 @@ test("a control-plane node takes a pod only when no worker has room, even when i
   assert.equal(c.fit(req(32, 4)), "cp", "no worker has room");
   assert.equal(c.take(req(10, 1)), "w");
   assert.equal(c.take(req(10, 1)), "cp");
+});
+
+test("a workspace pool holds what it has plus what fits, under its ceiling, and stops growing while stalled", () => {
+  const ws = { ...req(2, 8), limMem: 16 * GI };
+  const roomy = cap({ nodes: [node("a", 16, 64)] });
+  const size = poolRoom(20, 3, roomy, ws, false);
+  assert.ok(size > 3 && size <= 20, "the pool grows by what fits");
+  assert.equal(poolRoom(4, 3, roomy, ws, false), 4, "the ceiling bounds it");
+  const busy = cap({ nodes: [node("a", 16, 64)], reservations: new Map([["a", req(12, 40)]]) });
+  assert.ok(poolRoom(20, 3, busy, ws, false) < size, "less node room, a smaller pool");
+  const quota = cap({ nodes: [node("a", 16, 64)], quota: { cpu: 4000, mem: Infinity } });
+  assert.ok(poolRoom(20, 3, quota, ws, false) < size, "less quota room, a smaller pool");
+  const limits = cap({ nodes: [node("a", 16, 64)], quota: { cpu: Infinity, mem: Infinity, limMem: 16 * GI } });
+  assert.equal(poolRoom(20, 3, limits, ws, false), 4, "a quota on memory limits bounds it");
+  assert.equal(poolRoom(20, 3, roomy, ws, true), 3, "a stalled pool keeps what it holds");
 });

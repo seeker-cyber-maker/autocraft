@@ -1,5 +1,5 @@
 // The "AutoCraft merge" check run. In a repo whose merge check is on (repo setting `merge_check`), AutoCraft posts it as success
-// on the exact commit it merges right before its merge call (a PR's head for a direct merge, the batch tip for a batch PR), keeps
+// on the exact commit it lands right before the merge train's fast-forward (a car's tip, or a car of one's PR head), keeps
 // it in progress with the item's place in the queue or its current step while the item is approved for merge, and completes it
 // neutral with the reason once the item leaves the queue. A ruleset that requires the check from the app lets only AutoCraft
 // merge. Every write goes through src/github/write.ts with the app's installation token, which is what a ruleset pins.
@@ -10,7 +10,7 @@ import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts"
 import { rateLimited } from "../github/unsent.ts";
 import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
 import { anyOpenMergeCheck, clearMergeCheckUnseen, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
-import { enqueue } from "../effects/outbox.ts";
+import { enqueue, type OutboxBatch } from "../effects/outbox.ts";
 import { pendingEffectItems } from "../data/effects/index.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { AUTO_RULE, itemId, MERGE_CHECK_NAME, type ItemKey, type View } from "../item/contract.ts";
@@ -80,7 +80,7 @@ export const DENIED_REASON = `the GitHub App needs the Checks: write permission 
  * the merge call, so a ruleset that requires the check lets exactly that commit merge. Never throws: a failure is returned, and the
  * merge waits for the next try.
  */
-export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge">, exec: Exec, o: { repo: string; number: number; head: string; text: string; details?: Record<string, unknown> }): Promise<CheckPosted> {
+export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; text: string; details?: Record<string, unknown> }): Promise<CheckPosted> {
   try {
     const prev = await loadMergeCheck(db, o.repo, o.number);
     const r = await send(db, w, g, exec, "merge-check", prev, { repo: o.repo, number: o.number, head: o.head, status: "success", text: o.text, final: false }, o.details ?? {});
@@ -109,9 +109,10 @@ export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | 
 export type WantedCheck = { head: string; status: MergeCheckStatus; text: string; final: boolean };
 
 /** The one line of an item in the queue: its car with the CI minutes left, its place, its batch, or its current step. */
-export function queueText(v: Pick<View, "headline" | "label"> & { queue: View["queue"] }): string {
+export function queueText(v: Pick<View, "public" | "label"> & { queue: View["queue"] }): string {
   const q = v.queue;
-  if (!q) return clip(v.headline || v.label);
+  // The check run is public on GitHub: the state's public form, never its runner or infrastructure detail.
+  if (!q) return clip(v.public || v.label);
   if (q.car) {
     const car = t("Car {index} in the merge train", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
     if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
@@ -125,7 +126,7 @@ export function queueText(v: Pick<View, "headline" | "label"> & { queue: View["q
  * completed when it leaves the queue: success once merged, neutral with the reason otherwise. An item with no check posted yet
  * gets one only while it is in the queue of a repo whose check is on.
  */
-export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "headline" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
+export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "public" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
   const { view: v, row } = o;
   if (!v) return null;
   const open = row && !row.final ? row : null;
@@ -173,12 +174,30 @@ type MergeCheckEffect = Extract<Effect, { kind: "merge-check" }>;
  */
 export type CheckScope = { repos?: readonly string[]; items?: readonly ItemKey[]; changedSince?: string; sweep?: boolean };
 
-/** What each candidate (src/data/merge/checks.ts mergeCheckCandidates) should show, with its check as last posted. */
-async function wantedOf(db: Db, at: string, o: CheckScope): Promise<{ item: ItemKey; changedAt: string; row: MergeCheckRow | null; want: WantedCheck | null }[]> {
-  const { on, dry } = await checkRepos(db);
+/**
+ * What the writes of one batch of an outbox run share (src/effects/outbox.ts OutboxBatch): the repos' settings and the views of every
+ * item with a `merge-check` row in the batch, read once at its first merge-check write. Each write still reads its own item's head and posted check.
+ */
+type CheckBatch = { repos: { on: Set<string>; dry: Set<string> }; open: boolean; views: Map<string, View> };
+
+function checkBatch(db: Db, batch: OutboxBatch, at: string): Promise<CheckBatch> {
+  return batch.memo("merge-check", async () => {
+    const repos = await checkRepos(db);
+    const open = [...repos.on].some((r) => !repos.dry.has(r)) || (await anyOpenMergeCheck(db));
+    const items = new Map(batch.rows.filter((r) => r.effect.kind === "merge-check").map((r) => [itemId(r.effect.item), r.effect.item] as const));
+    const shown = open && items.size ? await views(db, [...items.values()], { now: at, history: false }) : new Map<string, View>();
+    return { repos, open, views: shown };
+  });
+}
+
+type Wanted = { item: ItemKey; changedAt: string; row: MergeCheckRow | null; want: WantedCheck | null; view: View | null };
+
+/** What each candidate (src/data/merge/checks.ts mergeCheckCandidates) should show, with its check as last posted and the view it was read from. */
+async function wantedOf(db: Db, at: string, o: CheckScope, shared?: CheckBatch): Promise<Wanted[]> {
+  const { on, dry } = shared?.repos ?? await checkRepos(db);
   const live = [...on].filter((r) => !dry.has(r));
   // Nothing to post and nothing to complete: no repo's check is on and every posted check is final.
-  if (!live.length && !(await anyOpenMergeCheck(db))) return [];
+  if (!live.length && !(shared ? shared.open : await anyOpenMergeCheck(db))) return [];
   let scope: { repos?: readonly string[]; items?: readonly ItemKey[] } = o;
   if (o.changedSince !== undefined || o.sweep) {
     const due = await mergeCheckDueRepos(db, live, o.sweep ? { sweep: true } : { since: o.changedSince! });
@@ -187,8 +206,12 @@ async function wantedOf(db: Db, at: string, o: CheckScope): Promise<{ item: Item
   const cands = (await mergeCheckCandidates(db, live, scope)).filter((c) => !dry.has(c.item.repo));
   if (!cands.length) return [];
   // The check's line reads the item's state, step and place in the queue, never its history.
-  const shown = await views(db, cands.map((c) => c.item), { now: at, history: false });
-  return cands.map((c) => ({ item: c.item, changedAt: c.changedAt, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view: shown.get(itemId(c.item)) ?? null, head: c.head, row: c.row }) }));
+  const missing = cands.filter((c) => !shared?.views.has(itemId(c.item))).map((c) => c.item);
+  const loaded = missing.length ? await views(db, missing, { now: at, history: false }) : new Map<string, View>();
+  return cands.map((c) => {
+    const view = shared?.views.get(itemId(c.item)) ?? loaded.get(itemId(c.item)) ?? null;
+    return { item: c.item, changedAt: c.changedAt, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view, head: c.head, row: c.row }), view };
+  });
 }
 
 /**
@@ -210,7 +233,8 @@ export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope =
     if (pending.has(itemId(item))) continue;
     effects.push({ item, as: null, key: null, kind: "merge-check", head: want.head, status: want.status, text: want.text });
   }
-  return effects.length ? (await enqueue(db, effects, at)).length : 0;
+  // One write for all of them: on Postgres the writer lock is taken once, not once per effect.
+  return effects.length ? (await db.write(() => enqueue(db, effects, at))).length : 0;
 }
 
 const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
@@ -218,12 +242,16 @@ const byPerson = (login: string | null | undefined): boolean => !!login && login
 /**
  * The sender of the `merge-check` effect (install it with installEffectWriters). It writes what the item should show when it is
  * sent, not what the effect was queued with: a merge since may have posted success, or the item may have left the queue.
+ * `batch`: the outbox batch it is sent in, whose merge-check writes read the repos' settings and their items' views once (checkBatch).
+ * With a batch the view comes from the batch's first merge-check write, so a check written later in the batch
+ * can show a state a few seconds old; the next queue pass rewrites a stale check. The item's head and posted check are read for
+ * each write.
  */
-export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date } = {}): Promise<{ posted: boolean; skipped?: string }> {
+export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; batch?: OutboxBatch } = {}): Promise<{ posted: boolean; skipped?: string }> {
   const at = (o.now?.() ?? new Date()).toISOString();
-  const [now] = await wantedOf(db, at, { items: [e.item] });
+  const [now] = await wantedOf(db, at, { items: [e.item] }, o.batch ? await checkBatch(db, o.batch, at) : undefined);
   if (!now?.want || same(now.row, now.want)) return { posted: false, skipped: "nothing to change" };
-  const shown = (await views(db, [e.item], { now: at, history: false })).get(itemId(e.item));
+  const shown = now.view;
   // An item a person started or approved needs no switch for its check: their approval is the merge's. The automatic rule is not a person.
   // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
   const g = await guardRepo(db, e.item.repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });

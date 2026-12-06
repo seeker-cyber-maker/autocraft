@@ -2,7 +2,7 @@
 import type { Db } from "../src/db/index.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, loadItemRow, postMergeFindingOf, writeItemRow } from "../src/data/item/index.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
 import type { ItemRow } from "../src/item/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
@@ -61,37 +61,64 @@ test("a clean update or a hand-merged item starts no post-merge review and files
   await tdb.close();
 });
 
-test("a post-merge review's regression finding files an issue and hands it to the automatic fix", async () => {
+test("a post-merge review's classed blocking findings, security and data loss too, file issues and go to the automatic fix", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   await approvedRow(db);
-  // A blocking finding neither Jev nor Haiku could class pauses the repo's merges instead (src/task/review/classify.ts).
+  // A blocking finding neither Jev nor Haiku could class is filed only (src/task/review/classify.ts).
   const effects = await postMergeEffects(db, ITEM, 5, {
     summary: "s", findings: [
       { title: "Drops the last row", detail: "The loop stops one early.", blocking: true, class: "regression" },
+      { title: "Token printed in the log", detail: "The token reaches the log.", blocking: true, class: "security" },
+      { title: "Deletes drafts on quit", detail: "Quit removes unsaved drafts.", blocking: true, class: "data-loss" },
       { title: "Rename it", detail: "Naming.", blocking: false },
       { title: "Odd lock order", detail: "Unclear.", blocking: true },
     ],
   });
-  assert.equal(effects.length, 3);
-  assert.deepEqual(effects.map((e) => e.kind === "open-issue" && e.regression === true), [true, false, false], "only a classed regression goes to the automatic fix");
+  assert.equal(effects.length, 5);
+  const issues = effects.flatMap((e) => (e.kind === "open-issue" ? [e] : []));
+  assert.deepEqual(issues.map((e) => e.regression === true), [true, true, true, false, false], "every classed blocking finding goes to the automatic fix");
+  const plain = issues.find((e) => e.body.includes("The loop stops one early."))!;
+  const security = issues.find((e) => e.body.includes("The token reaches the log."))!;
+  const loss = issues.find((e) => e.body.includes("Quit removes unsaved drafts."))!;
+  assert.ok(security.title.startsWith("Security:") && security.title.includes("Token printed in the log"), "the security issue names its class in the title");
+  assert.ok(loss.title.startsWith("Data loss:"), "so does the data-loss issue");
+  assert.ok(/security/i.test(security.body.split("\n")[0]!) && security.body.split("\n")[0]!.includes(`#${ITEM.number}`), "its first line names the class and links the merged PR");
+  assert.ok(/data loss/i.test(loss.body.split("\n")[0]!));
+  assert.ok(!/security|data loss/i.test(plain.title + plain.body.split("\n")[0]!), "a regression's issue reads as before");
   await enqueue(db, effects, AT);
-  await runOutbox(db, AT, { send: async () => ({ ok: true, result: { number: 42, url: "u" } }) });
-  // onRegression got past its gates (setting on, an approver to run as) and took the filed issue: its row exists. The implement
-  // command itself is applied by the reducer once the mirror has the issue.
-  assert.ok(await loadItemRow(db, { repo: ITEM.repo, number: 42 }), "the regression issue is taken up for the automatic fix");
+  // The repo is tracked and the mirror has the issues as they are filed, so the reducer applies each automatic fix's command.
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: ITEM.repo, added_by: "op", added_at: AT, pipeline: 1 }));
+  for (let i = 41; i <= 45; i++) await q.run(q.k.insertInto("main.items").values({ repo: ITEM.repo, number: i, kind: "issue", state: "OPEN", author: "lee", title: `Issue ${i}`, body: "" }));
+  let n = 40;
+  const numbers = new Map<string, number>();
+  await runOutbox(db, AT, { send: async (_db, row) => {
+    const num = ++n;
+    if (row.effect.kind === "open-issue") numbers.set(row.effect.title, num);
+    return { ok: true, result: { number: num, url: "u" } };
+  } });
+  // onPostMergeFinding got past its gates (setting on, an approver to run as) and took the filed issue: its row exists. The
+  // implement command itself is applied by the reducer once the mirror has the issue.
+  const securityIssue = { repo: ITEM.repo, number: numbers.get(security.title)! };
+  assert.ok(await loadItemRow(db, securityIssue), "the security issue is taken up for the automatic fix");
+  assert.deepEqual(await postMergeFindingOf(db, securityIssue), { merged: ITEM, class: "security" }, "its fix finds the merged PR and the class");
+  assert.equal(await postMergeFindingOf(db, { repo: ITEM.repo, number: numbers.get(issues[3]!.title)! }), null, "an unclassed finding's issue is no automatic fix");
+  // A later review of the item repeating a classed finding's text without its class files nothing again.
+  const later = await postMergeEffects(db, ITEM, 6, { summary: "s", findings: [{ title: "Token printed in the log", detail: "Again.", blocking: false }] });
+  assert.equal(later.length, 0, "the class prefix does not make the same finding new");
   await tdb.close();
 });
 
-test("one merged item starts at most the set number of automatic regression fixes", async () => {
+test("one merged item starts at most the set number of automatic follow-up fixes, of any class", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   await writeSetting(db, "postmerge_followup_implement_max", "1");
   await approvedRow(db);
   const effects = await postMergeEffects(db, ITEM, 5, {
-    summary: "s", findings: [{ title: "Drops the last row", detail: "Stops early.", blocking: true, class: "regression" }, { title: "Loses the cache", detail: "Never kept.", blocking: true, class: "regression" }],
+    summary: "s", findings: [{ title: "Drops the last row", detail: "Stops early.", blocking: true, class: "regression" }, { title: "Loses the cache", detail: "Never kept.", blocking: true, class: "data-loss" }],
   });
   await enqueue(db, effects, AT);
   let n = 40;

@@ -58,3 +58,29 @@ test("qualifiers in the search filter the v2 Items list and the named searches c
     assert.equal(counts[id], (await numbers(preset.query)).length, id);
   }
 });
+
+test("wait: lists the items waiting on that kind; unmoved: the open items whose item has not been updated for that long", async () => {
+  const w = (current = await (await world()).repo());
+  const now = Date.now();
+  const ago = (h: number) => new Date(now - h * 3_600_000).toISOString();
+  // number, state, wait kind, hours since the row last changed
+  const rows: [number, string, string | null, number][] = [[1, "waiting", "ci", 3], [2, "waiting", "ci", 0.5], [3, "waiting", "author", 5], [4, "working", null, 4], [5, "working", null, 1], [6, "merged", null, 9], [7, "asking", null, 3]];
+  for (const [n, state, wait, h] of rows) {
+    await w.pr(n);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, wait_kind, wait_ref, wait_since, updated_at) VALUES ('app', ?, 'pr', ?, ?, ?, ?, ?, ?)`)
+      .run(n, state, state === "merged" ? null : "review", wait, wait ? "x" : null, wait ? ago(h) : null, ago(h));
+  }
+  const numbers = async (text: string) => {
+    const s = readSearch(text, ["app"], null, false);
+    assert.deepEqual(s.unknown, [], text);
+    const page = await loadCoreList(w.db, { repos: ["app"], limit: 50, query: s.query, reader: { login: null, staff: false }, ...s.search });
+    return page.items.map((i) => i.number).sort();
+  };
+  assert.deepEqual(await numbers("wait:ci"), [1, 2]);
+  assert.deepEqual(await numbers("wait:ci,author"), [1, 2, 3]);
+  assert.deepEqual(await numbers("-wait:ci"), [3, 4, 5, 6, 7], "items that wait on nothing are kept");
+  assert.deepEqual(await numbers("unmoved:2h"), [1, 3, 4, 7], "fresh rows and merged items are left out");
+  assert.deepEqual(await numbers("wait:ci unmoved:2h"), [1]);
+  assert.deepEqual(await numbers("unmoved:2h -autocraft:running"), [1, 3, 7]);
+  assert.deepEqual(readSearch("wait:nothing unmoved:0h unmoved:999h", ["app"], null, false).unknown, ["wait:nothing", "unmoved:0h", "unmoved:999h"]);
+});

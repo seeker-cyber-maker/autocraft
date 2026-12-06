@@ -37,7 +37,7 @@ test("CI reads transient only when every failing check timed out or was cancelle
   assert.equal(read([run("test", "TIMED_OUT"), run("build", "FAILURE", 8)]).transient, false);
   assert.equal(read([run("test", "FAILURE"), run("lint", "SUCCESS")], ["test"]).state, "green");
   assert.equal(read([run("sonarcloud / Tests 3/4", "FAILURE"), run("lint", "SUCCESS")], ["sonarcloud / *"]).state, "green", "a prefix entry matches the workflow's shards");
-  assert.equal(ciSummary({ head: "new", stored: { head: "h", overall: "success", checks: [run("lint", "SUCCESS")] }, optional: [], noCi: false, approvedRunsPending: false }).state, "unreported");
+  assert.equal(ciSummary({ head: "new", stored: { head: "h", overall: "success", checks: [run("lint", "SUCCESS")] }, optional: [], noCi: false, approvedRunsPending: false }).state, "unread", "a reading at an older head leaves the head unread");
 });
 
 test("fork runs after a delta review accepted the author's change to .github/ wait for a person, with no approve-runs effect", async () => {

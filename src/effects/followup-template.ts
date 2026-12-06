@@ -6,7 +6,29 @@ import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts
 export const ISSUE_TITLE_MAX = 120;
 export const ISSUE_BODY_MAX = 6000;
 
-export const ISSUE_TEMPLATE = "_AI-generated issue ({model}). Not a maintainer decision._\n\nFollow-up to #{number}.\n\n{body}\n\nLocation: `{file}:{line}` (only when the finding names a file)";
+// {found} is empty, or, for a security or data-loss finding of a post-merge review, ", which merged: its post-merge review found a security problem" (or "data loss").
+export const ISSUE_TEMPLATE = "_AI-generated issue ({model}). Not a maintainer decision._\n\nFollow-up to #{number}{found}.\n\n{body}\n\nLocation: `{file}:{line}` (only when the finding names a file)";
+
+/** The post-merge finding classes a follow-up names in its title and first line, so maintainers see them in the item queue. */
+export type NamedClass = "security" | "data-loss";
+export const isNamedClass = (c: string | undefined): c is NamedClass => c === "security" || c === "data-loss";
+const CLASS_PREFIX: Record<NamedClass, string> = { security: "Security: ", "data-loss": "Data loss: " };
+/** What the post-merge review found, as the follow-up's text says it. */
+export const CLASS_FOUND: Record<NamedClass, string> = { security: "a security problem", "data-loss": "data loss" };
+
+/** `title` without a class prefix, so a classed finding and the same text unclassed read as one finding. */
+export const classless = (title: string): string => {
+  for (const prefix of Object.values(CLASS_PREFIX)) if (title.toLowerCase().startsWith(prefix.toLowerCase())) return title.slice(prefix.length);
+  return title;
+};
+/** `title` as filed under each class prefix, and as it is. */
+export const classVariants = (title: string): string[] => [title, ...Object.keys(CLASS_PREFIX).map((c) => classTitle(c as NamedClass, title))];
+
+/** `title` with the class's prefix (unless it starts with it already), cut to `max`. */
+export function classTitle(cls: NamedClass, title: string, max = ISSUE_TITLE_MAX): string {
+  const prefix = CLASS_PREFIX[cls];
+  return cleanLine(title.toLowerCase().startsWith(prefix.toLowerCase()) ? title : `${prefix}${title}`, max);
+}
 
 /**
  * Public text outside code: no raw HTML, no URLs, Markdown links reduced to their text, and no issue
@@ -41,9 +63,13 @@ export function refusal(texts: string[], login: string): string | null {
   return null;
 }
 
-/** `from`: the pull request as named in another repo's issue (`owner/repo#n`); `#n` in the item's own repo. */
-export function issueBody(o: { number: number; body: string; file: string | null; line: number | null; from?: string }): string {
+/**
+ * `from`: the pull request as named in another repo's issue (`owner/repo#n`); `#n` in the item's own repo. `found`: the class
+ * of the post-merge finding it follows up, named in the first line.
+ */
+export function issueBody(o: { number: number; body: string; file: string | null; line: number | null; from?: string; found?: NamedClass }): string {
   const where = o.file ? `\n\nLocation: \`${o.file.replace(/`/g, "")}${o.line ? `:${o.line}` : ""}\`` : "";
   const text = `${cleanBody(o.body)}${where}`.slice(0, ISSUE_BODY_MAX);
-  return `Follow-up to ${o.from ?? `#${o.number}`}.\n\n${text}\n`;
+  const found = o.found ? `, which merged: its post-merge review found ${CLASS_FOUND[o.found]}` : "";
+  return `Follow-up to ${o.from ?? `#${o.number}`}${found}.\n\n${text}\n`;
 }

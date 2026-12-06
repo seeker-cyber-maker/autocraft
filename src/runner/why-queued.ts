@@ -5,7 +5,8 @@
 // (src/remote/queue-view.ts), the line the Work queue shows. Work none of them holds gets no reason. What only the runner process
 // knows is not read: its job ceiling counts its own processes against a capacity it reads itself, and a Claude job still preparing
 // its call holds a slot only inside it, so a job that waits only for those shows no reason. One reading of the runners and the
-// model queue serves every question.
+// model queue serves every question. A queued item task: for each Task Runner login its route considers, whether routing takes it
+// now and why not (src/runner/core-route.ts runnerReasons), over the same view the item's facts read.
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { loadJobs, loadLiveJobs } from "../data/jobs/index.ts";
 import type { LiveJob } from "../data/jobs/types.ts";
@@ -24,6 +25,12 @@ import { jobBlockOf, STEP_PARALLEL_KEY, untakenTest, wantOf, type Active, type J
 import { jobCalls } from "./runner.ts";
 import { admission, admit, roomGated, stalledTaskJobs, startRooms, taskCounts } from "./admission.ts";
 import { knownStep, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
+import { aheadFor, runnerReasons, viewFor, type RunnerReason } from "./core-route.ts";
+import { liveTasks, queuedRouteCands } from "../data/task/index.ts";
+import { loadItemRow, loadItemRows } from "../data/item/index.ts";
+import { loadQuiet } from "../data/security/index.ts";
+import { itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
+import { HARNESS_KINDS, type Task, type TaskKind } from "../task/contract.ts";
 
 /** One queued job or model call about an item: `title` its stage (or step) as the item page names it, `since` when it was queued; `why` one short line, or null when no rule holds it back. */
 export type QueuedWork = { kind: "job" | "call"; id: number; step: string; title: string; since: string; why: string | null; /** A call's tier. */ tier?: Tier };
@@ -119,4 +126,46 @@ function blockLine(b: JobBlock, q: LiveJob, shown: boolean): string {
   if (b.kind === "mutex") return t("Waiting for {step}, which does not run at the same time", { step: titleOf(b.job.step) });
   if (b.job.repo === q.repo && b.job.number === q.number) return t("Waiting for another job on this item");
   return shown && b.job.repo ? t("Waiting for another {step} job on {repo}", { step: titleOf(q.step), repo: b.job.repo }) : t("Waiting for another {step} job", { step: titleOf(q.step) });
+}
+
+// ---- why each Task Runner does or does not take an item's queued task -----------------------------------------------------------
+
+/** A queued item task and each login's answer for it (runnerReasons); `since`: when its runner wait started, else when it was queued. */
+export type TaskRunnerReasons = { taskId: number; kind: TaskKind; item: ItemKey; since: string; reasons: RunnerReason[] };
+
+/** When a queued task has waited since: its item's runner wait for it, else its creation. */
+const sinceOf = (task: Task, row: ItemRow): string =>
+  row.wait?.kind === "runner" && (row.wait.detail.taskId === undefined || row.wait.detail.taskId === task.id) ? row.wait.since : task.createdAt;
+
+/**
+ * For each queued model task of the item, each login's answer (runnerReasons) over the view the item's facts read (aheadFor and
+ * viewFor: the routing pass this process kept, else the runners' room). Empty, with no read of the runners, for an item with no
+ * queued model task. The answers name logins: staff only.
+ */
+export async function taskRunnerReasons(db: Db, item: ItemKey, nowMs: number = Date.now()): Promise<TaskRunnerReasons[]> {
+  const tasks = (await liveTasks(db, item)).filter((x) => x.state === "queued" && !HARNESS_KINDS.includes(x.kind));
+  if (!tasks.length) return [];
+  const id = itemId(item);
+  const [row, quiet, ahead] = await Promise.all([loadItemRow(db, item), loadQuiet(db, [id]), aheadFor(db, nowMs)]);
+  if (!row) return [];
+  const v = viewFor(ahead, id, row);
+  return tasks.map((task) => ({ taskId: task.id, kind: task.kind, item, since: sinceOf(task, row), reasons: runnerReasons(v, { task, row, quiet: quiet.size > 0 }) }));
+}
+
+/**
+ * Every queued model task whose item waits for a Task Runner for it, with each login's answer, from one reading of the runners:
+ * the self-evaluation's runner-wait detector reads it (src/eval/detect.ts).
+ */
+export async function runnerWaitsNow(db: Db, nowMs: number = Date.now()): Promise<TaskRunnerReasons[]> {
+  const cands = (await queuedRouteCands(db)).filter(({ task, row }) => row.wait?.kind === "runner" && !HARNESS_KINDS.includes(task.kind));
+  if (!cands.length) return [];
+  const keys = [...new Map(cands.map(({ task }) => [itemId(task.item), task.item])).values()];
+  const [rows, quiet, ahead] = await Promise.all([loadItemRows(db, keys), loadQuiet(db, keys.map(itemId)), aheadFor(db, nowMs)]);
+  const out: TaskRunnerReasons[] = [];
+  for (const { task } of cands) {
+    const id = itemId(task.item), row = rows.get(id);
+    if (row?.wait?.kind !== "runner" || (row.wait.detail.taskId !== undefined && row.wait.detail.taskId !== task.id)) continue;
+    out.push({ taskId: task.id, kind: task.kind, item: task.item, since: row.wait.since, reasons: runnerReasons(viewFor(ahead, id, row), { task, row, quiet: quiet.has(id) }) });
+  }
+  return out;
 }

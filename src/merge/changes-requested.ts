@@ -12,7 +12,7 @@ import type { Querier } from "../mirror.ts";
 import { ownerOf } from "../owners.ts";
 import { markGateFailures, saveGates } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, type ItemRow } from "../item/contract.ts";
+import { AUTO_RULE, type ItemRow, type StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { FORMAL_REVIEWS, gateRow, writerReviews, type FormalNode, type WriterReview } from "./writer-reviews.ts";
 
@@ -67,6 +67,26 @@ export function heldBy(reviews: readonly WriterReview[], instructed: Instruction
   return [...out].sort();
 }
 
+/**
+ * The changes-requested reviews that hold the PR (heldBy's rule) with their node ids, by reviewer; a review of a stored reading
+ * with no id or no submission time is left out, so the takeover (src/task/takeover.ts) waits for a reading that has them.
+ */
+export function standingReviews(reviews: readonly WriterReview[], instructed: Instructions): StandingReview[] {
+  const by = new Set(heldBy(reviews, instructed));
+  return reviews.flatMap((r) => (r.state === "CHANGES_REQUESTED" && by.has(r.login) && r.id && r.at ? [{ id: r.id, login: r.login, at: r.at }] : []))
+    .sort((a, b) => (a.login < b.login ? -1 : a.login > b.login ? 1 : 0));
+}
+
+/**
+ * The review takeover's clock: the latest of the standing reviews and the author's last activity (a push, a comment, a review or
+ * a reply on a review thread), from which review_takeover_hours count. Null with no standing review.
+ */
+export function takeoverClock(reviews: readonly StandingReview[], authorActiveAt: string | null): string | null {
+  if (!reviews.length) return null;
+  const at = Math.max(...reviews.map((r) => Date.parse(r.at)), authorActiveAt ? Date.parse(authorActiveAt) : -Infinity);
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+}
+
 /** Why the review of `by` holds the PR. */
 export const heldReason = (by: readonly string[]): string => `changes requested by a maintainer (${by.join(", ")})`;
 
@@ -97,6 +117,20 @@ export async function readGate(db: Db, q: Querier, repo: string, number: number,
   return { reviews };
 }
 
+let reviewIdsClient: Querier | undefined;
+
+/**
+ * A live read of a PR's writer reviews for a stored reading that lacks a holding review's id or submission time (item facts, after
+ * the step that found it): a success is stored like any reading, so the takeover's time follows from it; a failure counts no failed
+ * read, since nothing waits on this one. The client does not wait out a rate limit inside the reducer's late reads.
+ */
+export async function readReviewIds(db: Db, repo: string, number: number): Promise<void> {
+  // Loaded here: the mirror module sits above the item core, which calls this.
+  const { Client } = await import("../mirror.ts");
+  const reviews = await readReviews(reviewIdsClient ??= new Client(1000, undefined, { waits: false }), repo, number, (line) => console.warn(line));
+  if (reviews) await saveGates(db, [gateRow(repo, number, reviews, new Date().toISOString())]);
+}
+
 /**
  * Just before a merge lands: a live read of the PR's writer reviews (readGate). `blocked`: why a writer's review holds the PR
  * (heldBy with `instructed`); the caller must not land it. `failures`: on a failed read, the failed reads in a row so far; the
@@ -107,4 +141,48 @@ export async function liveGateChecked(db: Db, q: Querier, repo: string, number: 
   if ("failures" in r) return r;
   const by = heldBy(r.reviews, o.instructed ?? new Map());
   return { blocked: by.length ? heldReason(by) : null };
+}
+
+/**
+ * A standing review as a review takeover reads it live (src/task/takeover.ts): its state now, its body, the commit it was made at,
+ * and the reviewer's own review threads that are still unresolved, each with where it sits and its latest comments.
+ */
+export type ReviewText = {
+  id: string; login: string; state: string; body: string; commit: string | null; at: string | null;
+  threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[] }[];
+};
+
+/** The reviews by node id, and the PR's review threads (the first comment's review tells whose thread it is). */
+export const REVIEW_TEXTS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $ids: [ID!]!) {
+  nodes(ids: $ids) { ... on PullRequestReview { id state body submittedAt author { login } commit { oid } } }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 100) { nodes { isResolved isOutdated path line comments(last: 20) { nodes { author { login } body pullRequestReview { id } } } } }
+  } }
+}`;
+
+type ReviewTextsJson = {
+  nodes?: ({ id?: string; state?: string; body?: string | null; submittedAt?: string | null; author?: { login?: string } | null; commit?: { oid?: string } | null } | null)[];
+  repository?: { pullRequest?: { reviewThreads?: { nodes?: ({ isResolved?: boolean; isOutdated?: boolean; path?: string; line?: number | null; comments?: { nodes?: ({ author?: { login?: string } | null; body?: string | null; pullRequestReview?: { id?: string } | null } | null)[] } } | null)[] } } | null } | null;
+};
+
+/**
+ * Reads the reviews `ids` of a PR live, with the reviewer's unresolved review threads: those the reviewer wrote in, in this review
+ * or another. A review GitHub no longer returns is left out. Throws what the querier throws.
+ */
+export async function readReviewTexts(q: Querier, repo: string, number: number, ids: readonly string[]): Promise<ReviewText[]> {
+  if (!ids.length) return [];
+  const res = (await q.query(REVIEW_TEXTS_QUERY, { owner: ownerOf(repo), name: repo, number, ids: [...ids] })) as ReviewTextsJson | null;
+  const threads = res?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+  return (res?.nodes ?? []).flatMap((n): ReviewText[] => {
+    if (!n?.id || !n.author?.login || !n.state) return [];
+    const login = n.author.login.toLowerCase();
+    const mine = threads.filter((t) => t && !t.isResolved && (t.comments?.nodes ?? []).some((c) => c?.pullRequestReview?.id === n.id || c?.author?.login?.toLowerCase() === login));
+    return [{
+      id: n.id, login: n.author.login, state: n.state, body: n.body ?? "", commit: n.commit?.oid ?? null, at: n.submittedAt ?? null,
+      threads: mine.map((t) => ({
+        path: t!.path ?? "", line: t!.line ?? null, outdated: t!.isOutdated === true,
+        comments: (t!.comments?.nodes ?? []).flatMap((c) => (c?.author?.login ? [{ author: c.author.login, body: c.body ?? "" }] : [])),
+      })),
+    }];
+  });
 }
