@@ -92,6 +92,8 @@ export const steps: StepDef[] = [
     params: [{ name: "ms", label: "Milliseconds", kind: "int", min: 0, max: 600000, default: 200 }],
     run: async (ctx) => {
       await sleep(Number(ctx.params.ms));
+      // Stored before it blocks, with no turn of the event loop in between: once a test reads it, a stop goes unread.
+      await queryDb(ctx.db).prepare("UPDATE jobs SET progress = 'blocking' WHERE id = ?").run(ctx.job.id);
       for (;;) { /* ignores the stop */ }
     },
   },

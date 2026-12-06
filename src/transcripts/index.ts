@@ -219,10 +219,12 @@ export function entriesOf(at: string | null, ev: any): TranscriptEntry[] {
     case "assistant":
     case "user": {
       const content = ev.message?.content;
-      if (typeof content === "string") return [e(ev.type === "user" ? "user" : "text", content)];
+      // A steer message the Task Runner wrote to the running harness (protocol TaskBundle.steer) names its sender.
+      const sender = ev.type === "user" && typeof ev.steer?.by === "string" && ev.steer.by ? { name: ev.steer.by.slice(0, 100) } : {};
+      if (typeof content === "string") return [e(ev.type === "user" ? "user" : "text", content, sender)];
       if (!Array.isArray(content)) return [];
       return content.flatMap((b: any): TranscriptEntry[] => {
-        if (b?.type === "text") return [e(ev.type === "user" ? "user" : "text", String(b.text ?? ""))];
+        if (b?.type === "text") return [e(ev.type === "user" ? "user" : "text", String(b.text ?? ""), sender)];
         if (b?.type === "thinking") return [e("thinking", String(b.thinking ?? ""))];
         if (b?.type === "tool_use") return [e("tool", JSON.stringify(b.input ?? null, null, 2), { name: String(b.name ?? "tool"), ...idOf(b.id) })];
         if (b?.type === "tool_result") return [e("result", asText(b.content), { ...idOf(b.tool_use_id), ...(b.is_error === true && { isError: true }) })];

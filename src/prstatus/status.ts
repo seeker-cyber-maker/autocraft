@@ -4,8 +4,9 @@
 import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import type { Part, View, ViewPlan } from "../item/contract.ts";
+import type { Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
 import { planLines } from "../task/plan.ts";
+import { fenceFor } from "../task/investigate.ts";
 
 export const MARKER = "<!-- autocraft:pr-status -->";
 /** Places up to this one show as a number; the others show as "in the merge queue". */
@@ -30,6 +31,87 @@ export function planSection(p: ViewPlan): string {
   return [`<details><summary>${head}</summary>`, "", ...lines, "", "</details>"].join("\n");
 }
 
+/** The most characters of an investigation's output or test the status comment shows; the item page shows them whole. */
+export const INVESTIGATION_TEXT_MAX = 2000;
+
+/** Model text in a fenced block: the fence is longer than any run of backticks in it, and it is cut at INVESTIGATION_TEXT_MAX. */
+function codeBlock(s: string): string {
+  const text = s.length > INVESTIGATION_TEXT_MAX ? `${s.slice(0, INVESTIGATION_TEXT_MAX)}\n…` : s;
+  const fence = fenceFor(text);
+  return `${fence}\n${text}\n${fence}`;
+}
+
+/** The verdict of an investigation in words, as its heading says it. */
+function verdictText(v: ViewInvestigation["investigation"]["verdict"]): string {
+  switch (v) {
+    case "confirmed": return t("reproduced");
+    case "cannot-reproduce": return t("could not reproduce");
+    case "already-fixed": return t("already fixed");
+    case "not-a-bug": return t("not a bug");
+  }
+}
+
+/** Model prose in the comment: one line, no mentions or HTML, and no item reference (`#12`), which would link and notify that item. */
+const prose = (s: string): string => plain(s.replace(/\s+/g, " ").trim()).replace(/(?<![A-Za-z0-9&/])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
+/** Model text as inline code: one line, with no backtick to end the span. */
+const inline = (s: string): string => `\`${s.replace(/\s+/g, " ").trim().replace(/`/g, "'")}\``;
+
+/**
+ * The investigation section: its heading with the verdict, then, folded, the root cause with its file and line, the reproduction's
+ * commands and output, and the failing test. Model prose has no mentions, HTML or item references; code is fenced. Each part is a
+ * block of its own, so no line runs on into a list before it.
+ */
+export function investigationSection(v: ViewInvestigation): string {
+  const inv = v.investigation;
+  const head = t("Bug investigation: {verdict}", { verdict: verdictText(inv.verdict) });
+  const blocks = [
+    ...(inv.rootCause ? [[`**${t("Root cause:")}** ${prose(inv.rootCause.text)}`, ...inv.rootCause.locations.map((l) => `- ${inline(`${l.file}:${l.line}`)}${l.evidence ? ` ${prose(l.evidence)}` : ""}`)].join("\n")] : []),
+    ...(inv.fix ? [`**${t("Fix direction:")}** ${prose(inv.fix)}`] : []),
+    ...(inv.fixedBy ? [`**${t("Fixed by:")}** ${prose(inv.fixedBy)}`] : []),
+    ...(inv.reason ? [`**${t("Reason:")}** ${prose(inv.reason)}`] : []),
+    ...(inv.tried?.length ? [[`**${t("Tried:")}**`, ...inv.tried.map((s, i) => `${i + 1}. ${prose(s)}`)].join("\n")] : []),
+    ...(inv.question ? [`**${t("Question for the reporter:")}** ${prose(inv.question)}`] : []),
+    ...inv.reproduction.flatMap((r) => [`**${t("Reproduction:")}** ${inline(r.command)}`, ...(r.output ? [codeBlock(r.output)] : [])]),
+    ...(inv.test ? [`**${t("Failing test:")}** ${inline(inv.test.path)}, ${t("run with")} ${inline(inv.test.command)}`, codeBlock(inv.test.content), ...(inv.test.output ? [codeBlock(inv.test.output)] : [])] : []),
+  ];
+  return [`<details><summary>${head}</summary>`, ...blocks, "</details>"].join("\n\n");
+}
+
+/** The most characters of one suggested text the status comment shows, of one part's suggestion, and of all parts' suggestions together. */
+export const SUGGESTED_TEXT_MAX = 1000;
+export const SUGGESTED_SECTION_MAX = 6000;
+export const SUGGESTED_TOTAL_MAX = 20_000;
+
+/** `s` cut at SUGGESTED_TEXT_MAX characters, not inside a surrogate pair. */
+function shown(s: string): string {
+  if (s.length <= SUGGESTED_TEXT_MAX) return s;
+  const cut = s.slice(0, SUGGESTED_TEXT_MAX);
+  return `${/[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut}…`;
+}
+
+/**
+ * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested): the new title, and for each
+ * edit the wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
+ * The comment has a size limit, so each text is cut at SUGGESTED_TEXT_MAX and the edits stop once the section is `max` characters;
+ * the rest are counted, not shown.
+ */
+export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, max = SUGGESTED_SECTION_MAX): string {
+  const lines = [`**${t("Suggested description change (part {n}):", { n })}**`];
+  if (s.title) lines.push(`${t("Title:")} ${prose(s.title)}`);
+  let size = lines.join("\n").length;
+  for (const [i, e] of s.edits.entries()) {
+    const quoted = shown(e.new).split(/\r?\n/).map((l) => prose(l));
+    const block = ["", `${t("Replace:")} ${shown(prose(e.old))}`, t("With:"), ...(quoted.some(Boolean) ? quoted.map((l) => (l ? `> ${l}` : ">")) : [`> ${t("(nothing)")}`])];
+    const text = block.join("\n");
+    if (size + text.length + 1 > max) {
+      lines.push("", t("Edits not shown here: {count}.", { count: s.edits.length - i }));
+      break;
+    }
+    lines.push(...block);
+    size += text.length + 1;
+  }
+  return lines.join("\n");
+}
 
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
@@ -57,13 +139,22 @@ function peopleLine(p: View["people"]): string | null {
  * the commands line goes out with the next edit.
  */
 export function statusText(v: View, o: { slug: string | null; base: string | null }): StatusText {
-  // The state as its headline (view.ts): without the runner, counts in parentheses or what ends the wait, which live on the item
-  // page, so the comment is not edited at every check that settles. A state whose headline is only its label prints the label once.
-  const out: string[] = [v.headline === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.headline}`];
+  // The state's public form (View.public): no runner, login, slot, quota or infrastructure detail, no counts and not what ends the
+  // wait, which live on the item page, so the comment is not edited at every check that settles. A state whose public form is
+  // only its label prints the label once.
+  const out: string[] = [v.public === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.public}`];
   const people = peopleLine(v.people);
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  let suggestedLeft = SUGGESTED_TOTAL_MAX;
+  for (const p of v.parts) {
+    if (!p.suggested || p.state === "dropped") continue;
+    const section = suggestedSection(p.n, p.suggested, Math.min(SUGGESTED_SECTION_MAX, suggestedLeft));
+    suggestedLeft = Math.max(0, suggestedLeft - section.length);
+    out.push(section);
+  }
+  if (v.investigation) out.push(investigationSection(v.investigation));
   if (v.plan) out.push(planSection(v.plan));
   // A proposal of a message sent off GitHub quotes that message, which is not public.
   if (v.question && !v.question.offGithub) {

@@ -36,11 +36,11 @@ export async function loadQueuedAgentCalls(db: Db, ownerPrefix: string): Promise
 }
 
 /** The agent calls still marked running, oldest first. 1 statement. */
-export async function loadRunningAgentCalls(db: Db): Promise<Pick<WorkspaceCallRow, "id" | "workspace_id" | "tool" | "args" | "n" | "progress" | "agent_login">[]> {
+export async function loadRunningAgentCalls(db: Db): Promise<Pick<WorkspaceCallRow, "id" | "workspace_id" | "tool" | "args" | "n" | "progress" | "agent_login" | "parent_id">[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "tool", "args", "n", "progress", "agent_login"])
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "tool", "args", "n", "progress", "agent_login", "parent_id"])
     .where("state", "=", "running").where("agent_login", "is not", null).orderBy("id"));
-  return rows.map((r) => ({ ...r, id: Number(r.id), workspace_id: Number(r.workspace_id) }));
+  return rows.map((r) => ({ ...r, id: Number(r.id), workspace_id: Number(r.workspace_id), parent_id: r.parent_id === null ? null : Number(r.parent_id) }));
 }
 
 /** The calls of `tool` in the workspaces, oldest first. 1 statement. */

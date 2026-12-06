@@ -10,6 +10,8 @@ import { installFactsDeps } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
+import { dueEffects } from "../src/data/effects/index.ts";
+import { outboxBatch } from "../src/effects/outbox.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -101,3 +103,35 @@ test("a merge check pass does no work per queued PR where no repo has the check 
   assert.equal(counts[1]!.still, counts[0]!.still, "with no row changed since the mark, more queued PRs cost no more reads");
 });
 
+
+test("a check sent in an outbox run's batch is the check sent alone, also for an item that left the queue after it was queued", async () => {
+  const posted = async (inBatch: boolean): Promise<Call["body"][]> => {
+    const w = await setup();
+    await queueMore(w, 3);
+    const calls: Call[] = [];
+    const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80 + calls.length); };
+    const sendDue = async (): Promise<void> => {
+      const rows = await dueEffects(w.db, T1, 50);
+      const batch = outboxBatch(rows);
+      for (const r of rows) {
+        if (r.effect.kind !== "merge-check") continue;
+        await writeMergeCheck(w.db, r.effect, r, { exec, mint: async () => "installation-token", ...(inBatch && { batch }) });
+        await w.db.prepare("UPDATE effects SET state = 'done' WHERE id = ?").run(r.id);
+      }
+    };
+    assert.equal(await queueMergeCheckEffects(w.db, T1), 3);
+    await sendDue();
+    // #2 moves into a car, then goes on hold before its write is sent: the write completes its check neutral.
+    await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 2").run(JSON.stringify({ head: "2".padEnd(40, "a"), running: 1, total: 2, batch: 5, car: { index: 1, of: 2, minutesLeft: 15 } }));
+    assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+    await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
+      merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 2`).run(T1);
+    await sendDue();
+    current?.close(); current = null;
+    return calls.map((c) => c.body);
+  };
+  const alone = await posted(false);
+  assert.equal(alone.length, 4);
+  assert.equal(alone[3]?.conclusion, "neutral");
+  assert.deepEqual(await posted(true), alone);
+});

@@ -26,7 +26,7 @@ export async function loadChecks(db: Db, keys: KeySource, o?: { checksOnlyIfNotG
 /** Rows `saveChecks` writes in one statement: callers flush their pending rows at this count. */
 export const SAVE_CHECKS_ROWS = kx.BATCH_ROWS;
 
-/** Batched upsert, one `db.write`; a known `mergeable` at the same head survives UNKNOWN. The follow-up (`recordRuns`) stays a call of its own module. A PR given twice keeps its last row. */
+/** Batched upsert, one `db.write`; a known `mergeable` at the same head survives UNKNOWN, and a stored `ci_started_at` a row without one. The follow-up (`recordRuns`) stays a call of its own module. A PR given twice keeps its last row. */
 export async function saveChecks(db: Db, rows: PrChecksRow[], at: string): Promise<void> {
   const last = [...new Map(rows.map((r) => [refKey(r.repo, r.number), r])).values()];
   if (!last.length) return;
@@ -35,10 +35,11 @@ export async function saveChecks(db: Db, rows: PrChecksRow[], at: string): Promi
     for (const part of kx.batches(last)) {
       await q.run(q.k.insertInto("pr_checks").values(part.map((r) => ({
         repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft, overall: r.overall, checks: r.checks,
-        mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify, fetched_at: at,
+        mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify, fetched_at: at, ci_started_at: r.ci_started_at ?? null,
       }))).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
         ...kx.excluded(["head_oid", "state", "is_draft", "overall", "checks", "merge_state", "maintainer_can_modify", "fetched_at"])(eb),
         mergeable: keepKnownMergeableExpr(eb, "pr_checks"),
+        ci_started_at: eb.fn.coalesce("excluded.ci_started_at", "pr_checks.ci_started_at"),
       }))));
     }
   });

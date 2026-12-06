@@ -4,13 +4,14 @@
 // No Node imports: the helper keeps its own copy of these shapes and the dashboard build may import this file.
 
 /** Bumped on any change to these shapes; the server refuses a claim from a helper of a version outside ACCEPTED_PROTOCOLS. */
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 /**
  * The protocol versions the server answers. 3 is a helper without long-polling claims (no `Claim.wait`); its claims are
  * answered at once. 4 is a helper that reads only the text of a `ToolReply`; `autocraft tool` of such a helper prints no
- * image (a harness on MCP reads the server's replies itself, whatever the helper's version).
+ * image (a harness on MCP reads the server's replies itself, whatever the helper's version). 5 is a helper that cannot
+ * steer a running call (no `Claim.steer`): its leases get no steer messages.
  */
-export const ACCEPTED_PROTOCOLS: readonly number[] = [3, 4, 5];
+export const ACCEPTED_PROTOCOLS: readonly number[] = [3, 4, 5, 6];
 
 /**
  * API routes on the dashboard origin. Runner routes take `Authorization: Bearer <Task Runner credential>` (an MCP Connector
@@ -21,9 +22,13 @@ export const ROUTES = {
   claim: "/api/remote/claim",
   /** Lease secret. Reply `TaskBundle`. */
   bundle: "/api/remote/bundle",
-  /** Runner credential. Body `HelperStatus`, reply `StatusReply`: the helper's readiness, sent on every change and at least every STATUS_EVERY_S while it runs. */
+  /** Runner credential. Body `HelperStatus`, reply `StatusReply`: the helper's readiness, sent on every change and at least every STATUS_EVERY_S while it runs. The reply carries the runner version the server serves, so a helper that holds back and claims nothing still learns of a newer one. */
   status: "/api/remote/status",
-  /** Lease secret. Body `Heartbeat`, reply `{ ok: true }`, or 410 when the lease is gone (expired, cancelled, re-queued). Every lease route answers 410 for an ended lease, never 401. */
+  /**
+   * Lease secret. Body `Heartbeat`, reply `HeartbeatReply`, or 410 when the lease is gone (expired, cancelled, re-queued). Every lease
+   * route answers 410 for an ended lease, never 401. A lease that can be steered (`TaskBundle.steer`) gets the steer messages it has
+   * not acknowledged (`Heartbeat.steerAck`) in each reply.
+   */
   heartbeat: "/api/remote/heartbeat",
   /** Lease secret. Body `Submit`, reply `SubmitReply`. */
   submit: "/api/remote/submit",
@@ -106,6 +111,11 @@ export type Claim = {
    * A call queued meanwhile is leased at once; when none comes, the empty reply has `retryAfter: 1`. Absent or 0: answered at once.
    */
   wait?: number;
+  /**
+   * Protocol 6 only: the helper can hand steer messages to a running call (TaskBundle.steer). The server makes a lease steerable
+   * only for a claude claim and a call whose `claude` hints stream JSON output.
+   */
+  steer?: boolean;
 };
 
 /** How long the server remembers a claim's `requestId` and its reply. */
@@ -184,7 +194,7 @@ export type HelperStatus = {
   interactiveLane?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[] };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {
@@ -302,6 +312,11 @@ export type TaskBundle = {
   liveEvents?: boolean;
   /** A follow-up turn: resume this helper's session of the parent call instead of starting one. The helper resumes with the session id it recorded; the hints never carry `--resume`. */
   resume?: { parentCallId: number };
+  /**
+   * The lease can be steered (protocol 6): the helper runs `claude` with `--input-format stream-json`, writes `stdin` as the first
+   * user message and each steer message of the heartbeat replies as a further one, and closes stdin at the end of the main session's turn or at the result.
+   */
+  steer?: true;
   /** Exact arguments for adapters that can use them; an adapter without hints builds its own from the fields above. */
   hints: {
     /** `claude` arguments as the server would run them (src/prompts `claudeArgs`), for the fixed sandbox paths or below the claim's `root`, with the prompt's `--task-budget` added at lease time only when the claim's Claude Code is at least the first that takes it. The model name is replaced by the claim's model for the tier. */
@@ -314,7 +329,19 @@ export type TaskBundle = {
  * call's time limit has not started, but preparing may take at most PREPARE_MAX_S. `running`: the harness runs; the first
  * `running` heartbeat starts the time limit.
  */
-export type Heartbeat = { phase: "preparing" | "running"; /** The harness's last progress line, shown on the run. */ progress?: string };
+export type Heartbeat = {
+  phase: "preparing" | "running";
+  /** The harness's last progress line, shown on the run. */ progress?: string;
+  /** A steerable lease: the highest steer message `seq` the helper wrote to the harness. The server stops sending those. */ steerAck?: number;
+};
+/** A message for a running call, written to its harness as a further user turn. `seq` counts from 1 per call; `by` names the sender. */
+export type SteerMessage = { seq: number; text: string; by: string };
+/** The heartbeat's reply: `steer` holds the messages of this lease not yet acknowledged, oldest first (only for a steerable lease, and only when there are any). */
+export type HeartbeatReply = { ok: true; steer?: SteerMessage[] };
+/** The longest steer message text, in characters. */
+export const STEER_TEXT_MAX = 6000;
+/** The most steer messages of one lease that wait for an acknowledgement: a heartbeat reply repeats them all until then, so the server queues no more. */
+export const STEER_PENDING_MAX = 10;
 export const HEARTBEAT_S = 30;
 export const PREPARE_MAX_S = 15 * 60;
 

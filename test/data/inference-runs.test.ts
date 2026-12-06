@@ -8,6 +8,7 @@ import {
   loadRunsAfter, loadRunsById, loadRunningCounts, loadStepSpend, loadWorkerRuns, openRun, recordTexts, removeRunTexts, runWatermark, saveTools, setReportedModel, setRunProgress,
   type RunVisibility,
 } from "../../src/data/inference/index.ts";
+import { LOGIN_CUT_SUMMARY } from "../../src/data/inference/types.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import type { Db } from "../../src/db/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
@@ -132,14 +133,16 @@ both("loadRunsAfter, spend and bucket aggregates read the runs they describe", a
   const mark = await runWatermark(db);
   const a = await start(db, [{ repo: "o/a", number: 1 }], { promptId: "fixup.patch", step: "fixup" });
   const b = await start(db, [{ repo: "o/b", number: 1 }], { promptId: "discord.x", step: "discord-issue" });
-  await finishRuns(db, [{ id: a, state: "done", costUsd: 1.5, summary: "s" }, { id: b, state: "failed", costUsd: 0.25 }]);
+  // A turn cut at its Task Runner's login refresh goes on in the session: a run of the step, not a failed one.
+  const cut = await start(db, [], { promptId: "session.turn", step: "discord-issue" });
+  await finishRuns(db, [{ id: a, state: "done", costUsd: 1.5, summary: "s" }, { id: b, state: "failed", costUsd: 0.25 }, { id: cut, state: "failed", summary: LOGIN_CUT_SUMMARY }]);
   assert.deepEqual((await loadRunsAfter(db, mark, { promptIds: ["fixup.patch"] })).map((r) => [r.id, r.costUsd]), [[a, 1.5]]);
   assert.deepEqual((await loadRunsAfter(db, mark, { item: { repo: "o/b", number: 1 } })).map((r) => r.id), [b]);
   assert.equal((await loadStepSpend(db, ["fixup", "discord-issue", "none"], "2000-01-01")).get("fixup"), 1.5);
   const spend = await loadPromptSpend(db, "discord.", "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
   assert.deepEqual(spend.map((s) => [s.prompt, s.dayCalls, s.weekUsd]), [["discord.x", 1, 0.25]]);
   const buckets = await loadRunBuckets(db, { from: "2000-01-01", to: "2999-01-01", prefixLen: 4, vis: everyone });
-  assert.deepEqual(buckets.map((x) => [x.step, x.runs, x.failed]).sort(), [["discord-issue", 1, 1], ["fixup", 1, 0]]);
+  assert.deepEqual(buckets.map((x) => [x.step, x.runs, x.failed]).sort(), [["discord-issue", 2, 1], ["fixup", 1, 0]]);
   assert.equal((await loadRunStamp(db)).running, 0);
 });
 

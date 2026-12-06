@@ -4,10 +4,13 @@
 // (design 4.4) the failure is the task, never someone else's.
 // The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
-// that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top; a failure
+// that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top. Once the
+// default branch moved past that commit after a CI fix of the car, the merge is with the default-branch head the trigger names
+// (`onMain`), so the session sees whether the failure is still there; a failure
 // only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
 // brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
-// the PR's head (a merge batch is where the default branch meets the PR).
+// the PR's head (a merge batch is where the default branch meets the PR), and the prompt says so; a change that does not apply
+// there ends the task with a `fork-workflows` cannot, since a second try from the same seed meets the same head.
 // A red merge train car whose log traces to no PR gets its triage on its last PR (`trigger.carFix`, runCarFix): the session works on
 // the car's tip, judges the failure (carTriageEnd), and only a clear fix goes to AutoCraft's own branch and car_fixes, never to the
 // PR's branch.
@@ -88,10 +91,11 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   let named: string | null;
   const batch = task.trigger.ciAt !== undefined ? task.trigger.failedBatch?.id : undefined;
   if (task.trigger.ciAt !== undefined) {
-    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`. With no
+    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`; once the
+    // default branch moved past that after a CI fix of the car, the trigger's `onMain` is the commit to merge with instead. With no
     // batch, `ciAt` is the default-branch head whose failures the task fixes (a red-main PR whose own CI does not show them).
-    const b = batch !== undefined ? (await loadBatches(db, [batch])).get(batch) : undefined;
-    named = batch === undefined ? task.trigger.ciAt : b ? b.root_sha ?? b.base_sha : null;
+    const b = batch !== undefined && !task.trigger.onMain ? (await loadBatches(db, [batch])).get(batch) : undefined;
+    named = batch === undefined ? task.trigger.ciAt : task.trigger.onMain ?? (b ? b.root_sha ?? b.base_sha : null);
   } else {
     const tested = await (deps.tested ?? readTested)(task.item.repo, task.item.number, head);
     if (!tested.merge) return null;
@@ -125,7 +129,7 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
 /**
  * The session's change (`commit`, made on the merge `seed`) applied on the PR's `head` alone: a three-way merge with the seed as
  * base, committed with the head as its only parent. A change that does not apply there, or makes no difference there, fails
- * the try: no edit of the session's tree changes what the head holds.
+ * the try, and runCiFix ends it with a `fork-workflows` cannot: no edit of the session's tree changes what the head holds.
  */
 export async function changeOnHead(git: Git, seed: string, commit: string, head: string, message: string, who: { name: string; email: string }): Promise<ReadChange> {
   const r = await git.git(["merge-tree", "--write-tree", "--name-only", "-z", `--merge-base=${seed}`, head, commit]);
@@ -143,9 +147,9 @@ export async function changeOnHead(git: Git, seed: string, commit: string, head:
 
 /**
  * The seams of a session whose change goes onto the PR's head (`changeOnHead`): the change read from the pod is applied there,
- * and the gate judges that commit against the head alone, with no merge parent.
+ * and the gate judges that commit against the head alone, with no merge parent. A change that fails there is noted in `failed`.
  */
-function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDeps): SessionDeps {
+function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDeps, failed: { fails: string | null }): SessionDeps {
   const w: WorkspaceDeps = deps.session.workspace ?? workspaceDeps;
   const identity = deps.identity ?? defaultIdentity;
   const gateOf = deps.session.gate ?? ((d: Db, i: GateInput) => gate(d, i, gateDeps));
@@ -156,7 +160,10 @@ function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDep
       async readChange(d, ws, base, message) {
         const change = await w.readChange(d, ws, base, message);
         if (!change || !("commit" in change)) return change;
-        return await changeOnHead(m.git, base, change.commit, m.head, message, await identity(d, task.item.repo));
+        const onHead = await changeOnHead(m.git, base, change.commit, m.head, message, await identity(d, task.item.repo));
+        // Every read sets it: a cut turn's note reads the change too, and the try goes on in the same tree, so only the read that ended the try counts.
+        failed.fails = "fails" in onHead ? onHead.fails : null;
+        return onHead;
       },
     },
     gate: async (d, input) => {
@@ -198,10 +205,13 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
   const kind: KindModule = {
     ...ciFixKind,
     seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha] }),
-    prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) } }),
+    prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) }, onHead: workflows.length > 0 }),
   };
   if (!workflows.length) return await runTask(db, task, run, kind, deps.session);
-  const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps));
+  const onHead: { fails: string | null } = { fails: null };
+  const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps, onHead));
+  // The same seed and head would meet the same failure at a second try: the reducer carries the PR on AutoCraft's side or asks.
+  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails } };
   // A fix of the PR's own CI on such a branch records it as the head's landing refusal: that CI tested a default branch the branch
   // cannot take, so the PR goes on through a merge batch. A batch's failure is the PR's own on the current default branch.
   if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch || !task.headAtStart) return end;

@@ -1,14 +1,18 @@
 // The hourly self-evaluation: detectors group evidence by a stable cause key and a later run adds to the same group without
-// counting what it saw before; filing makes one issue per cause and puts new evidence in one comment a day.
+// counting what it saw before; filing makes one issue per cause and puts new evidence in one comment a day; grooming keeps the
+// open list to one issue per live problem.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { writeSetting } from "../src/data/control/index.ts";
 import { loadEvalCauses, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
-import { detect } from "../src/eval/detect.ts";
+import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
+import type { GroomAction } from "../src/eval/groom-prompt.ts";
 import type { EvalFinding } from "../src/eval/prompt.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { Exec } from "../src/github/git.ts";
+import type { Querier } from "../src/mirror.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -142,4 +146,138 @@ test("a build is slow only when it is both long and well over its own repo and s
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds, taskRuns: [], firstCalls: [], podPhases: [] };
   const slow = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow").flatMap((g) => g.evidence.map((e) => e.id));
   assert.deepEqual(slow, [`build:${builds[4]!.id}`]);
+});
+
+const D = 24 * H;
+const BOT = "craft-bot";
+
+const groomFinding = (title: string): EvalFinding => ({ real_defect: true, severity: "medium", title, cause: `${title}: the claim refuses the call.`, evidence: [{ where: "src/remote/calls.ts:120", what: "refuses the claim" }], fix: "Refresh the login first." });
+/** A cause with one piece of evidence at `at`, filed on `issue` (null: a new real defect with no issue yet). */
+const groomCause = (key: string, at: number, issue: number | null): EvalCause => ({
+  key, detector: "queued-call-idle-runner", summary: `${key} seen`, state: issue === null ? "investigated" : "filed", firstSeen: iso(at - D), lastSeen: iso(NOW), seen: 1,
+  evidence: [{ id: `call:${key}`, at: iso(at), note: "queued" }], investigatedAt: iso(at), investigatedSeen: 1, verdict: "defect", failures: 0,
+  finding: groomFinding(key), model: "claude-opus-5-5", runId: "r", issueNumber: issue, filedAt: issue === null ? null : iso(at - D), reportedSeen: issue === null ? 0 : 1, commentedAt: null, attempts: 0, note: null,
+});
+
+test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links a matching new cause with a comment and refuses a close that fresh evidence contradicts", async () => {
+  const w = current = await (await world()).repo();
+  const db = w.db;
+  await setEvalRepo(db, "app", OPERATOR);
+  await writeSetting(db, "pipeline_login", BOT);
+  // Deploys 5 and 2 days ago.
+  await writeSetting(db, "core_health", JSON.stringify({ releasedFor: ["a", "b"], layers: {}, releases: [{ version: "a", at: iso(NOW - 5 * D) }, { version: "b", at: iso(NOW - 2 * D) }] }));
+  const issue = (number: number, title: string) => ({ repo: "app", number, kind: "issue", state: "OPEN", title, body: "b", author: BOT, created_at: iso(NOW - 10 * D), updated_at: iso(NOW - D), labels: JSON.stringify(["autocraft-eval"]) });
+  await db.run(db.k.insertInto("items").values([
+    issue(10, "Fix-up calls wait while a Task Runner idles"), issue(11, "Review calls wait while a Task Runner idles"), issue(12, "Main CI poll fails"), issue(13, "Fix tasks retry"), issue(15, "Quiet poll fails"),
+    // A person's eval-labelled issue is not AutoCraft's: never touched.
+    { ...issue(14, "Someone's own issue"), author: "dana" },
+    // PR 30 closes issue 12 and was merged before the second deploy; PR 31 mentions issue 13.
+    { repo: "app", number: 30, kind: "pr", state: "MERGED", title: "Fix the poll", body: "", author: "dana", created_at: iso(NOW - 4 * D), merged_at: iso(NOW - 3 * D), closing_issues: "[12]", text_refs: "[[12],[12]]", labels: "[]" },
+    { repo: "app", number: 31, kind: "pr", state: "MERGED", title: "Retry less", body: "", author: "dana", created_at: iso(NOW - 4 * D), merged_at: iso(NOW - 3 * D), closing_issues: "[]", text_refs: "[[],[13]]", labels: "[]" },
+  ]));
+  await saveEvalCauses(db, [
+    groomCause("queued-call:fixup", NOW - H, 10), groomCause("queued-call:review", NOW - 2 * H, 11),
+    // Quiet since 4 days, before PR 30's deploy.
+    groomCause("job-failed:main-ci:3f2a", NOW - 4 * D, 12),
+    // Evidence a day ago, after the deploy that holds PR 31.
+    groomCause("retries:fix", NOW - D, 13),
+    // Quiet since 4 days, with the deploy of 2 days ago since: closes with no pull request.
+    groomCause("quiet:poll", NOW - 4 * D, 15),
+    groomCause("running-jobs-wait-on-calls", NOW - H, null),
+  ]);
+
+  const actions: GroomAction[] = [
+    { action: "consolidate", canonical: 10, duplicates: [11], reason: "Both wait on the same claim rule." },
+    { action: "close-fixed", issue: 12, pr: 30, reason: "Pull request 30 fixed the poll." },
+    { action: "comment", cause: "running-jobs-wait-on-calls", issue: 10, reason: "The jobs wait on the same refused claims." },
+    { action: "close-fixed", issue: 13, pr: 31, reason: "Pull request 31 should have fixed it." },
+    { action: "close-fixed", issue: 14, pr: null, reason: "Quiet." },
+    { action: "close-fixed", issue: 15, pr: null, reason: "No evidence for days, and a deploy since." },
+  ];
+  const asked: number[][] = [];
+  const gh: { args: string[]; input: string }[] = [];
+  const exec: Exec = async (_cmd, args, o) => {
+    gh.push({ args, input: String((o as { input?: string } | undefined)?.input ?? "") });
+    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: `https://github.com/storytold/app/issues/${args[2]}#issuecomment-${gh.length}\n`, stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const closes: { id: string; reason?: string; dup?: string }[] = [];
+  const querier = {
+    spent: 0, remaining: 5000,
+    async query(query: string, vars: Record<string, unknown>) {
+      if (query.includes("issueOrPullRequest")) return { repository: { issueOrPullRequest: { __typename: "Issue", id: `I_${String(vars.n)}`, state: "OPEN" } } };
+      if (query.includes("closeIssue")) closes.push(vars as { id: string });
+      return {};
+    },
+  } as unknown as Querier;
+  const deps: EvalDeps = {
+    now: () => NOW, runnerFreshMs: 10 * 60_000, checks: async () => [], checkout: async () => null,
+    groom: async (input) => { asked.push(input.issues.map((i) => i.number)); return { value: actions, model: "claude-opus-5-5" }; },
+    file: { exec, now: () => new Date(NOW), querier: () => querier },
+  };
+  const s = await runEval(db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps);
+
+  assert.deepEqual(asked, [[10, 11, 12, 13, 15]], "the call sees only AutoCraft's own open eval issues");
+  const causes = await loadEvalCauses(db);
+  const commentsOn = (n: number) => gh.filter((c) => c.args[0] === "issue" && c.args[1] === "comment" && c.args[2] === String(n)).map((c) => c.input);
+
+  // The duplicate closes as a duplicate of the canonical issue, and its cause reports there now.
+  assert.ok(closes.some((c) => c.id === "I_11" && c.reason === "DUPLICATE" && c.dup === "I_10"));
+  assert.equal(causes.get("queued-call:review")!.issueNumber, 10);
+  assert.ok(commentsOn(11).some((t) => t.includes("duplicate of issue 10")));
+  assert.ok(commentsOn(10).some((t) => t.includes("queued-call:review")), "the canonical issue lists the moved cause");
+
+  // The fixed issue closes as completed, with a comment that names the pull request.
+  assert.ok(closes.some((c) => c.id === "I_12" && c.reason === "COMPLETED"));
+  assert.ok(commentsOn(12).some((t) => t.includes("pull request 30")));
+
+  // The quiet issue closes as completed with no pull request, on the 3 quiet days and the deploy since.
+  assert.ok(closes.some((c) => c.id === "I_15" && c.reason === "COMPLETED"));
+  assert.ok(commentsOn(15).length === 1);
+
+  // The new cause is linked to the open issue by one comment and never filed on its own.
+  const linked = causes.get("running-jobs-wait-on-calls")!;
+  assert.deepEqual([linked.state, linked.issueNumber], ["filed", 10]);
+  assert.equal(commentsOn(10).filter((t) => t.includes("running-jobs-wait-on-calls")).length, 1);
+  assert.equal(gh.filter((c) => c.args[0] === "issue" && c.args[1] === "create").length, 0);
+
+  // Fresh evidence after the deploy refuses the close, and the person's issue is out of scope.
+  assert.ok(!closes.some((c) => c.id === "I_13" || c.id === "I_14"));
+  assert.deepEqual([commentsOn(13).length, commentsOn(14).length], [0, 0]);
+  assert.ok(s.grooming && s.grooming.refused >= 2 && s.grooming.closed === 2 && s.grooming.consolidated === 1 && s.grooming.linked === 1);
+});
+
+test("a task waiting 5 minutes for a Task Runner that may take it and reports free slots makes one group with that runner's answer; a later run adds nothing for it", async () => {
+  const w = current = await (await world()).repo();
+  await setEvalRepo(w.db, "app", OPERATOR);
+  const free = [{ slots: 21, busy: 7, skip: null }];
+  const answer = (login: string, why: string | null, o: { userLeased?: number; runners?: typeof free } = {}) => ({
+    login, takes: why === null, why, text: `${login} (shared Task Runner): ${why ?? "takes it now"}`, numbers: { maxCalls: 20, userLeased: o.userLeased ?? 10 }, runners: o.runners ?? free,
+  });
+  const waiting = (taskId: number, minutes: number, reasons: RunnerWaitFact["reasons"]): RunnerWaitFact => ({ taskId, kind: "fix", item: { repo: "app", number: taskId }, since: iso(NOW - minutes * 60_000), reasons });
+  const waits = [
+    waiting(1, 6, [answer("dylan", "reserved"), answer("ben", "task-kind")]),
+    // Not yet 5 minutes.
+    waiting(2, 4, [answer("dylan", "reserved")]),
+    // Its only runner with free slots skips the task kind; the one that would take it reports none free.
+    waiting(3, 6, [answer("ben", "task-kind"), answer("cy", "busy", { runners: [{ slots: 4, busy: 4, skip: null }] })]),
+    // Max calls at once reached by leases alone is the user's own limit.
+    waiting(4, 6, [answer("ana", "at-limit", { userLeased: 20 })]),
+    // A full multi-slot runner: 3 of 4 slots busy leaves only the fast lane, which routing does not count as room.
+    waiting(5, 6, [answer("cy", "busy", { runners: [{ slots: 4, busy: 3, skip: null }] })]),
+  ];
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0, runnerWaits: waits }).filter((g) => g.detector === "task-waits-free-runner");
+  assert.deepEqual(groups.map((g) => [g.key, g.evidence.map((e) => e.id)]), [["runner-wait:reserved", ["task:1:0"]]]);
+  assert.ok(groups.every((g) => g.evidence.every((e) => !e.id.includes("dylan"))));
+  assert.match(groups[0]!.evidence[0]!.note, /dylan \(shared Task Runner\): reserved/);
+
+  const deps = (now: number): EvalDeps => ({
+    now: () => now, runnerFreshMs: 10 * 60_000, checks: async () => [], checkout: async () => null, runnerWaits: async () => waits,
+    ask: async () => ({ value: { real_defect: false, severity: "low", title: "Held slots", cause: "Runs bound without a call hold them.", evidence: [], fix: "" }, model: "opus" }),
+  });
+  await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW));
+  await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW + 30_000));
+  const cause = (await loadEvalCauses(w.db)).get("runner-wait:reserved");
+  assert.deepEqual([cause?.seen, cause?.evidence.map((e) => e.id)], [1, ["task:1:0"]]);
 });

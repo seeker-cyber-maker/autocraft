@@ -32,6 +32,8 @@ const { needsPg, testDatabase } = await import("./test-db.ts");
 const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts");
 const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
 const { JobScope } = await import("../src/runner/job-scope.ts");
+const { SAVED_STATE_VERSION } = await import("../src/runner/saved-state.ts");
+const { JOBS_READY_CHANNEL, wakeJobs } = await import("../src/data/jobs/index.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
 type SessionDeps = import("../src/task/session.ts").SessionDeps;
 type KindModule = import("../src/task/contract.ts").KindModule;
@@ -459,6 +461,35 @@ test("the runner tick wakes a parked job whose time came, and only that one", as
   await s.t.close();
 });
 
+test("a wake of a dispatched parked job, by its key or at its time, keeps it dispatched at its rank and tells the job workers", async () => {
+  const s = await setup(true);
+  // On Postgres a job worker's subscription hears the wakes (SQLite has none: its workers poll).
+  let heard = 0;
+  const sub = s.db.listen(JOBS_READY_CHANNEL, () => { heard++; });
+  for (let end = Date.now() + 10_000; sub && !sub.listening() && Date.now() < end;) await sleep(20);
+  const before = "2026-01-01T00:00:00.000Z";
+  const row = async () => (await s.db.get(s.db.k.selectFrom("jobs").select(["state", "dispatched_at", "dispatch_rank"]).where("id", "=", s.jobId)))!;
+  const park = async (wakeAt: number) => await s.db.run(s.db.k.updateTable("jobs").set({ state: "waiting", wake_key: "|call:998|", wake_at: new Date(wakeAt).toISOString(), dispatched_at: before, dispatch_rank: 7 }).where("id", "=", s.jobId));
+  for (const wake of ["key", "time"] as const) {
+    const was = heard;
+    await park(wake === "key" ? Date.now() + 3_600_000 : Date.now() - 1000);
+    if (wake === "key") assert.equal(await wakeJobs(s.db, ["call:998"]), 1);
+    else assert.deepEqual(await wakeDueJobs(s.db), [s.jobId]);
+    const r = await row();
+    assert.equal(r.state, "queued");
+    assert.ok(r.dispatched_at !== null && r.dispatched_at > before, `woken by its ${wake}, it stays dispatched, claimable from its wake`);
+    assert.equal(Number(r.dispatch_rank), 7, "at its rank");
+    for (let end = Date.now() + 10_000; sub && heard === was && Date.now() < end;) await sleep(20);
+    if (sub) assert.ok(heard > was, `the wake by its ${wake} sent jobs_ready`);
+  }
+  // A job the runner never dispatched stays undispatched when woken.
+  await s.db.run(s.db.k.updateTable("jobs").set({ state: "waiting", wake_key: "|call:998|", dispatched_at: null, dispatch_rank: null }).where("id", "=", s.jobId));
+  assert.equal(await wakeJobs(s.db, ["call:998"]), 1);
+  assert.equal((await row()).dispatched_at, null);
+  sub?.off();
+  await s.t.close();
+});
+
 test("a task's stop wakes its parked job, which loses the run; a cancel ends a parked job at once", async () => {
   const s = await setup(true);
   const thrown = await firstRun(s).then(() => null, (e: unknown) => e);
@@ -477,6 +508,20 @@ test("a task's stop wakes its parked job, which loses the run; a cancel ends a p
   await cancelJob(s.db, s.jobId, "mira");
   assert.equal((await s.job()).state, "cancelled");
   await s.t.close();
+});
+
+test("a park stamps the job's saved-state version and gives up its lease, whether it waits or its wait already ended", async () => {
+  for (const ended of [false, true]) {
+    const s = await setup(true);
+    await s.db.run(s.db.k.updateTable("jobs").set({ held_by: "w:1", held_until: new Date(Date.now() + 30_000).toISOString() }).where("id", "=", s.jobId));
+    if (ended) assert.ok(await moveTask(s.db, s.task.id, ["running"], { state: "cancelled", at: new Date().toISOString() }));
+    assert.equal(await parkJob(s.db, s.jobId, { on: [`task:${s.task.id}`], until: Date.now() + 60_000 }), ended ? "queued" : "waiting");
+    const job = (await s.db.get(s.db.k.selectFrom("jobs").select(["saved_version", "held_by", "held_until"]).where("id", "=", s.jobId)))!;
+    assert.equal(Number(job.saved_version), SAVED_STATE_VERSION);
+    assert.equal(job.held_by, null);
+    assert.equal(job.held_until, null);
+    await s.t.close();
+  }
 });
 
 test("with runner_park off the wait stays in the job's process", async () => {
@@ -504,7 +549,8 @@ async function startingWorkspace(db: Db, made: string[]): Promise<WorkspaceDeps>
   loadOwners(() => ({ rows: [{ name: item.repo, owner: "acme" }], home: "acme" }));
   await db.run(db.k.insertInto("build_envs").values({ id: "k8s", label: "cluster", kind: "kubernetes", enabled: 1, slots: 4, key_hash: "none", created_at: new Date().toISOString(),
     settings: JSON.stringify({ image: "x", toolchainImages: { "rust-stable": "y" }, workspaceSlots: 4 }) }));
-  const env = (d: import("../src/db/index.ts").Db, stop?: () => Promise<void>) => ({ db: d, api: {} as never, log: (l: string) => void made.push(l), pollMs: 10, ...(stop && { stop }) });
+  // A small source: the size check before a workspace is made reads no clone.
+  const env = (d: import("../src/db/index.ts").Db, stop?: () => Promise<void>) => ({ db: d, api: {} as never, log: (l: string) => void made.push(l), pollMs: 10, sourceBytes: async () => 1024, ...(stop && { stop }) });
   return { ...workspace, workspaceFor: (d, s, seed, stop, run) => workspaceFor(d, s, seed, env(d, stop), run), workspaceAsIs: (d, s, id) => workspaceAsIs(d, s, id, env(d)) };
 }
 
@@ -549,6 +595,35 @@ for (const how of ["park", "restart"] as const) {
     await s.t.close();
   });
 }
+
+test("a run in its passes holds a slot of its runner only while one of its pass calls is queued on that runner, not for its workspace", async () => {
+  const s = await setup(false);
+  const { liveRunLanes } = await import("../src/data/task/index.ts");
+  const { noteRun, savePassRecord } = await import("../src/data/task/sessions.ts");
+  const { loadRouteView } = await import("../src/runner/core-route.ts");
+  const call = async (state: string) => String((await s.db.get(s.db.k.insertInto("remote_calls").values({
+    step: "review", stage: 1, prompt_id: "task.review", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state,
+    since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
+  }).returning("id")))!.id);
+  const slots = async () => ({ calling: (await liveRunLanes(s.db, Date.now())).map((l) => l.calling), pending: (await loadRouteView(s.db, Date.now())).pending.get("bob") ?? 0 });
+  // The workspace is ready and the run has made no main call: before its passes it is about to call.
+  await noteRun(s.db, s.run.id, { workspaceId: "1" });
+  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
+  // Its pass calls are leased (counted among the leases) or done: it holds none of bob's free slots.
+  const leased = await call("leased"), done = await call("done");
+  const calls: Record<string, { call: string; login?: string }> = { a: { call: leased, login: "bob" }, b: { call: done } };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  // A pass call still queued on bob's runner holds one.
+  calls.c = { call: await call("queued") };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
+  // Queued on another login's runner, it is not bob's.
+  calls.c.login = "eve";
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  await s.t.close();
+});
 
 test("in the worker pool a parked job ends in its worker beside a sibling that runs on; the reply wakes it and its resumed run in a worker takes the call's reply", async () => {
   const s = await setup(true);

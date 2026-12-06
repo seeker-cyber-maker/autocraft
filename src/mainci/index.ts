@@ -149,7 +149,7 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
     log(`main-ci: core event: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
   // A new head, or a new toolchain image of the warm producer, queues the repo's warm build.
-  const warm = await warmPass(db);
+  const warm = await warmPass(db, { log });
   log(`main-ci: ${heads} heads of ${repos.length} repos${warm ? `; ${warm} warm build${warm === 1 ? "" : "s"} queued` : ""}`);
   return { repos: repos.length, heads };
 }
@@ -164,7 +164,7 @@ export async function pollMainCiIfDue(db: Db, client: Querier, now = Date.now())
 
 /**
  * `state`: what the branch counts as (derive()); `headState`: the newest head's own state, which differs while that head's checks
- * run after a red head. `failing` are the checks that failed at the head `state` comes from.
+ * run, or its run was superseded, after a red head. `failing` are the checks that failed at the head `state` comes from.
  */
 export type MainCiRepoRow = {
   repo: string; state: MainCiState; headState: MainCiState; branch: string; headSha: string; headline: string | null; committedAt: string | null;
@@ -190,12 +190,12 @@ export async function mainCiRepos(db: Db, hidden: HiddenRepos = [], nowMs: numbe
   }
   const texts = await autocraftTexts(db, out.map((r) => ({ repo: r.repo, headSha: from.get(r.repo)!.head_sha, state: from.get(r.repo)!.state })));
   for (const r of out) r.autocraft = texts.get(`${r.repo}\0${from.get(r.repo)!.head_sha}`) ?? null;
-  const weight: Record<MainCiState, number> = { red: 0, optional: 1, running: 2, none: 3, green: 4 };
+  const weight: Record<MainCiState, number> = { red: 0, optional: 1, running: 2, superseded: 3, none: 4, green: 5 };
   return out.sort((a, b) => weight[a.state] - weight[b.state] || a.repo.localeCompare(b.repo));
 }
 
 export function summarize(rows: { state: MainCiState }[]): Record<MainCiState, number> {
-  const s: Record<MainCiState, number> = { green: 0, red: 0, optional: 0, running: 0, none: 0 };
+  const s: Record<MainCiState, number> = { green: 0, red: 0, optional: 0, running: 0, superseded: 0, none: 0 };
   for (const r of rows) s[r.state]++;
   return s;
 }
@@ -207,9 +207,9 @@ async function show(args: string[]): Promise<void> {
     else throw new Error(`unknown argument ${args[i]}\nusage: main-ci [--repo R]`);
   }
   const rows = (await mainCiRepos(await openDb())).filter((r) => !only || r.repo === only);
-  console.log(`${"repo".padEnd(28)} ${"state".padEnd(12)} ${"head".padEnd(9)} ${"red since".padEnd(21)} failing`);
+  console.log(`${"repo".padEnd(28)} ${"state".padEnd(14)} ${"head".padEnd(9)} ${"red since".padEnd(21)} failing`);
   for (const r of rows) {
-    console.log(`${r.repo.padEnd(28)} ${(r.state === r.headState ? r.state : `${r.state}/${r.headState}`).padEnd(12)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
+    console.log(`${r.repo.padEnd(28)} ${(r.state === r.headState ? r.state : `${r.state}/${r.headState}`).padEnd(14)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
   }
 }
 

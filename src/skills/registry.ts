@@ -8,10 +8,10 @@ import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "../commands/parsed.ts";
 
 /** The command words the parser reads today (vocab.ts COMMANDS). */
-export type CommandWord = "review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
+export type CommandWord = "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
 
 export type SkillId = CommandWord | "plan" | "weight";
-export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "fix-up and merge" | "implement and merge";
+export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "investigate and implement" | "investigate and implement and merge" | "fix-up and merge" | "implement and merge";
 export type OutcomeId = "ask" | "do";
 
 export type ItemKind = "issue" | "pr";
@@ -29,7 +29,7 @@ export type Applies = { kinds: readonly ItemKind[]; needs?: "parts" | "held" | "
 export type Take = "instructions" | "parts" | "item" | "reason" | "words" | "weight";
 
 /** A task of a workflow, as the item's history and the confirmations name it. */
-export type Task = "review" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
+export type Task = "review" | "investigate" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
 
 /**
  * One task of an entry's workflow. `optional`: runs only when it is needed (a review when nothing was found yet, a fix-up when
@@ -98,11 +98,20 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "review", word: "review", name: "review", usage: "review", aliases: ["review again", "take a look", "take a look at", "have a look", "have a look at"], entry: "review",
     summary: tk("Start at Review."),
-    does: tk("Reviews the pull request. On an issue, reviews the issue against the code and recommends implement, close, ask the reporter or backlog. On a started item, reviews it again and withdraws its merge approval; review and merge keeps the approval."),
+    does: tk("Reviews the pull request. On an issue, reviews the issue against the code and recommends implement, close, ask the reporter or backlog; an issue classified as a bug is investigated instead, as investigate does. On a started item, reviews it again and withdraws its merge approval; review and merge keeps the approval."),
     back: tk("When the review is done, with one recommendation. If the merge is approved: only at a blocker."),
     example: "review",
     routerHint: "Runs a full review of the pull request, or of the issue against the code, and comes back with one recommendation. People say: review this, take a look, have a look, what do you think of it, check it over. It changes no code and approves no merge. Not a question about one detail (that is ask), not a request to fix something (fix-up), and not review and merge.",
     applies: { kinds: ANY }, takes: [], steps: [{ task: "review", back: true }], approvesMerge: false, risk: "low", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "investigate", word: "investigate", name: "investigate", usage: "investigate", aliases: [], entry: "review",
+    summary: tk("Investigate a bug: reproduce it, find the root cause and write a test that fails."),
+    does: tk("Issues only. Reproduces the bug on the default branch, finds where the code goes wrong (file and line) and writes the smallest test that fails there, then comes back with one recommendation: implement when the bug is reproduced, ask the reporter with the steps tried when it is not, close as completed when the default branch already fixes it, or close as not planned when the behaviour is intended. review does the same on an issue classified as a bug. investigate and implement goes on to implement it without stopping when the bug is reproduced: the plan starts from the root cause, and the implementation adds the failing test and makes it pass."),
+    back: tk("When the investigation is done, with one recommendation. With investigate and implement: when the pull request's review is done, or when the bug was not reproduced."),
+    example: "investigate",
+    routerHint: "Investigates a bug report on an issue: reproduces it on the default branch, finds the root cause with file and line, and writes a test that fails, then comes back with one recommendation. People say: investigate this, reproduce it, find the root cause, can you reproduce this bug, dig into this crash. It changes no code. Issues only; not a review of a pull request, and not implement.",
+    applies: { kinds: ISSUE }, takes: [], steps: [{ task: "investigate", back: true }], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
   {
     kind: "skill", id: "plan", word: "plan", name: "plan", usage: "plan", aliases: [], entry: "review",
@@ -290,11 +299,29 @@ export const SEQUENCES: readonly SequenceDef[] = [
   {
     kind: "sequence", id: "review and implement", of: ["review", "implement"], name: "review and implement", usage: "review and implement", aliases: [],
     summary: tk("Review the issue, and implement it when the review recommends that."),
-    does: tk("Reviews the issue against the code and implements it in a new pull request when the review recommends implementing; any other recommendation comes back to you."),
+    does: tk("Reviews the issue against the code and implements it in a new pull request when the review recommends implementing; any other recommendation comes back to you. An issue classified as a bug is investigated, as investigate and implement does."),
     back: tk("When the pull request's review is done, or when the issue review recommends something other than implementing."),
     example: "review and implement",
     routerHint: "Reviews an issue first and implements it in a new pull request only when the review recommends implementing; otherwise it comes back with the review's recommendation. People say: review and implement, check it and build it if it makes sense.",
     applies: { kinds: ISSUE }, takes: ["instructions"], steps: [{ task: "review" }, ...IMPLEMENT_STEPS], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "sequence", id: "investigate and implement", of: ["investigate", "implement"], name: "investigate and implement", usage: "investigate and implement", aliases: [],
+    summary: tk("Investigate the bug, and implement the fix when it is reproduced."),
+    does: tk("Reproduces the bug, finds its root cause and writes a failing test; when the bug is reproduced, plans and implements the fix in a new pull request that adds the test and makes it pass. Any other outcome comes back to you with its recommendation."),
+    back: tk("When the pull request's review is done, or when the bug was not reproduced."),
+    example: "investigate and implement",
+    routerHint: "Investigates a bug report on an issue and, only when the bug is reproduced, implements the fix in a new pull request with the failing test; otherwise it comes back with the investigation's recommendation. People say: investigate and fix it, reproduce it and fix it, find the root cause and implement the fix.",
+    applies: { kinds: ISSUE }, takes: ["instructions"], steps: [{ task: "investigate" }, ...IMPLEMENT_STEPS], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "sequence", id: "investigate and implement and merge", of: ["investigate", "implement", "merge"], name: "investigate and implement and merge", usage: "investigate and implement and merge", aliases: ["investigate, implement and merge"],
+    summary: tk("Investigate the bug, implement the fix when it is reproduced, and merge it."),
+    does: tk("As investigate and implement, and the merge is approved: the fix merges on green CI unless the review of its pull request finds a blocker. When the bug is not reproduced, it comes back to you with the investigation's recommendation."),
+    back: tk("Only at a blocker, or when the bug was not reproduced."),
+    example: "investigate, implement and merge",
+    routerHint: "Investigates a bug report on an issue and, when the bug is reproduced, implements the fix with its failing test and merges it on green CI, coming back only at a blocker or when the bug was not reproduced. People say: investigate, fix and merge it, reproduce it, fix it and land it.",
+    applies: { kinds: ISSUE }, takes: ["instructions"], steps: [{ task: "investigate" }, ...PR_REVIEWED, ...MERGE_STEPS.filter((s) => s.task !== "fix-up")], approvesMerge: true, risk: "high", who: STAFF, available: true,
   },
   {
     kind: "sequence", id: "fix-up and merge", of: ["fix-up", "merge"], name: "fix-up and merge", usage: "fix-up and merge", aliases: ["fix and merge"],

@@ -21,6 +21,11 @@ export async function firstHolding(git: Git, sha: string, tip: string): Promise<
   return parent === sha ? sha : first;
 }
 
+/** Whether commit `of` holds `sha`: `sha` is `of` or one of its ancestors (git merge-base --is-ancestor). Throws when git cannot tell. */
+export async function isAncestor(git: Git, sha: string, of: string): Promise<boolean> {
+  return holds(git, sha, of);
+}
+
 /** Whether commit `c` holds `sha` (git merge-base --is-ancestor). */
 async function holds(git: Git, sha: string, c: string): Promise<boolean> {
   const r = await git.git(["merge-base", "--is-ancestor", sha, c]);

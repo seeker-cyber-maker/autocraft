@@ -129,6 +129,7 @@ export function createHttpApi(): Api {
       statsHeadline: (days) => get(`/api/v2/stats/headline${qs({ days })}`),
       statsCost: (days) => get(`/api/v2/stats/cost${qs({ days })}`),
       statsRates: (window) => get(`/api/v2/stats/rates${qs({ window })}`),
+      overview: () => get("/api/v2/overview"),
       request: (body) => post("/api/v2/request", body),
     },
     mainCi: () => get("/api/main-ci"),
@@ -181,6 +182,7 @@ export function createHttpApi(): Api {
       setRole: (login, role) => post("/api/access/role", { login, role }),
       revokeSession: (id) => post("/api/access/sessions/revoke", { id }),
       revokeToken: (id) => post("/api/access/tokens/revoke", { id }),
+      setLimits: (login, limits) => post("/api/access/limits", { login, ...limits }),
       audit: (filter) => get(`/api/audit${qs(filter)}`),
     },
     githubApp: {
@@ -241,6 +243,7 @@ export function createHttpApi(): Api {
       calls: (id, q) => get(`/api/workspaces/${id}/calls${qs({ before: q?.before, after: q?.after, running: q?.running?.join(",") })}`),
       output: (id, call) => get(`/api/workspaces/${id}/calls/${call}`),
       imageUrl: (id, call) => `/api/workspaces/${id}/calls/${call}/image`,
+      agentBuilds: () => get("/api/agent-builds"),
     },
     tasks: {
       list: (f) => get(`/api/tasks${qs(f)}`),

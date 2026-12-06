@@ -9,7 +9,8 @@ import { test } from "node:test";
 import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
 import { LOST_REPLY_MESSAGE, runTask, sessionDeps } from "../src/task/session.ts";
-import type { KindModule, SessionReport, Task } from "../src/task/contract.ts";
+import { REPORT_LOST, type KindModule, type SessionReport, type Task } from "../src/task/contract.ts";
+import { InfraError } from "../src/effects/infra.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { reviewPasses } from "../src/task/review/variant.ts";
@@ -21,8 +22,11 @@ import { allocation } from "../src/agents/call.ts";
 import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
+import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
+import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
+import { NEWER_STATE_EXIT, NewerStateError, OLDEST_READ_VERSION, SAVED_STATE_VERSION } from "../src/runner/saved-state.ts";
 
 const item = { repo: "demo", number: 9 };
 const HEAD = "1".repeat(40), PUSHED = "3".repeat(40);
@@ -212,6 +216,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   await writeSetting(db, "review_variant", JSON.stringify({ preset: "arm-c", specialists: { count: 2 }, parallel: true }));
   const seeds: string[] = [], turns: TurnRequest[] = [];
   let restores = 0;
+  const restoredAt: string[] = [];
   const workspace: WorkspaceDeps = {
     async workspaceFor(d, s, seed) {
       seeds.push(seed.ref!);
@@ -222,7 +227,8 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     },
     async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
     async placeInputs() {},
-    async restoreTree() { restores++; return true; },
+    async podCommit() { return "pod-commit"; },
+    async restoreTree(_d, _ws, base) { restores++; restoredAt.push(base); return true; },
     async readChange() { return null; },
     async releaseWorkspace() {},
   };
@@ -265,6 +271,11 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary, findings: (r as SessionReport & { findings?: unknown[] }).findings } }) as never,
   };
   const review: KindModule = { ...base, passes: async (d, c) => await reviewPasses(d, c, base) };
+  // The review's own Task Runner is ready and claiming, so its passes go to it (passRouter).
+  await db.run(db.k.insertInto("access").values({ login: "maintainer", role: "maintainer" }));
+  const tokenId = (await createToken(db, "maintainer", "helper", { kind: "runner" })).row.id;
+  await storeStatus(db, tokenId, "maintainer", parseStatus({ readiness: "ready", slots: 4, busy: 0, harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }));
+  await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: Date.now() }).where("token_id", "=", tokenId));
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
   const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
@@ -286,10 +297,40 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   assert.equal(result?.passes?.calls.length, 3, "both passes and the integrator are on the record");
   assert.equal(result?.passes?.rejected, 1);
   assert.equal(restores, 1, "the tree the passes ran in is put back before the integrator, once");
+  assert.deepEqual(restoredAt, ["pod-commit"], "the pod's git holds its own commit, not the repository sha the workspace was seeded from");
   assert.equal((result?.passes as { treeChanged?: true } | undefined)?.treeChanged, true);
   await t.close();
 });
 
+test("a review resumed from merged candidates saved before cleared claims were kept goes on to the integrator with its candidates", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  const config = { specialists: { model: "haiku", count: 2, lenses: "split" }, integrator: { model: "opus", ownPass: true }, effort: "high", tools: { ra: false } };
+  const leak = { title: "Handle leaked on the error path", detail: "d", file: "src/a.rs", line: 10, id: "c1", passes: 2 };
+  // The shape a run saved before this change: merged has no cleared list.
+  const saved = {
+    run: { name: "arm-c*", config }, done: {},
+    merged: { listed: [leak], total: 1, calls: [{ step: "specialist", model: "haiku", effort: "high", ms: 5, cost: 0.01, candidates: 1 }, { step: "specialist", model: "haiku", effort: "high", ms: 5, cost: 0.01, candidates: 1 }], unread: [{ files: [] }, { files: [] }] },
+  };
+  const diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+  const base: KindModule = {
+    kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
+    end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
+  };
+  let turns = 0;
+  const plan = await reviewPasses(db, {
+    task, input: { task, item: { title: "Change", body: "", comments: [] }, diff, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null },
+    saved, save: async () => {}, place: async () => {}, treeChanged: () => false, stalled: async () => null, withdraw: async () => {},
+    turn: async () => { turns++; throw new Error("no pass runs again"); },
+  }, base);
+  assert.ok(plan && "prompt" in plan, "the review goes on to the integrator");
+  assert.equal(turns, 0, "no pass runs again");
+  assert.equal(plan.as?.promptId, "task.review.integrate");
+  assert.ok(plan.prompt.includes("<candidates>") && plan.prompt.includes(leak.title), "the integrator's prompt has its candidates");
+  assert.ok(!plan.prompt.includes("<cleared>"), "and no cleared block, as none was saved");
+  await t.close();
+});
 
 /**
  * A review task whose run, in a job of `job` (inserted running), queued a call that Bob's Task Runner leased; the job's process is
@@ -463,5 +504,138 @@ test("a resume its runner could never take starts a fresh session at once, and o
   assert.ok(asked[0]!.error?.startsWith(SESSION_FALLBACK_PREFIX), asked[0]!.error ?? "");
   assert.equal(firstCallId, String(ran), "the run's first call is the one that ran");
   assert.deepEqual((await db.all(db.k.selectFrom("remote_calls").select("error").where("state", "=", "failed"))).filter((c) => !c.error?.startsWith(SESSION_FALLBACK_PREFIX)), [], "no call failed");
+
+  // A report asked again of a session after a restart: neither fallback, since a fresh call holds neither the task nor the
+  // report. The report is lost, and the try ends on the runner layer with no fresh call queued.
+  const askAgain = async (resume: string): Promise<unknown> => {
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
+    return await sessionDeps.turn({ db, session, task, run, workspace: { id: String(ws), repo: item.repo, head: HEAD }, prompt: LOST_REPLY_MESSAGE, resume, askAgain: true, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) })
+      .then(() => null, (e: unknown) => e);
+  };
+  const freshAfter = async (id: string) => await db.all(db.k.selectFrom("remote_calls").select("id").where("id", ">", Number(id)).where("parent_id", "is", null));
+  const reportLost = (e: unknown) => e instanceof InfraError && e.layer === "runner" && e.message.startsWith(REPORT_LOST);
+  const alice = await parent("alice", 60_000);
+  const refused = await askAgain(alice);
+  assert.ok(reportLost(refused), String(refused));
+  assert.deepEqual(await freshAfter(alice), [], "a session the runner could never resume is not asked in a fresh call");
+  const gone = await parent("bob", 10 * 60_000);
+  /** Bob's Task Runner claims until it has withdrawn the follow-up of the session it lost; it is offered nothing else. */
+  const withdraws = async (): Promise<void> => {
+    for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
+      const r = await claimCall(db, bob, { requestId: `ask-${Math.random().toString(36).slice(2, 12)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.6.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet", small: "haiku" }, sessions: [] }, async () => true);
+      assert.ok(!r.lease, "no call is offered");
+      const asked = await db.get(db.k.selectFrom("remote_calls").select("state").where("parent_id", "=", Number(gone)));
+      if (asked?.state === "failed") return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error("the follow-up was never withdrawn");
+  };
+  const [withdrawn] = await Promise.all([askAgain(gone), withdraws()]);
+  assert.ok(reportLost(withdrawn), String(withdrawn));
+  assert.deepEqual(await freshAfter(gone), [], "a session the runner no longer holds is not asked in a fresh call");
+  await t.close();
+});
+
+/**
+ * A pushing fix task whose run was cut off by a restart after its call was queued, then resumed once to take that call's reply:
+ * the run's journal holds the reply's gate stage, ended. `resume()` runs the try again with the reply read, as a later job does.
+ */
+async function journaledRun() {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref ?? HEAD });
+      s.workspaceId = "5";
+      s.head = seed.ref ?? HEAD;
+      return { id: "5", repo: s.item.repo, head: s.head };
+    },
+    async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async placeInputs() {},
+    async readChange(_d, _ws, base) { return { commit: `c${base.slice(1)}`, diff: [{ path: "src/lib.rs", status: "modified", patch: "diff --git a/src/lib.rs b/src/lib.rs\n" }] }; },
+    async releaseWorkspace() {},
+  };
+  const turns: TurnRequest[] = [];
+  let crash: (() => void) | null = null, earlier: EarlierCall = "open";
+  const reply: SessionReport = { outcome: "pushed", summary: "Fix the crash" };
+  const deps: SessionDeps = {
+    async turn(o) {
+      turns.push(o);
+      if (o.adopt !== undefined) return { callId: o.adopt, report: reply, cost: 0.1 };
+      await o.queued?.("11");
+      if (crash) { crash(); crash = null; return await new Promise<never>(() => {}); }
+      return { callId: "11", report: reply, cost: 0.1 };
+    },
+    earlierCall: async () => earlier,
+    workspace,
+    gate: async () => ({ pass: true, head: PUSHED, steps: [] }),
+    recordGate: async () => {},
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
+      isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const task = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
+  const running = async (): Promise<Task> => (await loadTask(db, task.id))!;
+  const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  await new Promise<void>((r) => { crash = r; void runTask(db, { ...task, state: "running" }, run, kind, deps); });
+  await runTask(db, await running(), (await loadRun(db, run.id))!, kind, deps);
+  assert.equal(turns.length, 2);
+  earlier = "read";
+  const stages = async () => await db.all(db.k.selectFrom("task_run_stages").select(["stage", "version"]).where("run_id", "=", run.id));
+  assert.equal((await stages()).length, 1, "the gate stage is in the journal");
+  const setVersion = async (v: number) => await db.run(db.k.updateTable("task_run_stages").set({ version: v }).where("run_id", "=", run.id));
+  const resume = async () => await runTask(db, await running(), (await loadRun(db, run.id))!, kind, deps);
+  return { t, db, task, run, turns, deps, stages, setVersion, resume };
+}
+
+test("a journal stage written by the previous release goes on from its gate without asking the session again", async () => {
+  const { t, stages, setVersion, resume, turns } = await journaledRun();
+  assert.deepEqual((await stages()).map((s) => Number(s.version)), [SAVED_STATE_VERSION], "the stage is stamped with this build's version");
+  await setVersion(OLDEST_READ_VERSION);
+  const end = await resume();
+  assert.equal(end.end === "outcome" && end.outcome, "pushed");
+  assert.equal(turns.length, 2, "the session is not asked again");
+  await t.close();
+});
+
+test("a journal stage newer than this build hands its job over: queued with no failure, and only a build that reads it claims the job", async () => {
+  const { t, db, task, run, deps, setVersion } = await journaledRun();
+  const newer = SAVED_STATE_VERSION + 1;
+  await setVersion(newer);
+  const now = new Date().toISOString();
+  const jobId = Number((await db.get(db.k.insertInto("jobs").values({
+    step: "task", params: JSON.stringify({ task: task.id }), requested_by: "autopilot", requested_at: now, state: "running", started_at: now, resumes: 1, crash_resumes: 0, held_by: "w:1", held_until: now,
+  }).returning("id")))!.id);
+  const jobEnds = async () => Number((await db.get(db.k.selectFrom("task_runs").select("job_ends").where("id", "=", run.id)))!.job_ends);
+  const endsBefore = await jobEnds();
+
+  // The resumed task job reads the stage: the step throws, and the run and the task go on unended.
+  const thrown = await taskStep(db, now, { kinds: { fix: kind }, session: deps }, { taskId: task.id, job: { id: jobId, resumes: 1 } }).then(() => null, (e: unknown) => e);
+  assert.ok(thrown instanceof NewerStateError, String(thrown));
+  assert.equal(thrown.version, newer);
+  assert.equal((await loadRun(db, run.id))!.endedAt, null, "the run stays open for the newer worker");
+  assert.equal((await loadTask(db, task.id))!.state, "running");
+
+  // Its host stamps the version it found, then the runner records the exit: a handover back to the queue.
+  await markSavedVersion(db, jobId, thrown.version);
+  assert.equal((await endJob(db, jobId, NEWER_STATE_EXIT, null, null))?.state, "queued");
+  const job = (await db.get(db.k.selectFrom("jobs").select(["state", "error", "crash_resumes", "saved_version", "held_by", "held_until"]).where("id", "=", jobId)))!;
+  assert.equal(job.state, "queued");
+  assert.equal(job.error, null, "no failure is recorded");
+  assert.equal(Number(job.crash_resumes), 0, "nor a crash resume");
+  assert.equal(Number(job.saved_version), newer);
+  assert.equal(job.held_by, null, "its lease is released");
+  assert.equal(await jobEnds(), endsBefore, "the run's job ends are unchanged");
+
+  // This build does not claim it; once its saved state is one this build reads, it does.
+  const claim = async () => await claimJob(db, { id: jobId, holder: "w:2", step: "task", repo: null, number: null, task: task.id, cap: null, mutexSteps: [], logPath: "/dev/null" });
+  assert.equal(await claim(), null);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("state").where("id", "=", jobId)))!.state, "queued");
+  await db.run(db.k.updateTable("jobs").set({ saved_version: SAVED_STATE_VERSION }).where("id", "=", jobId));
+  assert.notEqual(await claim(), null);
   await t.close();
 });

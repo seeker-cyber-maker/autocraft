@@ -43,6 +43,7 @@ import * as v2Home from "./v2/home.ts";
 import * as v2Queue from "./v2/queue.ts";
 import * as v2Agents from "./v2/agents.ts";
 import * as v2Stats from "./v2/stats.ts";
+import * as v2Overview from "./v2/overview.ts";
 import * as v2Github from "./v2/github.ts";
 import * as v2Events from "./v2/events.ts";
 import * as v2Request from "./v2/request.ts";
@@ -187,6 +188,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/stats/headline", v2Stats.headline)),
     scoped(get("/api/v2/stats/cost", v2Stats.cost)),
     scoped(get("/api/v2/stats/rates", v2Stats.rates)),
+    scoped(get("/api/v2/overview", v2Overview.get)),
     post("/api/v2/request", v2Request.send),
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
     get("/api/mcp/tokens", mcp.tokens),
@@ -257,6 +259,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/access/add", operator: true, handler: ok(async (db, req) => adm.accessAdd(db, req, opts.githubUserId ?? githubUserId)) },
     { method: "POST", pattern: "/api/access/remove", operator: true, handler: ok(adm.accessRemove) },
     { method: "POST", pattern: "/api/access/role", operator: true, handler: ok(adm.accessRole) },
+    { method: "POST", pattern: "/api/access/limits", operator: true, handler: ok(adm.accessLimits) },
     { method: "POST", pattern: "/api/access/sessions/revoke", operator: true, handler: ok(adm.revokeSession) },
     { method: "POST", pattern: "/api/access/tokens/revoke", operator: true, handler: ok(adm.revokeAgentToken) },
     get("/api/audit", adm.auditLog),
@@ -302,6 +305,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/envs/:id", operator: true, handler: ok(build.putEnv) },
     { method: "POST", pattern: "/api/envs/:id/rotate-key", operator: true, handler: ok(build.postRotate) },
     get("/api/workspaces", workspaces.list),
+    get("/api/agent-builds", workspaces.agentBuilds),
     get("/api/workspaces/:id", workspaces.detail),
     get("/api/workspaces/:id/calls", workspaces.calls),
     get("/api/workspaces/:id/calls/:call", workspaces.output),

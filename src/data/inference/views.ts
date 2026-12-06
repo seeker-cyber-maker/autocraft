@@ -6,7 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { filtered, runFirst, runVisible } from "./fragments.ts";
 import type { ItemRun, JobCall, PromptSpend, Ref, RefusalCount, ReviewRunKeys, RunDetail, RunFilter, RunRow, RunVisibility, ToolView } from "./types.ts";
-import { MAX_ITEM_REFS } from "./types.ts";
+import { LOGIN_CUT_SUMMARY, MAX_ITEM_REFS } from "./types.ts";
 
 type Raw = {
   id: number; job_id: number | null; step: string; stage: number; prompt_id: string; prompt_version: string; provider: string; model: string;
@@ -364,7 +364,8 @@ export async function loadRunBuckets(db: Db, o: { from: string; to: string; pref
   const rows = await q.all(visibleOnly(q.k.selectFrom("main.agent_runs as r").select((eb) => [
     "r.step", eb.fn<string>("substr", ["r.started_at", eb.lit(1), eb.lit(o.prefixLen)]).as("bucket"), eb.fn.countAll<number>().as("runs"),
     eb.fn.coalesce(eb.fn.sum<number>("r.item_count"), eb.lit(0)).as("items"),
-    eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("r.state", "=", "failed").then(1).else(0).end()), eb.lit(0)).as("failed"),
+    // A turn cut at its Task Runner's login refresh goes on in the same session: not a failure here.
+    eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("r.state", "=", "failed"), eb.or([eb("r.summary", "is", null), eb("r.summary", "!=", LOGIN_CUT_SUMMARY)])])).then(1).else(0).end()), eb.lit(0)).as("failed"),
   ]).where("r.started_at", ">=", o.from).where("r.started_at", "<", o.to), o.vis).groupBy("r.step").groupBy("bucket"));
   return rows.map((r) => ({ step: r.step, bucket: r.bucket, runs: Number(r.runs), items: Number(r.items), failed: Number(r.failed) }));
 }

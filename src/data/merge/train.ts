@@ -11,12 +11,12 @@ import { addAudit } from "../control/index.ts";
 import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../stages/index.ts";
 import { refOf, short } from "./read.ts";
-import { ACTIVE_BATCH, type BatchState } from "./types.ts";
+import { ACTIVE_BATCH, type BatchState, type CloseReason, type RebuildReason } from "./types.ts";
 
 const CAR_COLUMNS = [
   "b.id", "b.repo", "b.branch", "b.state", "b.base_sha", "b.commit_sha", "b.below_id", "b.root_sha", "b.burst_id", "b.split_of", "b.parent_id",
   "b.pr_number", "b.pr_url", "b.fork", "b.pr_at", "b.run_ids", "b.first_failed_at", "b.failed_job", "b.ci_reruns", "b.ci_rerun_at", "b.culprit_call",
-  "b.silent_rebuilt", "b.branch_gone", "b.task_id", "b.build_state", "b.merge_sha", "b.fix_at", "b.fix_task", "b.car_fixes", "b.summary", "b.created_at", "b.updated_at",
+  "b.silent_rebuilt", "b.branch_gone", "b.task_id", "b.build_state", "b.merge_sha", "b.fix_at", "b.fix_task", "b.car_fixes", "b.moved", "b.summary", "b.alone", "b.created_at", "b.updated_at",
 ] as const;
 
 function carViews(db: Db) {
@@ -31,7 +31,7 @@ type CarRaw = {
   burst_id: number | null; split_of: number | null; parent_id: number | null; pr_number: number | null; pr_url: string | null; fork: string | null;
   pr_at: string | null; run_ids: string | null; first_failed_at: string | null; failed_job: string | null; ci_reruns: number; ci_rerun_at: string | null;
   culprit_call: number | null; silent_rebuilt: number; branch_gone: number; task_id: number | null; build_state: string | null; merge_sha: string | null;
-  fix_at: string | null; fix_task: number | null; car_fixes: string | null; summary: string | null; created_at: string; updated_at: string; members: string | null;
+  fix_at: string | null; fix_task: number | null; car_fixes: string | null; moved: number; summary: string | null; alone: string | null; created_at: string; updated_at: string; members: string | null;
 };
 
 const numOrNull = (v: number | null): number | null => (v === null ? null : Number(v));
@@ -55,7 +55,7 @@ function toCar(raw: unknown): Car {
     pr: r.pr_number !== null && r.pr_url !== null ? { number: Number(r.pr_number), url: r.pr_url } : null, fork: r.fork, prAt: r.pr_at,
     runIds: runIdsOf(r.run_ids), firstFailedAt: r.first_failed_at, failedJob: r.failed_job, ciReruns: Number(r.ci_reruns), ciRerunAt: r.ci_rerun_at,
     culpritCall: numOrNull(r.culprit_call), silentRebuilt: !!Number(r.silent_rebuilt), branchGone: !!Number(r.branch_gone), taskId: numOrNull(r.task_id),
-    buildState: r.build_state as Car["buildState"], mergeSha: r.merge_sha, fixAt: r.fix_at, fixTask: numOrNull(r.fix_task), carFixes: r.car_fixes ? (JSON.parse(r.car_fixes) as number[]) : [], summary: r.summary, createdAt: r.created_at, updatedAt: r.updated_at,
+    buildState: r.build_state as Car["buildState"], mergeSha: r.merge_sha, fixAt: r.fix_at, fixTask: numOrNull(r.fix_task), carFixes: r.car_fixes ? (JSON.parse(r.car_fixes) as number[]) : [], moved: !!Number(r.moved), summary: r.summary, alone: r.alone ?? null, createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
 
@@ -123,7 +123,8 @@ export async function openBurst(db: Db, cars: readonly NewCar[], at: string, run
         repo, branch, state: c.state ?? "checking", base_sha: c.base, commit_sha: c.tip, parent_id: c.parentId ?? null, task_id: c.taskId ?? null,
         created_at: at, updated_at: at, build_state: c.buildState ?? null, build_tries: c.buildState === "pending" ? 1 : 0, below_id: below, root_sha: c.root,
         burst_id: out[0] ?? null, split_of: c.splitOf ?? null, silent_rebuilt: c.silentRebuilt ? 1 : 0, summary: c.summary ?? null,
-        car_fixes: c.carFixes?.length ? JSON.stringify(c.carFixes) : null,
+        car_fixes: c.carFixes?.length ? JSON.stringify(c.carFixes) : null, moved: c.moved ? 1 : 0, alone: c.alone ?? null, fix_at: c.fixAt ?? null, fix_task: c.fixTask ?? null,
+        culprit_call: c.culpritCall ?? null, ci_reruns: c.ciReruns ?? 0, ci_rerun_at: c.ciRerunAt ?? null, first_failed_at: c.firstFailedAt ?? null, failed_job: c.failedJob ?? null,
       }).returning("id")))!;
       const id = Number(row.id);
       if (i === 0) await q.run(q.k.updateTable("merge_batches").set({ burst_id: id }).where("id", "=", id));
@@ -140,7 +141,10 @@ export async function openBurst(db: Db, cars: readonly NewCar[], at: string, run
 
 /** The fields of a car the train changes after it opens. */
 export type CarPatch = Partial<Pick<Car,
-  "state" | "tip" | "summary" | "pr" | "fork" | "prAt" | "runIds" | "firstFailedAt" | "failedJob" | "ciReruns" | "ciRerunAt" | "culpritCall" | "branchGone" | "taskId" | "buildState" | "mergeSha" | "fixAt" | "fixTask">>;
+  "state" | "tip" | "summary" | "pr" | "fork" | "prAt" | "runIds" | "firstFailedAt" | "failedJob" | "ciReruns" | "ciRerunAt" | "culpritCall" | "branchGone" | "taskId" | "buildState" | "mergeSha" | "fixAt" | "fixTask">> & {
+  /** Set with `state: "superseded"` by a train rebuild: why it rebuilt the car. */
+  rebuildReason?: RebuildReason | CloseReason;
+};
 /** `onlyIf`: the update applies only to a car in one of these states (a control may have ended it meanwhile). */
 export type CarUpdate = { id: number; at: string; set: CarPatch; onlyIf?: readonly BatchState[] };
 
@@ -162,6 +166,7 @@ function columnsOf(p: CarPatch): Record<string, string | number | null> {
   if (p.taskId !== undefined) out.task_id = p.taskId;
   if (p.buildState !== undefined) out.build_state = p.buildState;
   if (p.mergeSha !== undefined) out.merge_sha = p.mergeSha;
+  if (p.rebuildReason !== undefined) out.rebuild_reason = p.rebuildReason;
   if (p.fixAt !== undefined) out.fix_at = p.fixAt;
   if (p.fixTask !== undefined) out.fix_task = p.fixTask;
   return out;
@@ -259,6 +264,22 @@ export async function recordCarChecks(db: Db, repo: string, car: number, checks:
     }
     if (gone.length) await q.run(q.k.deleteFrom("merge_car_checks").where("batch_id", "=", car).where("name", "in", gone));
   }, { locks: [mergeDomain(repo)] });
+}
+
+/** Cars whose stored required checks loadRequiredCheckNames joins. */
+const REQUIRED_CARS = 10;
+
+/**
+ * The checks the default branch's rules required in `repo`, as the REQUIRED_CARS newest cars that stored any required check read
+ * them (role `required`, joined: a car read before a check reported lacks it); none when no car stored one. 1 statement.
+ */
+export async function loadRequiredCheckNames(db: Db, repo: string): Promise<Set<string>> {
+  const q = queryDb(db);
+  const cars = q.k.selectFrom("merge_car_checks").select("batch_id").distinct().where("repo", "=", repo).where("role", "=", "required")
+    .orderBy("batch_id", "desc").limit(REQUIRED_CARS);
+  const rows = await q.all(q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required")
+    .where("batch_id", "in", cars), { label: "merge.requiredCheckNames" });
+  return new Set(rows.map((r) => r.name));
 }
 
 /** The stored checks of cars `ids`, by car, in name order. 1 statement. */
@@ -434,4 +455,61 @@ export async function tipBuildPassed(db: Db, repo: string, sha: string): Promise
   const row = await q.get(q.k.selectFrom("merge_batches").select("build_state").where("repo", "=", repo).where("commit_sha", "=", sha)
     .where("build_state", "in", ["passed", "skipped"]).limit(1));
   return !!row;
+}
+
+/** A PR's newest ejection from a car the train did not find wrong, and the cars that held it since (risk.ts failedInCar). */
+export type CarHistory = {
+  ejection: { head: string; car: number; at: string } | null;
+  /** Cars created at or after the ejection that held the PR: its head in each, and whether the car's run ended green. */
+  cars: { car: number; head: string; createdAt: string; green: boolean }[];
+};
+
+/**
+ * What the merge train's risk read needs of PRs `numbers` of `repo` from stored rows: each PR's car history (the newest ejection with
+ * a car whose outcome is not `wrong`, the cars that held it from then on with their state, build state and runs), and the head
+ * repository and maintainer-edit flag of its mirror row. `green(runs)` judges a car's recorded runs (status.ts runsGreen). 4 statements.
+ */
+export async function loadQueueRiskRows(db: Db, repo: string, numbers: readonly number[], green: (runs: CarRun[]) => boolean): Promise<{
+  history: Map<number, CarHistory>; heads: Map<number, { headRepo: string | null; maintainerCanModify: boolean | null }>;
+}> {
+  const history = new Map<number, CarHistory>();
+  const heads = new Map<number, { headRepo: string | null; maintainerCanModify: boolean | null }>();
+  if (!numbers.length) return { history, heads };
+  const q = queryDb(db);
+  const nums = [...new Set(numbers)];
+  const [ejections, items] = await Promise.all([
+    q.all(q.k.selectFrom("merge_ejections").select(["number", "head", "batch_id", "at"]).where("repo", "=", repo).where(kx.inList(db, "number", nums, "bigint"))
+      .where("batch_id", "is not", null).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "wrong")])).orderBy("at").orderBy("id"), { label: "merge.riskEjections" }),
+    q.all(q.k.selectFrom("items").select(["number", "head_repo", "maintainer_can_modify"]).where("repo", "=", repo).where(kx.inList(db, "number", nums, "bigint")), { label: "merge.riskItems" }),
+  ]);
+  for (const i of items) heads.set(Number(i.number), { headRepo: i.head_repo, maintainerCanModify: i.maintainer_can_modify === null ? null : !!Number(i.maintainer_can_modify) });
+  // Oldest first: the newest ejection of each PR stays.
+  const newest = new Map<number, { head: string; car: number; at: string }>();
+  for (const e of ejections) newest.set(Number(e.number), { head: e.head, car: Number(e.batch_id), at: e.at });
+  for (const n of nums) history.set(n, { ejection: newest.get(n) ?? null, cars: [] });
+  if (!newest.size) return { history, heads };
+  const since = [...newest.values()].reduce((a, e) => (e.at < a ? e.at : a), [...newest.values()][0]!.at);
+  const cars = await q.all(q.k.selectFrom("merge_batch_prs as bp").innerJoin("merge_batches as b", "b.id", "bp.batch_id")
+    .select(["bp.number", "bp.head_oid", "b.id", "b.state", "b.build_state", "b.first_failed_at", "b.created_at"])
+    .where("bp.repo", "=", repo).where(kx.inList(db, "bp.number", [...newest.keys()], "bigint")).where("b.created_at", ">=", since).orderBy("b.id"), { label: "merge.riskCars" });
+  const ids = [...new Set(cars.map((c) => Number(c.id)))];
+  const runs = new Map<number, CarRun[]>();
+  if (ids.length) {
+    const rows = await q.all(q.k.selectFrom("merge_car_runs").select(["batch_id", "run_id", "workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"])
+      .where(kx.inList(db, "batch_id", ids, "bigint")), { label: "merge.riskRuns" });
+    for (const r of rows) {
+      const list = runs.get(Number(r.batch_id)) ?? [];
+      list.push({ runId: Number(r.run_id), workflow: r.workflow, createdAt: r.created_at, startedAt: r.started_at, completedAt: r.completed_at, conclusion: r.conclusion, cancelled: !!Number(r.cancelled) });
+      runs.set(Number(r.batch_id), list);
+    }
+  }
+  for (const c of cars) {
+    const n = Number(c.number), e = newest.get(n);
+    if (!e || c.created_at < e.at) continue;
+    // As carPhase reads it: a car that failed (a CI failure recorded, or a failed build) is not green whatever its runs say.
+    const failed = c.first_failed_at !== null || c.build_state === "failed";
+    const ok = c.state === "merged" || (!failed && (c.build_state === "passed" || c.build_state === "skipped" || green(runs.get(Number(c.id)) ?? [])));
+    history.get(n)!.cars.push({ car: Number(c.id), head: c.head_oid, createdAt: c.created_at, green: ok });
+  }
+  return { history, heads };
 }

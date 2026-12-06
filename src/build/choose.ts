@@ -7,15 +7,37 @@ import { envSettings } from "./envs.ts";
 import { taskInScope } from "../core/scope.ts";
 import { warmClaim } from "./warm-queue.ts";
 
-/**
- * Whether an environment has room for a task it would claim (the pod launcher's cluster capacity): "fit" claims it,
- * "stop" ends claiming for now (no later task is taken in its place, so priority order holds), "skip" passes over a task
- * this environment can never run but another may, and `fail` ends the task at once with that summary (no environment can run it).
- */
-export type ClaimFit = (t: { id: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] }) => Promise<"fit" | "stop" | "skip" | { fail: string }>;
+/** A task as the fit check and the head's hold see it: `plan` is the one the environment would run. */
+export type FitTask = { id: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] };
 
-export type ChooseOptions = { free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number };
-export type Chosen = { picks: ClaimPick[]; failed: { id: number; summary: string }[] };
+/**
+ * Whether an environment has room for a task it would claim (the pod launcher's cluster capacity): "fit" claims it, "misfit"
+ * leaves it queued for want of room now while later tasks that fit are still taken (backfill; the first misfit is the head, whose
+ * room is held once it has waited ChooseOptions.holdAfterMs), "skip" passes over a task this environment can never run but
+ * another may, and `fail` ends the task at once with that summary (no environment can run it).
+ */
+export type ClaimFit = (t: FitTask) => Promise<"fit" | "misfit" | "skip" | { fail: string }>;
+
+/**
+ * The build claim's order: the highest priority first, then the oldest task (lowest id). The claim reads its candidates in this
+ * order (src/data/build/claim.ts, index build_tasks_queue) and chooseTasks takes them in it; the wait line places a queued task by it.
+ */
+export const byClaimOrder = (a: Pick<TaskRecord, "id" | "priority">, b: Pick<TaskRecord, "id" | "priority">): number => b.priority - a.priority || a.id - b.id;
+
+export type ChooseOptions = {
+  free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number;
+  /**
+   * Holds room for the head (the first task `fit` called a misfit) once it was queued at least `holdAfterMs` before `nowMs`, before
+   * any later task is tried, so only tasks that fit beside it are taken. Called with what `fit` was given.
+   */
+  hold?: (t: FitTask) => void | Promise<void>;
+  holdAfterMs?: number;
+};
+export type Chosen = {
+  picks: ClaimPick[]; failed: { id: number; summary: string }[];
+  /** The first task `fit` called a misfit, and whether its room was held; null when every task tried fit. */
+  head: { id: number; held: boolean } | null;
+};
 
 /** Whether an environment with these capabilities can run a task with these requirements. */
 export function satisfies(caps: Capabilities, req: Requires): boolean {
@@ -50,10 +72,12 @@ function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
 /**
  * Picks the oldest of the highest priority of `inputs.candidates` that the environment may run, at most
  * min(free, its slots minus the tasks it is running). A disabled, paused or unreported environment gets none.
+ * With `fit`, a task without room now does not end the choice: later tasks that fit are picked in its place (backfill), and
+ * once the first such task (the head) has waited `holdAfterMs`, `hold` keeps its room from them.
  * The caller claims the picks with a compare-and-set.
  */
 export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promise<Chosen> {
-  const out: Chosen = { picks: [], failed: [] };
+  const out: Chosen = { picks: [], failed: [], head: null };
   const env = inputs.env;
   const caps: Capabilities | null = env?.capabilities ?? null;
   if (!env || !env.enabled || !caps || env.pausedReason || !Number.isInteger(o.free) || o.free <= 0) return out;
@@ -61,7 +85,7 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
   const kube = env.kind === "kubernetes" ? envSettings(env) : null;
   const room = Math.min(o.free, (o.fit ? env.operatorSlots : env.slots) - inputs.running);
   if (room <= 0) return out;
-  for (const t of inputs.candidates) {
+  for (const t of [...inputs.candidates].sort(byClaimOrder)) {
     if (out.picks.length >= room) break;
     if (!satisfies(caps, t.requires)) continue;
     // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.
@@ -79,28 +103,43 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
     // Untrusted-code builds run only while their feature's switch is on for the repo.
     const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
     if (feature && !o.config.repo(t.repo).buildFeature(feature)) continue;
-    // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere;
-    // pipeline builds only where taskInScope says so.
-    if (t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
+    // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere,
+    // and a warm build in any tracked repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch.
+    // Pipeline builds run only where taskInScope says so.
+    if (t.step === WARM_STEP ? !inputs.tracked.has(t.repo)
+      : t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
     // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
     let head = t.headSha, base = t.baseSha;
     if (t.step === WARM_STEP) {
-      const facts = inputs.warm.get(t.repo);
-      const w = warmClaim(facts, kube!, o.nowMs, t.id, o.warmMinIntervalMinutes);
+      const w = warmClaim(inputs.warm.get(t.repo), kube!, o.nowMs, t.id, o.warmMinIntervalMinutes);
       if (!w) continue;
       [head, base, plan] = [w.head, w.head, w.plan];
-      // The next candidate of this repo sees this claim.
-      facts!.active++;
-      facts!.newestClaimedAt = new Date(o.nowMs).toISOString();
     }
     if (o.fit) {
-      const f = await o.fit({ id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan });
-      if (f === "stop") break;
+      const ft: FitTask = { id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan };
+      const f = await o.fit(ft);
+      if (f === "misfit") {
+        // Backfill: later tasks that fit are still taken. The head's room is held for it once it has waited long enough.
+        if (!out.head) {
+          out.head = { id: t.id, held: false };
+          if (o.hold && o.holdAfterMs !== undefined && o.nowMs - Date.parse(t.queuedAt) >= o.holdAfterMs) {
+            await o.hold(ft);
+            out.head.held = true;
+          }
+        }
+        continue;
+      }
       if (f === "skip") continue;
       if (f !== "fit") {
         out.failed.push({ id: t.id, summary: f.fail.slice(0, 300) });
         continue;
       }
+    }
+    if (t.step === WARM_STEP) {
+      // The next candidate of this repo sees this claim.
+      const facts = inputs.warm.get(t.repo)!;
+      facts.active++;
+      facts.newestClaimedAt = new Date(o.nowMs).toISOString();
     }
     out.picks.push(t.step === WARM_STEP ? { id: t.id, head, base: base ?? undefined, plan } : { id: t.id });
   }

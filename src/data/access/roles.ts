@@ -136,16 +136,56 @@ export async function setRole(db: Db, by: string, login: Login, role: Role, o?: 
   });
 }
 
-/** Grants or takes back the login's workspaces permission, audited; false when it already was so. One `db.write`. */
+/**
+ * Grants the login's workspaces permission (`workspaces` 1) or turns it off (`workspaces_off` 1, which also takes away the
+ * operators' and maintainers' default), audited; false when the row already says so. One `db.write`.
+ */
 export async function setWorkspaces(db: Db, by: string, login: Login, on: boolean): Promise<{ changed: boolean; login: string }> {
   const q = queryDb(db);
   return await db.write(async () => {
     const row = await rowOf(db, login);
-    if ((row.workspaces === 1) === on) return { changed: false, login: row.login };
-    await q.run(q.k.updateTable("main.access").set({ workspaces: on ? 1 : 0 }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
+    const want = on ? { workspaces: 1, workspaces_off: 0 } : { workspaces: 0, workspaces_off: 1 };
+    if (Number(row.workspaces) === want.workspaces && Number(row.workspaces_off) === want.workspaces_off) return { changed: false, login: row.login };
+    await q.run(q.k.updateTable("main.access").set(want).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     await addAudit(db, [{ login: by, action: "access-workspaces", target: row.login, details: { on } }]);
     return { changed: true, login: row.login };
   });
+}
+
+/** An operator's per-login limits of agents: live workspaces (`agent_workspaces_max`) and build pods at once (`agent_build_slots_max`); null: the instance setting. */
+export type AgentLimits = { workspaces: number | null; builds: number | null };
+const LIMIT_COLUMN = { workspaces: "agent_workspaces_max", builds: "agent_build_slots_max" } as const;
+const limitOf = (v: number | string | null): number | null => (v === null ? null : Number(v));
+
+/**
+ * Sets the login's per-login limits of agents (only the fields given; null clears one), audited as `access-agent-limits` with
+ * what each was and is; nothing is written or audited when nothing changes. The caller checks the values. One `db.write`.
+ */
+export async function setAgentLimits(db: Db, by: string, login: Login, limits: Partial<AgentLimits>, o?: { via?: string }): Promise<{ changed: boolean; login: string; limits: AgentLimits }> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const row = await rowOf(db, login);
+    const was: AgentLimits = { workspaces: limitOf(row.agent_workspaces_max), builds: limitOf(row.agent_build_slots_max) };
+    const now: AgentLimits = { workspaces: limits.workspaces === undefined ? was.workspaces : limits.workspaces, builds: limits.builds === undefined ? was.builds : limits.builds };
+    if (now.workspaces === was.workspaces && now.builds === was.builds) return { changed: false, login: row.login, limits: was };
+    await q.run(q.k.updateTable("main.access").set({ agent_workspaces_max: now.workspaces, agent_build_slots_max: now.builds }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
+    await addAudit(db, [{ login: by, action: "access-agent-limits", target: row.login, details: { from: was, to: now, ...(o?.via ? { via: o.via } : {}) } }]);
+    return { changed: true, login: row.login, limits: now };
+  });
+}
+
+/** The operators' per-login limits of one kind by lower-cased login, for the logins that have one (only `login`'s when given). */
+export async function loadAgentLimitOverrides(db: Db, which: keyof AgentLimits, login?: Login): Promise<Map<string, number>> {
+  const q = queryDb(db);
+  const col = LIMIT_COLUMN[which];
+  let query = q.k.selectFrom("main.access").select(["login", "agent_workspaces_max", "agent_build_slots_max"]).where(col, "is not", null);
+  if (login !== undefined) query = query.where((eb) => kx.ciEq(db, "login", eb.val(login)));
+  const out = new Map<string, number>();
+  for (const r of await q.all(query)) {
+    const v = limitOf(r[col]);
+    if (v !== null) out.set(r.login.toLowerCase(), v);
+  }
+  return out;
 }
 
 /** Compare-and-set of `github_id` where it is null; one read only when nothing changed. */

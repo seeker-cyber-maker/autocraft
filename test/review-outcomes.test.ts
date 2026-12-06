@@ -1,26 +1,29 @@
-// What a review's outcome leads to: finding classes, the post-merge pause, a change of any size, and the PR only its author
-// can finish.
+// What a review's outcome leads to: finding classes, no pause of merges after the merge, a change of any size, and the PR only
+// its author can finish.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { findingsOf } from "../src/task/kinds/review.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
+import { cachedOrGit } from "../src/task/review/own-diffs.ts";
 import { reviewPrompt } from "../src/task/review/prompts.ts";
 import { PR_DIFF_PATH } from "../src/task/workspace.ts";
-import { liftMergeBreakers, pausingFindings, tripForPostMerge } from "../src/item/merge-breaker.ts";
+import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { classifyPostMerge, type BlockingJudge, type Reading } from "../src/task/review/classify.ts";
 import type { BlockingRead } from "../src/task/review/blocking-ask.ts";
-import { loadFacts, type FactsDeps } from "../src/item/facts.ts";
+import { loadFacts, reviewFacts, type FactsDeps } from "../src/item/facts.ts";
 import { postMergeEffects } from "../src/effects/followups.ts";
-import { ensureItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, insertEventLine } from "../src/data/item/index.ts";
+import { loadTrips, tripStage } from "../src/data/control/index.ts";
+import { redMainBranch, redMainIntentKey } from "../src/item/red-main.ts";
 import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
-import { insertEffects, settleEffect } from "../src/data/effects/index.ts";
+import { runTask, TaskStoppedError, type SessionDeps } from "../src/task/session.ts";
+import { findingsOf, reviewKind } from "../src/task/kinds/review.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { waitLine } from "../src/item/line.ts";
 import { AUTO_RULE, type ItemEvent, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
-import type { FindingClass, RunEnd, SessionInput, Task, TaskResult } from "../src/task/contract.ts";
+import { HeadMovedError, type FindingClass, type RunEnd, type SessionInput, type Task, type TaskResult } from "../src/task/contract.ts";
 import type { Db } from "../src/db/index.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -73,7 +76,7 @@ const deps = (o: Partial<ReviewContextDeps>): ReviewContextDeps => ({
   ...o,
 });
 
-test("a finding's class says whether it blocks and whether it pauses merges after the merge", () => {
+test("a finding's class says whether it blocks", () => {
   const f = findingsOf([
     { title: "Token logged", detail: "d", class: "security", why: "the token is printed" },
     { title: "Drops rows", detail: "d", class: "data-loss" },
@@ -88,65 +91,65 @@ test("a finding's class says whether it blocks and whether it pauses merges afte
   assert.equal(f[0]!.class, "security");
   assert.equal(f[4]!.class, undefined, "a blocking finding without a valid class stays unclassed");
   assert.deepEqual([f[5]!.class, f[6]!.class, f[7]!.class], ["data-loss", "off-purpose", undefined], "class words are read loosely; an unknown one blocks unclassed");
-  // Security, data loss and unclassed pause the repo's merges; a regression is fixed while merges go on.
-  assert.deepEqual(pausingFindings(f).map((p) => p.f.title), ["Token logged", "Drops rows", "Unclassed", "Loose words", "Unknown class"]);
 });
 
-test("a blocking finding no reader could read pauses nothing; one both read and could not class pauses", async () => {
+test("a blocking finding neither reader could class stays blocking with no class; one a reader classes gets the class", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Odd", detail: "d", blocking: true }] } };
   const pm = task({ scope: "post-merge" });
   const judge = (jev: Reading<FindingClass | null>, haiku: Reading<BlockingRead>): BlockingJudge => ({ jev: async () => jev, haiku: async () => haiku });
   const findings = async (j: BlockingJudge) => { const r = await classifyPostMerge(db, pm, end, j); return r.end === "outcome" ? r.result?.findings ?? [] : []; };
-  assert.equal(pausingFindings(await findings(judge("unread", "unread"))).length, 0, "an outage files a plain follow-up");
-  assert.equal(pausingFindings(await findings(judge("unsure", "unread"))).length, 0, "no runner took the call");
-  assert.equal(pausingFindings(await findings({ jev: async () => "unsure", haiku: async () => { throw new Error("runner lost"); } })).length, 0);
-  assert.equal(pausingFindings(await findings(judge("unsure", "unsure"))).length, 1, "both read it and could not class it");
+  const unclassed = (fs: Awaited<ReturnType<typeof findings>>) => fs.length === 1 && fs[0]!.blocking && fs[0]!.class === undefined;
+  assert.ok(unclassed(await findings(judge("unread", "unread"))), "an outage files a plain follow-up");
+  assert.ok(unclassed(await findings(judge("unsure", "unread"))), "no runner took the call");
+  assert.ok(unclassed(await findings({ jev: async () => "unsure", haiku: async () => { throw new Error("runner lost"); } })));
+  assert.ok(unclassed(await findings(judge("unsure", "unsure"))), "both read it and could not class it");
   assert.equal((await findings(judge("security", "unread")))[0]!.class, "security");
   await t.close();
 });
 
-test("a paused repo still merges what ends the pause, and the pause lifts once the follow-up's fix merged", async () => {
+test("a post-merge security finding pauses no merge; a merge breaker of other evidence spares the red-main PR, and post-merge trips are lifted", async () => {
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const at = "2026-11-29T08:00:00.000Z";
   await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(at);
   await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('demo', 'acme', 'main')").run();
-  const items = [
-    [7, "pr", "MERGED", "Use the new API", "", "[]"], [20, "issue", "OPEN", "Token printed in the log", "", "[]"],
-    [30, "pr", "OPEN", "Stop printing the token", "Fixes #20", "[20]"], [31, "pr", "OPEN", "Add a menu", "", "[]"],
-    [32, "pr", "OPEN", "Revert \"Use the new API\"", "This reverts #7.", "[]"],
-  ] as const;
-  for (const [n, kind, state, title, body, closing] of items) {
-    await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title, body, closing_issues) VALUES ('demo', ?, ?, ?, ?, 'lee', ?, ?, ?)").run(n, kind, state, kind === "pr" ? HEAD : null, title, body, closing);
-    await ensureItemRow(db, { repo: "demo", number: n }, kind, at);
+  const items = [[7, "MERGED", "Use the new API", null], [31, "OPEN", "Add a menu", null], [33, "OPEN", "Fix red main", redMainBranch("demo", HEAD)]] as const;
+  for (const [n, state, title, branch] of items) {
+    await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, author, title, body, closing_issues) VALUES ('demo', ?, 'pr', ?, ?, ?, 'acme/demo', 'lee', ?, '', '[]')")
+      .run(n, state, HEAD, branch ?? "feature", title);
+    await ensureItemRow(db, { repo: "demo", number: n }, "pr", at);
   }
+  // PR 33 is the repo's red-main PR: its branch names a default-branch head and AutoCraft recorded the intent to open it.
+  const red = { repo: "demo", number: 33 };
+  await insertEventLine(db, { item: red, at, kind: "command", actor: null, via: null, data: null, before: null, after: "idle", line: "red main" }, redMainIntentKey(red));
   const merged = { repo: "demo", number: 7 };
   const result: TaskResult = { summary: "s", findings: [{ title: "Token printed in the log", detail: "d", blocking: true, class: "security" }] };
   const review = await insertTask(db, { item: merged, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, at);
   await moveTask(db, review.id, ["queued"], { state: "done", at, outcome: "replied", result });
-  const effects = await postMergeEffects(db, merged, review.id, result);
-  const [id] = await insertEffects(db, effects, at);
-  await tripForPostMerge(db, merged, review.id, result, at, new Set(effects.map((e) => e.key!)));
+  assert.ok((await postMergeEffects(db, merged, review.id, result)).length > 0, "the finding is filed");
   const deps: Partial<FactsDeps> = {
     layerHealthy: async () => true,
     ownDiffs: async () => ({ ok: false, error: "no git in this test" }), readHead: async () => { throw new Error("no CI logs in this test"); },
   };
   const pausedMerge = async (n: number) => (await loadFacts(db, { repo: "demo", number: n }, NOW, deps))!.paused.merge?.ref ?? null;
-  assert.ok(await pausedMerge(31), "another merge of the repo is paused");
-  assert.ok(await pausedMerge(30), "the follow-up issue is not filed yet");
-  assert.equal(await pausedMerge(32), null, "the revert of the paused PR may merge");
-  await settleEffect(db, id!, { state: "done", tries: 1, doneAt: at, result: { number: 20 } });
-  assert.equal(await pausedMerge(30), null, "the PR that closes the follow-up issue may merge");
-  assert.equal(await pausedMerge(20), null, "so may the follow-up issue's own implementation");
-  assert.ok(await pausedMerge(31));
-  assert.deepEqual(await liftMergeBreakers(db, ["demo"]), [], "the follow-up is still open");
-  await db.prepare("UPDATE items SET state = 'MERGED' WHERE repo = 'demo' AND number = 30").run();
-  await db.prepare("UPDATE items SET state = 'CLOSED', state_reason = 'COMPLETED' WHERE repo = 'demo' AND number = 20").run();
-  assert.deepEqual(await liftMergeBreakers(db, ["demo"]), ["merge:demo"]);
-  assert.equal(await pausedMerge(31), null, "merges go on once the fix merged");
+  assert.equal((await loadTrips(db, { active: true })).has("merge:demo"), false, "the security finding trips no merge breaker");
+  assert.equal(await pausedMerge(31), null, "another PR of the repo merges");
+
+  // An operator's pause holds every merge of the repo but the red-main PR's, and the post-merge lift leaves it.
+  await tripStage(db, [{ key: "merge:demo", reason: "merges paused by an operator", evidence: ["operator:op"], at }]);
+  assert.ok(await pausedMerge(31), "a plain PR waits on the pause");
+  assert.equal(await pausedMerge(33), null, "the red-main PR still merges");
+  assert.deepEqual(await liftPostMergeTrips(db), []);
+  assert.ok((await loadTrips(db, { active: true })).has("merge:demo"));
+
+  // A trip left by a post-merge review before findings stopped pausing merges is lifted.
+  await tripStage(db, [{ key: "merge:other", reason: "merges paused: a security finding in other#7", evidence: [`postmerge:other#7@${review.id}`], at }]);
+  assert.deepEqual(await liftPostMergeTrips(db), ["merge:other"]);
+  const active = await loadTrips(db, { active: true });
+  assert.ok(!active.has("merge:other") && active.has("merge:demo"), "only the post-merge trip is lifted");
   await t.close();
 });
 
@@ -228,6 +231,81 @@ test("a diff neither GitHub nor git gives backs off with its reason named, and t
   const ask = third.asks[0];
   assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "diff-unread" && ask.text.includes(error), "the third failure asks a person, naming the reason");
   assert.equal(third.moves.find((m) => m.id === review.id)?.patch.state, "done");
+});
+
+test("a PR diff read whose head moved since the task started throws HeadMovedError instead of ending as unread", async () => {
+  // GitHub's read at a head the PR has left, through the cached git fallback the review reads with: no git read, and the move stays marked.
+  const ghMoved = async () => ({ ok: false as const, tooLarge: false, error: `head moved to ${HEAD.slice(0, 7)} since ${LATER.slice(0, 7)}`, moved: HEAD });
+  const prDiff = async () => await cachedOrGit(REPO, 7, LATER, ghMoved, async () => { throw new Error("git is not read for a moved head"); });
+  // No RunEnd comes back, so nothing adds to tries.unread and no `cannot` question is asked.
+  await assert.rejects(reviewBeforeRun({} as Db, task(), deps({ prDiff })), (e: unknown) => e instanceof HeadMovedError && e.from === LATER && e.head === HEAD);
+});
+
+test("a review whose head moved is stopped with no try when its task was cancelled, and otherwise ends as a github infra failure that cancels it instead of retrying at the stale head", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const item = { repo: REPO, number: 7 };
+  const review = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: LATER }, NOW);
+  const run = await insertRun(db, { taskId: review.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+  const running = { ...review, state: "running" as const };
+  const inputs = {
+    item: async () => ({ title: "T", body: "", comments: [] }), parts: async () => [], question: async () => null, isPr: async () => true,
+    prDiff: async () => ({ ok: false as const, tooLarge: false, error: "head moved", moved: HEAD }), ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+  };
+  const sessionDeps = (state: "running" | "cancelled"): SessionDeps => ({
+    turn: async () => { throw new Error("the session is not asked"); },
+    workspace: { async workspaceFor() { throw new Error("no workspace"); }, async placeInputs() {}, async readChange() { return null; }, async releaseWorkspace() {} },
+    gate: async () => { throw new Error("no gate"); }, recordGate: async () => {}, taskState: async () => state, inputs,
+  });
+  await assert.rejects(runTask(db, running, run, reviewKind, sessionDeps("cancelled")), (e: unknown) => e instanceof TaskStoppedError, "a cancelled review stops");
+  const end = await runTask(db, running, run, reviewKind, sessionDeps("running"));
+  await t.close();
+  assert.ok(end.end === "infra" && end.layer === "github" && end.error.includes("head moved"), `ended ${end.end}`);
+  assert.equal(end.movedTo, HEAD, "the end names the live head the read found");
+
+  // The reducer does not retry it at the head the PR has left, whether or not the mirror has seen the move yet: the task is
+  // cancelled, with no infra failure counted and no question. An infra end reaches it as `run-lost`.
+  const lost = (live: string, e: RunEnd) => applyIntent(row(), {
+    item, at: NOW, kind: "run-lost", taskId: review.id, runId: run.id, layer: "github", error: e.end === "infra" ? e.error : "", ...(e.end === "infra" && e.movedTo && { movedTo: e.movedTo }),
+  } as ItemEvent, { facts: pr({ github: { ...pr().github, head: live } }), task: running });
+  for (const live of [HEAD, LATER]) {
+    const moved = lost(live, end);
+    assert.equal(moved.moves.find((m) => m.id === review.id)?.patch.state, "cancelled", `cancelled with the stored head at ${live.slice(0, 3)}`);
+    assert.ok(!moved.asks.length);
+  }
+  assert.deepEqual(lost(LATER, end).row.headLeft, { from: LATER, to: HEAD, at: NOW }, "a mirror still at the start head is marked as behind the live head");
+  assert.ok(!lost(HEAD, end).row.headLeft, "a mirror that has the move needs no mark");
+  const plain: RunEnd = { end: "infra", layer: "github", error: "GitHub answered 502" };
+  const retried = lost(LATER, plain).moves.find((m) => m.id === review.id)?.patch;
+  assert.ok(retried?.state === "queued" && retried.notBefore && retried.notBefore > NOW, "at the head it started at, a github failure that found no move is retried as before");
+  const ended = applyIntent(row(), { item, at: NOW, kind: "run-ended", taskId: review.id, runId: run.id } as ItemEvent, { facts: pr({ github: { ...pr().github, head: HEAD } }), task: running, end: plain });
+  assert.equal(ended.moves.find((m) => m.id === review.id)?.patch.state, "cancelled", "a review whose stored head moved on is cancelled on any github end");
+});
+
+test("while a run's live head is not in the mirror, no new work starts at the stale head; the mirror's read or head move ends the wait", () => {
+  const left = { from: HEAD, to: LATER, at: NOW };
+  const marked = row({ goal: "review", started: MIRA, headLeft: left });
+  const idle = pr({ row: row({ goal: "review", started: MIRA }), review: { ...pr().review, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null } });
+  const starts = next(idle);
+  assert.equal(starts.type, "start-task", "without the mark the review starts");
+  if (starts.type !== "start-task") return;
+  assert.equal(starts.task.headAtStart, HEAD);
+
+  const facts = reviewFacts(marked, HEAD, [], [], null);
+  assert.equal(facts.headLeft, LATER, "no read since the run found the move");
+  assert.equal(reviewFacts(marked, HEAD, [], [], "2026-11-29T09:59:00Z").headLeft, LATER, "a read that started before the run found it proves nothing");
+  assert.equal(reviewFacts(marked, HEAD, [], [], "2026-11-29T10:01:00Z").headLeft, undefined, "a read since then shows the head GitHub has");
+  assert.equal(reviewFacts(marked, LATER, [], [], null).headLeft, undefined, "a mirror at another head is past the mark");
+
+  const waiting = next({ ...idle, row: marked, review: { ...idle.review, headLeft: facts.headLeft } });
+  assert.ok(waiting.type === "wait" && waiting.wait.kind === "github" && waiting.wait.detail.what === "mirror", `no review starts at the stale head: ${waiting.type}`);
+
+  // The head-moved event of the live head clears the mark, and the review starts there.
+  const moved = applyIntent(marked, { item: marked.item, at: NOW, kind: "head-moved", head: LATER, own: false, pusher: "lee" } as ItemEvent, { facts: { ...idle, row: marked } });
+  assert.ok(!moved.row.headLeft, "the head move clears the mark");
+  assert.equal(reviewFacts(moved.row, LATER, [], [], null).headLeft, undefined);
+  const after = next({ ...idle, row: moved.row, github: { ...idle.github, head: LATER } });
+  assert.ok(after.type === "start-task" && after.task.headAtStart === LATER, `the review starts at the live head: ${after.type}`);
 });
 
 test("changed files a review did not read keep a head off the automatic rule until a later review reads them all; a person's approval merges", () => {
