@@ -256,6 +256,16 @@ both("trimChars strips the given characters from both ends only", async (db) => 
   return row;
 });
 
+both("serverIso gives the server's time plus an offset in milliseconds, in toISOString's form", async (db) => {
+  const row = (await db.get(db.k.selectNoFrom([kx.serverIso(db, -60_000).as("before"), kx.serverIso(db).as("now"), kx.serverIso(db, 60_000).as("plus"), kx.serverIso(db, 120_000).as("later")])))!;
+  for (const v of Object.values(row)) assert.match(v, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  for (const v of Object.values(row)) assert.equal(new Date(v).toISOString(), v, "it reads back as the same time");
+  assert.ok(row.before < row.now && row.now < row.plus && row.plus < row.later, "the offset moves the time, as text order too");
+  const ahead = Date.parse(row.plus) - Date.parse(row.now);
+  assert.ok(ahead > 59_000 && ahead < 61_000, `the offset is in milliseconds: ${ahead}`);
+  return null;
+});
+
 both("cols selects a table's whole row: every column selectAll() reads, without rowid or Postgres' full-text column", async (db) => {
   const whole = await db.all(db.k.selectFrom("main.items as i").select(kx.cols("main.items", "i")).orderBy("i.number"));
   const all: Record<string, unknown>[] = await db.all(db.k.selectFrom("main.items").selectAll().orderBy("number"));

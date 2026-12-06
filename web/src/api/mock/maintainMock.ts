@@ -18,7 +18,7 @@ export function createMaintainMock(me: User): Pick<Api, "maintain"> {
   return {
     maintain: {
       async repos(): Promise<MaintainRepo[]> {
-        const mine = repos.map((r) => ({ ...r, on: repoOnMock(r.name), canRun: mayFlipMock(me, r.name), trips: pausedBreakers.has(`merge:${r.name}`) ? [{ key: `merge:${r.name}`, text: "A post-merge review of designcraft#412 found a security problem: the merged change widens who may read uploaded files.", canResume: mayFlipMock(me, r.name) }] : [] }));
+        const mine = repos.map((r) => ({ ...r, on: repoOnMock(r.name), canRun: mayFlipMock(me, r.name), trips: pausedBreakers.has(`merge:${r.name}`) ? [{ key: `merge:${r.name}`, text: "Merges paused by an operator while the release branch is cut.", canResume: mayFlipMock(me, r.name) }] : [] }));
         return new Promise((res) => setTimeout(() => res(structuredClone(mine)), 60));
       },
       async asked() {

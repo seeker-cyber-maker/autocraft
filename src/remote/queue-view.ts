@@ -3,9 +3,9 @@
 import type { ItemRef, ModelQueueWhyCode } from "../../web/src/api/types.ts";
 import { orderedOf, releaseSkip, skipsRunner, type ReleaseSkip } from "./cands.ts";
 import { t } from "../i18n/index.ts";
-import { gating } from "./claim-class.ts";
+import { claimClass, gating } from "./claim-class.ts";
 import { pickCounts } from "./picks-rules.ts";
-import { hhmm, loginRenewalOf, loginWaitIn, runnerWaitText, waitingOnIn, type RunnerWait } from "./takers.ts";
+import { hhmm, loginRenewalOf, loginWaitIn, runnerHoldOf, runnerWaitText, waitingOnIn, type RunnerWait } from "./takers.ts";
 import { runnerTakes } from "./rules.ts";
 import { skipsIn, taskOfStep, TASK_CHOICES } from "./my-tasks.ts";
 import { itemsFit, type ItemFilter } from "./task-items.ts";
@@ -13,7 +13,7 @@ import type { Tier } from "./protocol.ts";
 import { CALLER_STALE_MS } from "./room.ts";
 import type { Db } from "../db/index.ts";
 import { loadQueue, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
-import { canWriteOf as roomCanWrite, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
+import { canWriteOf as roomCanWrite, freshReady, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
 import { interactivePoolHasRoom, poolHasRoom, startedOf } from "./started.ts";
 import { scaled } from "./time-scale.ts";
 import { interactive } from "./interactive-slots.ts";
@@ -41,6 +41,11 @@ export type WhyCall = { tier: Tier; promptId: string; step: string; repos: reado
   /** A follow-up or bound call whose only runners wait for their harness login to renew (takers.ts loginRenewalOf): whose, and when. */
   renews?: { login: string; at: number; shown: boolean } | null;
   /**
+   * A follow-up or bound call whose only runners hold for their usage limit until a known time, none of them ready (takers.ts
+   * runnerHoldOf): the turn waits for that end (src/runner/core-route.ts giveBackCheck); `shown` as for `bound`.
+   */
+  held?: RunnerWait & { shown: boolean } | null;
+  /**
    * A call of a person's work (started or approved, or made for them) while a shared runner reports room for it: whose own runner
    * takes it too once it has waited POOL_ROOM_WAIT_MS (`at`, ms since epoch); `shown` as for `bound`.
    */
@@ -50,7 +55,8 @@ const skippedBy = (r: NonNullable<WhyCall["released"]>, login = r.login): string
   r.shown ? t("Skipped by {login}'s Task Runner until {time} UTC after its last try", { login, time: hhmm(r.until) }) : t("Waiting for a Task Runner");
 
 /**
- * Why a queued call waits, most specific first: its pick; the runner that holds its session; the user it is bound to (their
+ * Why a queued call waits, most specific first: its pick; the login renewal or the usage hold with a known end that the runners
+ * of its session or binding wait out; the runner that holds its session; the user it is bound to (their
  * runners not ready, busy or next); the people whose started work it is, whose runners alone take it and cannot claim now
  * (src/remote/takers.ts waitingOn); the harness login every runner
  * that takes it waits to renew (takers.ts loginWaitIn); no ready runner for its tier;
@@ -62,6 +68,7 @@ const skippedBy = (r: NonNullable<WhyCall["released"]>, login = r.login): string
 export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, canWrite: (login: string, repo: string) => boolean): { code: ModelQueueWhyCode; text: string } {
   if (c.picked) return { code: "picked", text: c.picked.login ? `Picked by ${c.picked.login}` : "Picked by a user" };
   if (c.renews && (c.followUp || c.bound)) return { code: c.followUp ? "session" : "bound", text: runnerWaitText({ login: c.renews.login, renewsAt: c.renews.at }, c.renews.shown) };
+  if (c.held && (c.followUp || c.bound)) return { code: c.followUp ? "session" : "bound", text: runnerWaitText(c.held, c.held.shown) };
   if (c.followUp) return { code: "session", text: "Waiting for the Task Runner that holds its session" };
   if (c.bound) {
     const whose = c.bound.shown ? `${c.bound.login}'s Task Runner` : "the asker's own Task Runner";
@@ -107,6 +114,11 @@ export type QueuedCall = {
   id: number; step: string; promptId: string; tier: Tier; model: string; refs: ItemRef[]; repos: string[]; forLogin: string | null;
   waitedMs: number; followUp: boolean; gating: boolean; pickedBy: string | null; pickUntil: number | null; seenAt: number; lastError: string | null;
   why: { code: ModelQueueWhyCode; text: string };
+  /**
+   * Its place in its tier's line: `ahead` the calls before it that count (as whyWaiting's "N calls ahead"), `of` the calls of its tier
+   * that count, itself included when it does; `cls` the class it ranks with in the claim order (claim-class.ts claimClass).
+   */
+  ahead: number; of: number; cls: number;
 };
 
 /**
@@ -141,18 +153,29 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const released = releaseSkip(r, nowMs);
     const own = followUp ? r.sticky_login : r.forLogin;
     const renewsAt = asked && picked === null && own ? loginRenewalOf(v, own) : null;
+    const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own) : null;
     const pool = waits === null && asked && !followUp && picked === null && r.forLogin === null ? poolWaitOf(v, r, nowMs, showPicker) : null;
-    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, runners, n, canWrite);
+    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, held: held && { ...held, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
     if (!followUp && picked === null && r.forLogin === null && why.code !== "task-off" && why.code !== "items-off" && why.code !== "no-repo-access") ahead.set(r.tier, n + 1);
     if (!asked) continue;
+    const cls = claimClass(r, nowMs);
     calls.push({
       id: r.id, step: r.step, promptId: r.prompt_id, tier: r.tier, model: r.askedModel, refs: r.refs, repos: r.repos, forLogin: r.forLogin,
       waitedMs: r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince)), followUp, gating: gating(r),
-      pickedBy: picked, pickUntil: picked === null ? null : r.pickUntil, seenAt: r.seen_at, lastError: r.error, why,
+      pickedBy: picked, pickUntil: picked === null ? null : r.pickUntil, seenAt: r.seen_at, lastError: r.error, why, ahead: n, of: 0, cls,
     });
   }
+  for (const c of calls) c.of = Math.max(ahead.get(c.tier) ?? 0, c.ahead + 1);
   return { calls, runners };
+}
+
+/** The usage hold with a known end that `login`'s Task Runners wait out (WhyCall.held), while none of them is ready; else null. */
+function usageHoldOf(v: RemoteView, login: string): RunnerWait | null {
+  const key = login.toLowerCase();
+  if (v.snapshot.runners.some((r) => r.login.toLowerCase() === key && freshReady(v.snapshot, r, v.now))) return null;
+  const w = runnerHoldOf(v, login);
+  return w.hold === "usage-limit" && w.until !== null ? { ...w, login } : null;
 }
 
 /** The pool wait of an unbound call of a person's work (WhyCall.pool): while it is within POOL_ROOM_WAIT_MS and a shared runner reports room for it. */

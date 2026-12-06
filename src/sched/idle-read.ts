@@ -5,13 +5,15 @@
 // pass's (src/runner/admission.ts admissionIdle), the pending build pods the launcher's (src/build/launcher.ts pendingPodAges).
 // A part that fails is named in `errors`; the others are still read.
 import type { Db } from "../db/index.ts";
-import { loadClaimInputs, loadEnvs, type EnvRecord } from "../data/build/index.ts";
+import { loadClaimInputs, loadEnvs, POD_STATES, type EnvRecord } from "../data/build/index.ts";
 import { loadPaceRooms, readConfig, SETTINGS } from "../data/control/index.ts";
 import { loadIdleRows, type IdleRows } from "../data/sched/index.ts";
 import { chooseTasks, claimConfigKeys } from "../build/choose.ts";
-import { envSettings } from "../build/envs.ts";
+import { envSettings, workspaceSlotsOf } from "../build/envs.ts";
 import { gib } from "../build/sizing.ts";
 import { pacedResultOf } from "../effects/paced.ts";
+import { loadPromisedSlots } from "../build/slot-promises.ts";
+import { itemSessionOf } from "../build/workspaces.ts";
 import { workspacePool } from "../item/facts.ts";
 import { CALLER_STALE_MS, roomState } from "../remote/room.ts";
 import { freeTakerTestIn, takerTestIn } from "../remote/takers.ts";
@@ -40,7 +42,7 @@ export async function readIdle(db: Db, o: { nowMs: number; prev: IdleReading | n
   if (!r || !e) for (const k of ["workspace", "build", "github"] as const) fail(k, rows.status === "rejected" ? rows.reason : envs.status === "rejected" ? envs.reason : null);
   const claims = (r?.podWaits ?? []).filter((w) => w.ref.startsWith("workspace:") && !waitsOnWorkspace(w.detail));
   const session = e ? sessionEnv(e) : null;
-  const claimRoom = session ? envSettings(session).workspaceSlots - (r?.workspaces ?? []).filter((w) => w.envId === session.id).length : 0;
+  const claimRoom = session ? workspaceSlotsOf(session) - (r?.workspaces ?? []).filter((w) => w.envId === session.id).length : 0;
 
   // Task Runner slots: the queued calls whose caller still waits, but a conversation's own slot and the interactive lane's. A call
   // a free runner would take is idle-while-waiting; one no free runner takes is kept by the runners' rules.
@@ -74,9 +76,14 @@ export async function readIdle(db: Db, o: { nowMs: number; prev: IdleReading | n
   if (r && e) {
     try {
       const wsEnvs: WorkspaceEnv[] = e.filter((x) => x.kind === "kubernetes" && !envSettings(x).warmWriter && envSettings(x).workspaceSlots > 0)
-        .map((x) => ({ id: x.id, enabled: x.enabled, slots: envSettings(x).workspaceSlots, health: x.health?.state === "fail" ? x.health.text : null }));
+        .map((x) => ({ id: x.id, enabled: x.enabled, slots: workspaceSlotsOf(x), health: x.health?.state === "fail" ? x.health.text : null }));
       const claimActive = session && claimRoom > 0 && claims.length ? (await workspacePool(db, e.filter((x) => x.enabled), nowMs)).active : null;
-      const ws = workspaceEntry({ nowMs, envs: wsEnvs, rows: r.workspaces, session: session?.id ?? null, claims, claimActive });
+      const rows = r.workspaces.map((w) => ({ ...w, session: itemSessionOf(w) !== null }));
+      // The launcher's hold on other requests: read only when a request of the session environment has waited, as the launcher does.
+      const sessionRows = rows.filter((w) => w.envId === session?.id);
+      const promised = session && sessionRows.some((w) => w.state === "requested" && !w.session)
+        ? await loadPromisedSlots(db, sessionRows.filter((w) => w.state === "requested" || (POD_STATES as string[]).includes(w.state))) : null;
+      const ws = workspaceEntry({ nowMs, envs: wsEnvs, rows, session: session?.id ?? null, claims, claimActive, promised });
       out.idle.workspace = ws.idle;
       kept("workspace", ws.kept);
       const grace = cfg.status === "fulfilled" ? cfg.value.workspaceWaitParkGraceSec * 1000 : 60_000;
@@ -104,7 +111,7 @@ function waitsOnWorkspace(detail: string | null): boolean {
   } catch { return false; }
 }
 
-/** The one environment item sessions run in (src/item/facts.ts sessionEnvs), or null when not exactly one. */
+/** The one environment item sessions run in (src/build/slot-promises.ts sessionEnvs), or null when not exactly one. */
 function sessionEnv(envs: readonly EnvRecord[]): EnvRecord | null {
   const s = envs.filter((x) => x.enabled && x.kind === "kubernetes" && !x.confidential && !envSettings(x).warmWriter);
   return s.length === 1 ? s[0]! : null;

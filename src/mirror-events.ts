@@ -2,7 +2,9 @@
 // reducer applies. The sync reads the items it is about to write (`mirrorBefore`) and, in the same write transaction,
 // compares them with what it stored (`emitMirrorChanges`), so the events commit with the write (src/item/events.ts).
 // A PR's dependency links are found again in the same write when its text changes, it opens, a head or commit it shows may be
-// pinned by an open PR, or it closes unmerged (src/deps/links.ts); those send `links-changed`.
+// pinned by an open PR, or it closes unmerged, and an issue's when its text changes or it opens (src/deps/links.ts); those send
+// `links-changed`. An item whose state or close reason changed sends it to the items that hold their work behind it
+// (tellDependants), here and in `emitLocal`.
 // The local writes after a GitHub write and the reconcile's gone items send theirs the same way (`emitLocal`). Nothing is
 // read or sent while core_v2 is off. Each event carries a key that names the change, so a change seen twice (a webhook
 // and a poll) applies once.
@@ -13,9 +15,9 @@ import { freshConfig, loadMadePushes, SETTINGS } from "./data/control/index.ts";
 import { loadItemRows } from "./data/item/index.ts";
 import { loadComments, loadGates, loadItems } from "./data/mirror/index.ts";
 import { REVIEW_READ_FAILURES, REVIEWS_READ } from "./merge/writer-reviews.ts";
-import { namesDependency } from "./deps/text.ts";
+import { namesDependency, statesDependency } from "./deps/text.ts";
 
-type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null; body: string | null };
+type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null; body: string | null; stateReason: string | null };
 
 type CommentSeen = { id: string; author: string | null; at: string | null };
 /** A PR's stored writer opinions (review_gates): each writer's latest state by login, and whether failed reads hold its merge. */
@@ -35,7 +37,7 @@ async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>):
     const s = (c: string) => (typeof r[c] === "string" ? (r[c] as string) : null);
     items.set(itemId(k), {
       kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), base: s("base_ref"), draft: Number(r.is_draft ?? 0) === 1,
-      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"), body: s("body"),
+      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"), body: s("body"), stateReason: s("state_reason"),
     });
   }
   const full = keys.filter((k) => withComments.has(itemId(k)));
@@ -67,18 +69,22 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
   const prs = keys.filter((k) => after.items.get(itemId(k))?.kind === "pr");
   const [pushes, core] = await Promise.all([prs.length ? loadMadePushes(db, prs) : Promise.resolve(new Map()), loadItemRows(db, keys)]);
   const events: ItemEvent[] = [];
-  // The dependency links to find again (src/deps/links.ts): PRs whose text changed or that opened, heads an open PR may pin,
-  // PRs closed without a merge, and the PRs whose text names a PR seen for the first time.
+  // The dependency links to find again (src/deps/links.ts): items whose text changed or that opened, heads an open PR may pin,
+  // PRs closed without a merge, and the items whose text names an item seen for the first time; and the items whose state or
+  // close reason changed, whose dependants hear it.
   const relinked: ItemKey[] = [], heads: { repo: string; oid: string }[] = [], unmerged: ItemKey[] = [], firstSeen: ItemKey[] = [];
+  const moved: { item: ItemKey; why: string }[] = [];
   for (const item of keys) {
     const id = itemId(item);
     const now = after.items.get(id);
     if (!now) continue;
     const was = before.items.get(id);
-    if (now.kind === "pr" && now.state === "OPEN" && (!was || was.state !== "OPEN" || was.body !== now.body) && (namesDependency(now.body) || namesDependency(was?.body ?? null))) relinked.push(item);
+    const names = now.kind === "pr" ? namesDependency : statesDependency;
+    if (now.state === "OPEN" && (!was || was.state !== "OPEN" || was.body !== now.body) && (names(now.body) || names(was?.body ?? null))) relinked.push(item);
     if (now.kind === "pr" && now.head && was?.head !== now.head) heads.push({ repo: item.repo, oid: now.head });
     if (now.kind === "pr" && now.state === "CLOSED" && was && was.state !== "CLOSED") unmerged.push(item);
-    if (now.kind === "pr" && !was) firstSeen.push(item);
+    if (!was) firstSeen.push(item);
+    if (was && (was.state !== now.state || was.stateReason !== now.stateReason)) moved.push({ item, why: `state:${now.state}:${now.stateReason ?? ""}:${now.closedAt ?? now.updatedAt ?? at}` });
     const add = (e: ItemEvent) => events.push(e);
     // An item seen for the first time opens only while it is open: a repo's history (first tracked, a backfill) makes no rows.
     if (!was && now.state === "OPEN") add({ item, at, kind: "opened", itemKind: now.kind === "pr" ? "pr" : "issue" });
@@ -120,12 +126,13 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
   }
   if (events.length) await emit(db, ...events);
-  if (relinked.length || heads.length || unmerged.length || firstSeen.length) {
+  if (relinked.length || heads.length || unmerged.length || firstSeen.length || moved.length) {
     const links = await import("./deps/links.ts");
     await links.relink(db, relinked, at, `mirror:${at}`);
     await links.relinkNamers(db, firstSeen, at);
     await links.relinkPinners(db, heads, at);
     await links.relinkDependants(db, unmerged, at);
+    await links.tellDependants(db, moved, at);
   }
 }
 
@@ -145,6 +152,12 @@ export async function emitLocal(db: Db, o: { ended?: { item: ItemKey; state: "CL
   }
   for (const b of based) if (core.has(itemId(b.item))) events.push({ item: b.item, at, key: `base:${b.base}:${b.head}`, kind: "base-changed", base: b.base });
   if (events.length) await emit(db, ...events);
+  // The items that hold their work behind an item a `state` patch found merged (a live read of the label sync) hear it now, not at
+  // the mirror's next read. AutoCraft's own merges are written as `merged` patches, which do not come here: the items that wait on
+  // them wake through the merged PR's own `item-moved` event. A close is told when the mirror reads it with GitHub's close reason
+  // (an issue closed as completed lands; any other close asks).
+  const landed = ended.filter((e) => e.state === "MERGED");
+  if (landed.length) await (await import("./deps/links.ts")).tellDependants(db, landed.map((e) => ({ item: e.item, why: `state:MERGED:` })), at);
 }
 
 /** The states whose next() reads a PR's stored files: started work. */

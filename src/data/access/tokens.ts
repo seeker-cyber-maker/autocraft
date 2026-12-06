@@ -138,12 +138,12 @@ export async function endAnswerTokens(db: Db, login: Login): Promise<number> {
     + Number((await q.run(q.k.updateTable("mcp_tokens").set({ can_answer: 0 }).where("login", "=", login).where("can_answer", "=", 1).where("kind", "=", "runner"))).changes));
 }
 
-/** Joins `access` for the role and the workspaces permission; moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
+/** Joins `access` for the role and the workspaces permission (granted, or turned off); moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
 export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "a.role", "a.workspaces"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)));
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)));
   if (!row) return null;
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")

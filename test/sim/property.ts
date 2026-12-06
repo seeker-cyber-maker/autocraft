@@ -28,7 +28,7 @@ const PROBE_MS = 2 * HOUR;
 export type Finding = {
   seed: number;
   /**
-   * I1–I7, I10, "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an
+   * I1–I7, I10, "ask-churn" (a withdrawn question asked again unchanged), "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an
    * event not applied), "run", "fork-conflict" (a fork's author asked to resolve a conflict AutoCraft had not failed to resolve
    * twice), the failure classes G1, G4, G9-G12 (check.ts `classFindings`), and on the merge train "train-a" (the default branch
    * moved to a commit with no green run there and new failures against its own failing set) and "train-b" (an ejected culprit's head
@@ -376,6 +376,16 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
       const id = itemId(w.item);
       const q = qs.find((x) => `${x.repo}#${x.number}` === id && x.asked_at < w.at && (x.answered_at ?? x.withdrawn_at ?? "9999") > w.at);
       if (q) add({ check: "I4", item: id, detail: `${w.kind} at ${w.at} while a question asked at ${q.asked_at} was open` });
+    }
+    // No ask/withdraw churn: a withdrawn question is not asked again unchanged (kind, words and cause, which names the head, task
+    // and trigger it depends on).
+    {
+      const all = rdb.prepare("SELECT id, repo, number, kind, text, cause, state, asked_at FROM questions ORDER BY repo, number, id").all() as { id: number; repo: string; number: number; kind: string; text: string; cause: string; state: string; asked_at: string }[];
+      for (let i = 1; i < all.length; i++) {
+        const a = all[i - 1]!, b = all[i]!;
+        if (a.repo !== b.repo || a.number !== b.number || a.state !== "withdrawn") continue;
+        if (a.kind === b.kind && a.text === b.text && a.cause === b.cause) add({ check: "ask-churn", item: `${b.repo}#${b.number}`, detail: `question ${a.id} (${a.kind}) was withdrawn and asked again unchanged at ${b.asked_at}` });
+      }
     }
     for (const e of errors) if (e.startsWith("core:")) add({ check: "reducer", detail: e.slice(0, 400) });
     for (const [what, n] of real?.unknown ?? []) notes.push(`the merge mechanics called ${what} ${n} times, which the simulator does not answer`);

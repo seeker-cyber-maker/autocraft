@@ -6,7 +6,7 @@ import { trackedDep } from "../owners.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { ownedBy } from "../owners.ts";
-import { pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
 
@@ -55,6 +55,16 @@ export type ApplyContext = {
   updateDropped?: boolean;
   /** The task whose end asked the open question (Facts.asker): what an `answer` runs again. */
   asker?: Task | null;
+  /**
+   * The dependencies that hold the item's work and have not landed (LinkFacts.waitsOn `hold`): `after` from a person's `after`,
+   * `body` from the item's text. While one holds, pushing work a person sends waits in the row's requests.
+   */
+  holds?: readonly { item: ItemKey; source: "after" | "body" }[];
+  /**
+   * An issue's open implementation PR (IssueFacts.implementationPr): instructions an `implement` gives now are handed to it
+   * (Part.handedTo), and the request plans them on the PR.
+   */
+  implementationPr?: number | null;
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -74,12 +84,27 @@ export function reviewedOf(f: Facts | null): Reviewed | undefined {
     : { ended: f.reviewEnded, recommendation: f.review?.recommendation ?? null };
 }
 
+/** An issue's open implementation PR (ApplyContext.implementationPr), or null. */
+export function implementationPrOf(f: Facts | null): number | null {
+  return f?.kind === "issue" && f.implementationPr?.state === "open" ? f.implementationPr.number : null;
+}
+
 /** Commands in an issue review's recommendation that say not to implement it now, whatever else it names. */
 const STOPS_IMPLEMENT: ReadonlySet<Command["word"]> = new Set(["close", "backlog", "hold", "ask-author", "release"]);
 
+/**
+ * An issue review's recommendation as one decision: beside an `implement` or `plan`, a `close` only says the issue ends when the
+ * work does, which the merged pull request does anyway, so it is dropped; a yes then never closes an issue it starts work on.
+ * Everything else is kept as it is.
+ */
+export function issueDecision(commands: readonly Command[]): Command[] {
+  const works = commands.some((c) => c.word === "implement" || c.word === "plan");
+  return works ? commands.filter((c) => c.word !== "close") : [...commands];
+}
+
 /** The implement an issue review's recommendation runs, or null when it recommends anything else (`review and implement`). */
 export function recommendedImplement(rec: Recommendation | null | undefined): Extract<Command, { word: "implement" }> | null {
-  const commands = rec?.commands ?? [];
+  const commands = issueDecision(rec?.commands ?? []);
   const implement = commands.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
   return implement && !commands.some((c) => STOPS_IMPLEMENT.has(c.word)) ? implement : null;
 }
@@ -98,6 +123,9 @@ export function seenHeadOf(x: object): string | null {
 
 /** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
 const endsDropped = (c: Command): boolean => c.word === "merge" || c.word === "answer" || c.word === "implement" || (c.word === "do" && c.form === "push");
+
+/** Goal work a command sets: without an `after` beside it, it clears the `after` an earlier command set (ItemRow.after). */
+const CLEARS_AFTER: ReadonlySet<Command["word"]> = new Set(["review", "merge", "fix", "implement", "plan", "release", "close"]);
 
 /** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it. */
 const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take", "update"]);
@@ -118,10 +146,11 @@ const WORK: ReadonlySet<Command["word"]> = new Set(["fix", "drop", "do", "implem
 export function expandAnswer(commands: readonly Command[], q: Question | null): Command[] {
   if (!q) return commands.filter((c) => c.word !== "yes");
   // A proposal is the router's reading of a person's own message: its instructions are their words. Any other recommendation is
-  // a model's, so its instructions are chosen, not said (Command `chosen`).
-  const rec = proposalOf(q) ? q.recommendation : q.recommendation.map(chosen);
+  // a model's, so its instructions are chosen, not said (Command `chosen`), and it is read as one decision (issueDecision), as
+  // questions stored before reviews were read that way still hold a close beside the work.
+  const rec = proposalOf(q) ? q.recommendation : issueDecision(q.recommendation).map(chosen);
   const out = commands.flatMap((c) => (c.word === "yes" ? rec : [c]));
-  const deciding = commands.filter((c) => c.word !== "weight");
+  const deciding = commands.filter((c) => c.word !== "weight" && c.word !== "after");
   if (q.kind === "recommendation" && !proposalOf(q) && deciding.length === 1 && deciding[0]!.word === "merge") return [...rec.filter((c) => WORK.has(c.word)), ...out];
   return out;
 }
@@ -169,8 +198,15 @@ function againTrigger(trigger: TaskTrigger): TaskTrigger {
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
 
-/** A link the item waits on: the other item, and the head a pin was read at (null: a text link). */
-export type Linked = { item: ItemKey; head: string | null };
+/** A link the item waits on: the other item, and the head a pin was read at (null: a text link). `after`: only a person's `after` names it. */
+export type Linked = { item: ItemKey; head: string | null; after?: true };
+
+/** The links an `ignore` may name, from the item's facts (LinkFacts.waitsOn). */
+export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head, ...(l.source === "after" ? { after: true as const } : {}) }));
+
+/** The dependencies that hold the item's work and have not landed (ApplyContext.holds), from its facts. */
+export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
+  (f?.links?.waitsOn ?? []).flatMap((l) => (l.hold && (l.state === "open" || l.state === "closed") ? [{ item: l.item, source: l.source === "after" ? "after" as const : "body" as const }] : []));
 
 /** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
@@ -215,6 +251,9 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
   const words = commands.filter((c) => c.word !== "weight");
   for (const c of commands) {
     switch (c.word) {
+      case "review":
+        if (c.investigate && row.kind === "pr") return no(t("{ref} is a pull request; investigate is for issues. Send review.", { ref }));
+        break;
       case "implement":
         if (row.kind === "pr") return no(t("{ref} is a pull request; implement is for issues. Send merge or review.", { ref }));
         break;
@@ -234,7 +273,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         }
         break;
       case "ignore": {
-        if (row.kind === "issue") return no(t("{ref} is an issue; ignore is for pull requests.", { ref }));
+        if (row.kind === "issue" && !linkedNamed(linked, c.target).length) return no(t("{ref} is an issue; ignore is for pull requests, and for an item the issue's work waits for.", { ref }));
         if (!linkedNamed(linked, c.target).length && !pinsNamed(offDefault, c.target).length) {
           return no(t("{ref} does not wait on {target}: ignore names a pull request of a tracked repository that it waits on, or a pin as <repo>@<commit> that is not on that repository's default branch.", { ref, target: c.target }));
         }
@@ -283,6 +322,16 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const who = { login: by.login };
 
   const list = expandAnswer(commands, o.question);
+  // `after`: the work this message sets waits for those items (ItemRow.after). Goal or pushing work sent without one ends the
+  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it.
+  const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
+  const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
+  if (clearsAfter) {
+    lines.push(t("No longer waits for {items}.", { items: (r.after ?? []).map(itemId).join(", ") }));
+    delete r.after;
+  }
+  // While a dependency holds the work, pushing work waits in the requests: next() starts it once each has landed.
+  const held = !!afterCmd || (o.holds ?? []).some((h) => h.source === "body" || !clearsAfter);
   // A person's command lifts the automatic default weight to the person default; a weight word in it, or one given before, stays.
   if (r.weightAuto && by.login !== AUTO_RULE && !list.some((c) => c.word === "weight")) Object.assign(r, { weight: WEIGHT_DEFAULT, weightAuto: false });
   // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
@@ -329,14 +378,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;
-    if (!pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
+    if (!held && !pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
       if (live) replaced.push(live.task.id);
       tasks.push(spec);
       lines.push(t("Queued: {what}.", { what }));
     } else {
       r.requests.push(spec);
       queuedBehind = live?.task.id ?? null;
-      lines.push(queuedBehind === null ? t("Queued after the work already asked for: {what}.", { what }) : t("Queued after task {id}: {what}.", { what, id: queuedBehind }));
+      lines.push(held && queuedBehind === null && !r.requests.slice(0, -1).length ? t("Queued until the items it waits for have landed: {what}.", { what })
+        : queuedBehind === null ? t("Queued after the work already asked for: {what}.", { what }) : t("Queued after task {id}: {what}.", { what, id: queuedBehind }));
     }
     pushingPlaced = true;
   };
@@ -349,6 +399,21 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
     requestedBy: by, headAtStart: o.head,
   });
+  /**
+   * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
+   * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
+   * that investigation (IssueFacts.investigates), so its retries investigate too.
+   */
+  const investigation = (): void => {
+    if (row.kind !== "issue") return;
+    const live = o.live.readOnly.filter((x) => isIssueReview(x.task) && !replaced.includes(x.task.id));
+    if (live.some((x) => x.task.scope === "investigate") || tasks.some((x) => x.kind === "review" && x.scope === "investigate")) return;
+    replaced.push(...live.map((x) => x.task.id));
+    tasks.push({
+      item: row.item, kind: "review", scope: "investigate", pushes: pushesOf("review", "investigate"), instruction: null,
+      trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
+    });
+  };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
     all = true;
@@ -366,6 +431,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         start("review");
         r.approved = null;
         r.fullReview = false;
+        if (c.investigate && row.kind === "issue") {
+          investigation();
+          lines.push(t("Investigation started by {login}: AutoCraft reproduces the bug, finds its root cause and writes a failing test; it comes back with one recommendation.", who));
+          break;
+        }
         lines.push(t("Review started by {login}; it comes back with one recommendation.", who));
         break;
       case "merge":
@@ -384,15 +454,22 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       case "implement": {
         // `review and implement`: the issue review runs first, and the reducer starts the implementation when it recommends one. A
-        // review that has ended already is acted on now: its recommendation implements, or comes back to the person.
-        const ended = c.reviewFirst === true && reviewEnded;
+        // review that has ended already is acted on now: its recommendation implements, or comes back to the person. `investigate and
+        // implement` always investigates first: the implementation goes on when the investigation reproduces the bug.
+        const investigates = c.investigate === true && c.reviewFirst === true && row.kind === "issue";
+        const ended = c.reviewFirst === true && reviewEnded && !investigates;
         const recommended = ended ? recommendedImplement(o.reviewed?.recommendation) : null;
         const reviews = c.reviewFirst === true && !recommended;
         start(reviews ? "review" : "implement");
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
         r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
-        if (ended && !recommended) lines.push(t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
+        if (investigates) {
+          investigation();
+          lines.push(c.thenMerge
+            ? t("Investigation started by {login}; AutoCraft implements the fix if the investigation reproduces the bug, and the pull request merges when its review finds no blocker. Any other outcome comes back to you.", who)
+            : t("Investigation started by {login}; AutoCraft implements the fix if the investigation reproduces the bug, and the pull request comes back with one recommendation. Any other outcome comes back to you.", who));
+        } else if (ended && !recommended) lines.push(t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
         else if (reviews) {
           lines.push(c.thenMerge
             ? t("Review started by {login}; AutoCraft implements the issue if the review recommends it, and the pull request merges when its review finds no blocker. Any other recommendation comes back to you.", who)
@@ -403,7 +480,21 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
             ? t("Implementation started by {login}; the pull request merges when its review finds no blocker.", who)
             : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
         }
-        if (c.instructions) lines.push(t("Your instructions are part of the implementation."));
+        if (c.instructions) {
+          // Instructions after the implementation started reach its session only if it starts its prompt again (its push then
+          // makes them). Otherwise the open implementation PR plans them (the part is handed to it, and the request reduces them
+          // onto the PR), or the running implementation's hand-over does once its PR opens (handOver, and again at the run's end).
+          // Either way a fix makes them before the merge.
+          const implementing = o.live.pushing?.task.kind === "implement" && o.live.pushing.claimed ? o.live.pushing.task : null;
+          const pr = row.kind === "issue" ? o.implementationPr ?? null : null;
+          if (pr !== null) {
+            const titles = new Set([c.instructions, recommended?.instructions].filter((x): x is string => !!x));
+            r.parts = r.parts.map((p) => (p.source === "person" && p.state === "planned" && titles.has(p.title) ? { ...p, handedTo: pr } : p));
+            lines.push(t("Your instructions are made on #{pr}, before it merges.", { pr }));
+          } else if (implementing && row.kind === "issue") {
+            lines.push(t("Task {id} is implementing the issue: your instructions are made before it merges, in the implementation if its session starts again, otherwise on its pull request once it opens.", { id: implementing.id }));
+          } else lines.push(t("Your instructions are part of the implementation."));
+        }
         break;
       }
       case "plan": {
@@ -411,14 +502,17 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           // `review and plan`: the issue review runs first, and the issue is planned when it recommends implementing; the plan comes
           // back to the person. A review that has ended already is acted on now, as for `review and implement`. With the merge
           // approved too, a yes to the plan implements and merges it.
-          const ended = reviewEnded;
+          const investigates = c.investigate === true && row.kind === "issue";
+          const ended = reviewEnded && !investigates;
           const recommended = ended ? recommendedImplement(o.reviewed?.recommendation) : null;
           start("review");
           r.approved = c.thenMerge ? keepApproval() : null;
           r.fullReview = false;
           if (!ended || recommended) r.afterReview = "plan";
           r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
-          lines.push(!ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
+          if (investigates) investigation();
+          lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
+            : !ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
             : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")
             : t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
           if (c.thenMerge) lines.push(t("Approved for merge by {login}: a yes to the plan implements it, and the pull request merges when its review finds no blocker.", { login: r.approved!.login }));
@@ -442,6 +536,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         const planning = o.live.readOnly.find((x) => x.task.kind === "plan");
         // An implement or merge in the same message moves the goal on after this, so the plan does not come back.
         const back = r.goal === "review" && !list.some((x) => x.word === "implement" || x.word === "merge");
+        if (held && !planning) {
+          r.requests.push(spec);
+          lines.push(t("The plan is written again with your changes once the items it waits for have landed."));
+          break;
+        }
         if (planning) {
           r.requests.push(spec);
           lines.push(back
@@ -595,6 +694,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           ...(c.reason?.as === "duplicate" ? { duplicateOf: c.reason.of } : {}),
           ...(c.comment ? { comment: `${by.login}: ${c.comment}` } : {}),
         });
+        // A closed item has no goal work: nothing is left for next() to start behind the close.
+        r.goal = null;
+        r.afterReview = null;
+        r.approved = null;
         clearWork();
         lines.push(c.reason?.as === "duplicate"
           ? t("Closing as a duplicate of {of}, as {login}.", { of: `${c.reason.of.repo}#${c.reason.of.number}`, login: by.login })
@@ -602,8 +705,14 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       }
       case "ignore": {
-        // The ignore names the head the link was read at, so it holds for that link whatever the PR's head is now.
+        // The ignore names the head the link was read at, so it holds for that link whatever the PR's head is now. An item the
+        // row's `after` names leaves it.
         for (const l of linkedNamed(o.linked ?? [], c.target)) {
+          const after = (r.after ?? []).filter((k) => itemId(k) !== itemId(l.item));
+          if (after.length !== (r.after ?? []).length) {
+            if (after.length) r.after = after; else delete r.after;
+            if (l.after) continue;
+          }
           if (!r.ignored.some((x) => x.item?.repo === l.item.repo && x.item?.number === l.item.number && x.head === l.head)) r.ignored = [...r.ignored, { item: l.item, head: l.head }];
         }
         for (const p of pinsNamed(o.offDefault ?? [], c.target)) {
@@ -625,6 +734,16 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         if (r.approved?.login === AUTO_RULE) r.approved = by;
         lines.push(t("Taken over by {login}.", who));
         break;
+      case "after": {
+        const on = [...new Map(c.on.map((k) => [itemId(k), { repo: k.repo, number: k.number }])).values()];
+        r.after = on;
+        // An earlier `ignore` of the same item (a text link) would drop it from the wait: naming it again takes the ignore back.
+        r.ignored = r.ignored.filter((x) => !(x.item && on.some((k) => itemId(k) === itemId(x.item!))));
+        // The tasks AutoCraft queued for the work and no run took wait too: next() queues them again once the items have landed.
+        for (const x of [o.live.pushing, ...o.live.readOnly]) if (x && !x.claimed && x.task.requestedBy === null && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+        lines.push(t("Waits for {items} to land before the work starts.", { items: on.map(itemId).join(", ") }));
+        break;
+      }
       case "release":
         r.goal = null;
         r.approved = null;

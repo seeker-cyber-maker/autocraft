@@ -27,7 +27,7 @@ export const CLI_BY: By = { operator: "cli" };
 export const byOfJob = (requestedBy: string): By => (requestedBy === "pipeline" ? "pipeline" : { operator: requestedBy });
 
 /** The kinds of write a PR grant is made for; src/github/write.ts lets each grant make only its own kind's writes. */
-export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "label" | "act" | "implement";
+export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "label" | "act" | "implement" | "dismiss-review";
 
 /** An action as a grant names it: its kind, and the bucket where the kind has several. */
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
@@ -282,6 +282,17 @@ export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo:
 export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, ref: Ref, kind: K, head: string, as: string | null): Promise<Guarded<K> | Refused> {
   const g = await guardCoreEffect(db, ref, as);
   return "refused" in g ? g : make(ref, { kind } as Want<K>, head, g.item.as);
+}
+
+/**
+ * The item core's grant to dismiss a writer's changes-requested review on a PR at `head`, after a review takeover proved the changes
+ * it asked for (src/effects/writers.ts `dismiss-review`): guardCoreEffect's rule for the item, and a live read that the PR is still
+ * open at `head`. Made as `as`, else the app.
+ */
+export async function guardCoreDismiss(db: Db, ref: Ref, head: string, live: Live, as: string | null): Promise<Guarded<"dismiss-review"> | Refused> {
+  const g = await guardCoreEffect(db, ref, as);
+  if ("refused" in g) return g;
+  return await liveAt(ref, head, live) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
 }
 
 /** The write kind and bucket a pushing task's push goes as: a fix or a person's change is a fix-up, a CI fix a CI fix, a merge of the default branch a conflict push. */

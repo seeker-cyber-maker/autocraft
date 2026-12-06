@@ -3,7 +3,8 @@
 // hostAliases, and the tool returns the Cargo.lock diff against the base commit (git run on a local checkout standing in
 // for /work/src) and deletes the pod. A Node workspace's seed fetches its packages in a pod of the fetch class, with or without a
 // crate mirror, and only then installs them offline in the workspace pod. The seed's fetch runs beside the model call: a shell
-// call waits for it and returns its failure, a read does not wait.
+// call waits for it and returns its failure, a read does not wait. A cold tree with a Cargo.lock needs its crates fetched. The
+// harness takes the launcher's seed fetch as the seed's own, and a tree left without crates and a mirror says so once per run.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
@@ -13,7 +14,8 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { seedFetchWait, startSeedFetch } from "../src/build/workspace-fetch.ts";
+import { NO_MIRROR_NOTE, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { markCalls } from "../src/data/build/index.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -21,6 +23,7 @@ import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-fetch-"));
+process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
 const src = join(dir, "src");
 mkdirSync(src);
 const git = (...args: string[]) => spawnSync("git", ["-C", src, ...args], { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
@@ -30,6 +33,9 @@ writeFileSync(join(src, "Cargo.toml"), "[package]\nname = \"app\"\n");
 git("add", ".");
 git("commit", "-q", "-m", "base");
 const base = git("rev-parse", "HEAD").stdout.trim();
+// AutoCraft's clone of the repo, where whether the Cargo.lock files changed is read.
+mkdirSync(join(dir, "fixups"));
+spawnSync("git", ["clone", "-q", "--bare", src, join(dir, "fixups", "open-app")], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
 
 const db = await connectDb(join(dir, "ws.db"));
 after(async () => await db.close());
@@ -205,4 +211,108 @@ test("a sibling call is told at once that the seed's fetch still runs while the 
 
   release();
   assert.match((await own).text, /^not run: .*dependencies failed/);
+});
+
+test("a reseed waits for the workspace's running seed fetch, in this process or another, until it ends or passes its deadline", async () => {
+  const polls = () => new Promise((r) => setTimeout(r, 40));
+  // This process's fetch: the wait holds until the fetch has ended and marked its row.
+  const id = await workspace("mirrored");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow = Object.create(api) as KubeApi;
+  slow.createPod = async () => {
+    await gate;
+    throw new Error("no room on any node");
+  };
+  await startSeedFetch(db, slow, (await getWorkspace(db, id))!, "/work/src");
+  let told = 0;
+  let settled = false;
+  const wait = seedFetchSettled(db, id, { pollMs: 5, onWait: () => { told++; } }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "the wait holds while the fetch runs");
+  release();
+  assert.equal(await wait, true, "it says it waited");
+  assert.equal(told, 1, "the wait is told once");
+
+  // Another process's fetch, seen only through its running row.
+  const other = await workspace("mirrored");
+  const seed = async (deadline: number) => Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: other, tool: "seed", args: JSON.stringify({ fetch: "/work/src" }), state: "running", created_at: new Date().toISOString(), deadline_at: new Date(Date.now() + deadline).toISOString() }).returning("id")))!.id);
+  const row = await seed(60_000);
+  settled = false;
+  const held = seedFetchSettled(db, other, { pollMs: 5 }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "the wait holds while another process's fetch row runs");
+  await markCalls(db, [{ id: row, set: { state: "done", finished_at: new Date().toISOString() } }]);
+  assert.equal(await held, true);
+
+  // A row left by a process that died stops holding at its deadline.
+  const dead = await seed(-1000);
+  assert.equal(await seedFetchSettled(db, other, { pollMs: 5 }), false, "a row past its deadline does not hold the reseed");
+  await markCalls(db, [{ id: dead, set: { state: "failed", finished_at: new Date().toISOString() } }]);
+
+  // A stopped task gives up the wait while the fetch still runs.
+  const live = await seed(60_000);
+  let calls = 0;
+  const stop = async () => { if (++calls > 1) throw new Error("the task was cancelled"); };
+  await assert.rejects(seedFetchSettled(db, other, { pollMs: 5, stop }), /cancelled/);
+  assert.ok(calls > 1, "the stop is checked again on a later poll");
+  await markCalls(db, [{ id: live, set: { state: "done", finished_at: new Date().toISOString() } }]);
+});
+
+test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the same Cargo.lock does not, unless its checkpoint changed one", async () => {
+  const cold = (await getWorkspace(db, await workspace("mirrored")))!;
+  assert.equal(cold.warm_commit, null);
+  assert.equal(await seedFetchNeed(db, cold, base), "fetch", "a cold volume holds none of the crates");
+  assert.equal(await seedFetchNeed(db, (await getWorkspace(db, await workspace("plain")))!, base), "no-mirror");
+
+  const warm = { ...cold, warm_commit: base };
+  assert.equal(await seedFetchNeed(db, warm, base), "unchanged", "the warm version's crates are the tree's");
+  const lockDiff = "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1,2 @@\n version = 4\n+x\n";
+  const readmeDiff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Cargo.lock\n+Cargo.lock\n";
+  assert.ok(touchesCargoLock(Buffer.from(lockDiff)));
+  assert.ok(touchesCargoLock("diff --git a/crates/x/Cargo.lock b/crates/x/Cargo.lock\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/Cargo.lock\n"));
+  assert.ok(!touchesCargoLock(readmeDiff), "a file that only mentions Cargo.lock is not one");
+  assert.equal(await seedFetchNeed(db, warm, base, { lockChanged: touchesCargoLock(lockDiff) }), "fetch", "a checkpoint that changed a Cargo.lock needs a fetch");
+});
+
+test("before a reseed, the workspace's running seed fetch is waited for until it ends or passes its deadline", async () => {
+  const id = await workspace("mirrored");
+  const row = await startSeedFetch(db, Object.assign(Object.create(api), { createPod: () => new Promise(() => {}) }) as KubeApi, (await getWorkspace(db, id))!, "/work/src");
+  let idle = false;
+  const waiting = seedFetchIdle(db, id, { pollMs: 10 }).then(() => { idle = true; });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(idle, false, "the fetch still runs");
+  await db.script(`UPDATE workspace_calls SET state = 'done', finished_at = '${new Date().toISOString()}' WHERE id = ${row}`);
+  await waiting;
+  assert.equal(idle, true);
+
+  const stuck = await workspace("mirrored");
+  await startSeedFetch(db, Object.assign(Object.create(api), { createPod: () => new Promise(() => {}) }) as KubeApi, (await getWorkspace(db, stuck))!, "/work/src");
+  await seedFetchIdle(db, stuck, { pollMs: 10, now: () => Date.now() + 60 * 60_000 });
+});
+
+test("the harness takes the launcher's seed fetch as its own; a tree without its crates and a crate mirror says so at the run's first command that needs them", async () => {
+  const id = await workspace("mirrored");
+  const w = (await getWorkspace(db, id))!;
+  const row = await recordSeedFetch(db, id, "/work/src");
+  const env = { db, api, log: () => {} };
+  const pods = kube.created.length;
+  assert.deepEqual(await fetchIfNeeded(env, w, base, { asSeeded: true }), { state: "started", row }, "the launcher's running fetch is the seed's");
+  assert.equal(kube.created.length, pods, "no second fetch runs beside it");
+  await db.script(`UPDATE workspace_calls SET state = 'done', finished_at = '${new Date().toISOString()}' WHERE id = ${row}`);
+  assert.deepEqual(await fetchIfNeeded(env, w, base, { asSeeded: true }), { state: "unchanged" }, "nor after it ended");
+
+  const bare = await workspace("plain");
+  await recordNoMirror(db, bare, "/work/src");
+  assert.deepEqual(await fetchIfNeeded(env, (await getWorkspace(db, bare))!, base, { asSeeded: true }), { state: "no-mirror" });
+  const session = new WorkspaceSession(db, api, bare);
+  const texts: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const n = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: bare, tool: "fetch_dependencies", args: "{}", state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+    texts.push((await session.call("fetch_dependencies", {}, n)).text);
+  }
+  assert.ok(texts[0]!.includes(NO_MIRROR_NOTE), texts[0]);
+  assert.ok(!texts[1]!.includes(NO_MIRROR_NOTE), "told once per run");
 });

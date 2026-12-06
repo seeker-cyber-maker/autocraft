@@ -23,7 +23,7 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import { scaled } from "./time-scale.ts";
 import type { Db } from "../db/index.ts";
 import { loadSweepState, loadTakerSignature, loadUserSettings, pickerLoginsOf, saveTakerSweep, takeableBound, withdrawGoneCalls } from "../data/runners/index.ts";
-import { canWriteOf, freeSlotsOf, isActive, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
+import { canWriteOf, freeSlotsOf, heldUntil, isActive, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
 import { itemFilterOf } from "./task-items.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { slotsOf } from "./interactive-slots.ts";
@@ -31,7 +31,7 @@ import { slotsOf } from "./interactive-slots.ts";
 /** How long a queued call may have no taker before it is withdrawn, and a pipeline-on repo before the health check warns. */
 export const NO_TAKER_MS = scaled(10 * 60_000);
 
-/** A call as the taker rule reads it: its prompt (role rules for discord.* calls) and the repos it names. */
+/** A call as the taker rule reads it: its prompt (the role rules let maintainers take a discord.* call that names no repo) and the repos it names. */
 /**
  * `step`: the call's step, for the takers' tasks (my-tasks.ts); left out, the question is about repos alone. `someTask`: with no
  * step, only a runner whose user takes at least one task counts (with none ticked a user takes only picks).
@@ -301,7 +301,7 @@ export async function noTakerFor(db: Db, repo: string, step: string, nowMs: numb
 /**
  * One maintenance pass at `nowMs`. Each pipeline-on repo with no taker whose user takes some task keeps the time it was first seen so
  * (remote_no_taker); one with a taker loses it. Each queued call with a live caller that is no follow-up, has no pick
- * that counts gets the same mark (no_taker_since), and is withdrawn once
+ * that counts and is not bound to a login whose runners reported when they are back (heldUntil) gets the same mark (no_taker_since), and is withdrawn once
  * the mark is NO_TAKER_MS old. Before that, queued calls whose items all merged or closed are withdrawn (withdrawGoneCalls), so one the sync
  * did not see close (queued before that rule, say) ends here; their jobs skip the item. One statement, one read wave and one write transaction.
  * Then `stalled` gets the calls that cannot run now (StalledHook). Returns the
@@ -316,7 +316,9 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const plan = { insertRepos: untaken, deleteRepos: [...st.noTakerRepos.keys()].filter((r) => !untaken.includes(r)), mark: [] as number[], clear: [] as number[], withdraw: [] as { id: number; reason: string }[] };
   for (const c of orderedOf(st.queue, nowMs).all) {
     const since = st.marked.get(c.id);
-    const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who));
+    // A call bound to a login whose runners reported when they are back (a login refresh, a usage hold) waits for that end: its turn's give-back check keeps it (core-route.ts giveBackCheck).
+    const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who))
+      || (c.forLogin !== null && heldUntil(st.snapshot, c.forLogin, nowMs) !== null);
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);

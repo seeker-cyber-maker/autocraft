@@ -2,7 +2,7 @@
 // cost. Everyone signed in sees it; only operators flip the switch, change
 // limits and cancel jobs. The runner process does the work.
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeftIcon } from "@phosphor-icons/react";
 import { useApi, useQuery } from "../../api/client";
 import type { Job, JobItem, JobParams, JobState, PipelineOverview, SyncRun } from "../../api/types";
@@ -85,7 +85,10 @@ const FILTERS: (JobState | "")[] = ["", "queued", "running", "waiting", "done", 
 
 function Jobs({ selected }: { selected?: number }) {
   const navigate = useNavigate();
-  const [state, setState] = useState<JobState | "">("");
+  // A link may open the list filtered (`/pipeline?state=failed`, from the Overview page).
+  const [params] = useSearchParams();
+  const asked = params.get("state") as JobState | null;
+  const [state, setState] = useState<JobState | "">(asked && FILTERS.includes(asked) ? asked : "");
   const [limit, setLimit] = useState(25);
   const q = useQuery(`pipeline-jobs:${state}:${limit}`, (a) => a.pipeline.jobs({ state: state || undefined, limit }));
   useNow(q.data?.jobs.some((j) => j.state === "running") ? 1000 : undefined);

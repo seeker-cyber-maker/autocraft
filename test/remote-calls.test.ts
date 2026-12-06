@@ -29,6 +29,7 @@ import { SCRATCH } from "./scratch.ts";
 import { checkoutForPr } from "../src/sandbox/index.ts";
 import { mapSeq } from "../src/async-seq.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { excluded } from "../src/db/kx.ts";
 import { dropQueueCache, SESSION_FALLBACK_PREFIX } from "../src/data/runners/calls-shared.ts";
 import { markHelperIdle } from "../src/data/runners/index.ts";
@@ -54,7 +55,8 @@ describe("user-local remote calls", async () => {
   const canWrite = async () => true;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const leaseFor = async (login: string, extra: Partial<Claim> = {}) => {
-    for (let i = 0; i < 200; i++) {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
       // A call queued before the claim and not leased by it: nothing for this login. One queued while the claim ran is tried again.
       const queued = !!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"));
       const r = await claimCall(db, callers[login]!, { ...claim(), ...extra }, canWrite);
@@ -739,6 +741,41 @@ describe("user-local remote calls", async () => {
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
   });
 
+  test("a maintainer's Interactive slot takes a Discord call over public repos, and one with a private repo only with write permission; a shared runner's slot comes first", async () => {
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "vaultcraft" }]).onConflict((oc) => oc.doNothing()));
+    await putRepos(db, [{ name: "photocraft", visibility: "PUBLIC" }, { name: "vaultcraft", visibility: "PRIVATE" }]);
+    const signal = async (repo: string) => enqueueCall(db, { promptId: "discord.signal.haiku", promptVersion: "1", tier: "small", effort: "medium", askedModel: "haiku", items: [{ repo, number: 7 }], level: 0, maxAttempts: 1,
+      bundle: { promptId: "discord.signal.haiku", promptVersion: "1", tier: "small", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } });
+    const lane = (): Claim => ({ ...claim(), tiers: { small: "haiku" }, interactiveLane: true });
+    const noWrite = async () => false;
+    const runner = async (login: string): Promise<Caller> => {
+      await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+      return { tokenId: (await createToken(db, login, "helper", { kind: "runner" })).row.id, login, role: "maintainer" };
+    };
+    const mira = await runner("mira");
+    await userSettings.setSettings(db, req("mira", "maintainer", { interactiveSlots: 1 }));
+
+    const open = await signal("photocraft");
+    assert.equal((await claimCall(db, mira, lane(), noWrite)).lease?.id, open, "a public repo requires no write permission and no operator");
+    const secret = await signal("vaultcraft");
+    assert.equal((await claimCall(db, mira, lane(), noWrite)).lease, null, "a private repo the maintainer cannot write to keeps the call from her");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("id", "=", open));
+    assert.equal((await claimCall(db, mira, lane(), canWrite)).lease?.id, secret, "with write permission she takes it");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+
+    // A shared runner (settings that take everything) reports a free Interactive slot; mira's settings take only some repos.
+    const sven = await runner("sven");
+    await storeStatus(db, sven.tokenId, "sven", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 }, interactiveLane: true }));
+    await markHelperIdle(db, sven, { now: Date.now(), tiers: ["small"] });
+    await userSettings.setSettings(db, req("mira", "maintainer", { repos: ["photocraft"] }));
+    const next = await signal("photocraft");
+    assert.equal((await claimCall(db, mira, lane(), noWrite)).lease, null, "she passes it over while the shared runner has room");
+    assert.equal((await claimCall(db, mira, lane(), noWrite, Date.now() + 5_000)).lease?.id, next, "and takes it once it has waited");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.deleteFrom("remote_helpers").where("login", "=", "sven"));
+  });
+
   test("an item session's turn cut at its login's room or at its turn limit ends with a stop naming the cut and the model's last text; another call cut at its login's room goes back to the queue", async () => {
     const helper = { helperVersion: "1.6.0" };
     const turn = async (itemSession: boolean): Promise<number> => {
@@ -770,6 +807,20 @@ describe("user-local remote calls", async () => {
     await cut(login);
     await submitCall(db, l1.secret, capped);
     assert.deepEqual(await row(login), { state: "failed", stop: JSON.stringify({ limit: "login", lastText: "The build is half way." }) });
+
+    // The same cut after a dashboard outage: the gap moved `started_at` forward up to now, and the helper's cap still ends it as a cut.
+    const gapped = await turn(true);
+    const l4 = await leased(gapped);
+    await cut(gapped);
+    const at = Date.now();
+    await db.run(db.k.insertInto("remote_liveness").values({ id: 1, alive_at: at - 10 * 60_000, since: at - 3600_000 }).onConflict((oc) => oc.column("id").doUpdateSet(excluded(["alive_at", "since"]))));
+    await stampAlive(db, at);
+    await db.run(db.k.deleteFrom("remote_liveness"));
+    await submitCall(db, l4.secret, capped);
+    const g = (await db.get(db.k.selectFrom("remote_calls").select(["stop", "error"]).where("id", "=", gapped)))!;
+    assert.equal((JSON.parse(g.stop ?? "{}") as { limit?: string }).limit, "login");
+    assert.match(g.error ?? "", /cut at bob's Task Runner login refresh/);
+    assert.doesNotMatch(g.error ?? "", /timed out/);
 
     // An item session's turn that used every turn.
     const turns = await turn(true);

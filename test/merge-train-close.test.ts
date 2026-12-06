@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { closeRule } from "../src/merge/train/close.ts";
+import { orderLayers } from "../src/merge/train/order.ts";
 import type { CloseDecision, CloseWait, Params, Waiting } from "../src/merge/train/types.ts";
 
 const MIN = 60_000;
@@ -107,4 +108,32 @@ test("a steady stream never has more than K cars in flight, and stacked cars kee
     if (c.inFlightBefore > 0 && c.lastStartBefore !== null) assert.ok((c.min - c.lastStartBefore) * MIN >= p.paceMs, `pace kept at minute ${c.min}`);
   }
   assert.ok(sim.waits.some((w) => w.wait?.kind === "pace"), "the pace held a car back at least once");
+});
+
+const risky = (w: Waiting): Waiting => ({ ...w, alone: [{ kind: "failed-in-car", text: `its head ${w.head} failed in car 1` }] });
+const numbers = (layers: Waiting[][]): number[][] => layers.map((l) => l.map((w) => w.item.number));
+
+test("a risky PR rides in a car of its own above the others, in rank order, while the others keep their split and the red-main PR the bottom", () => {
+  const clean = Array.from({ length: 40 }, (_, i) => pr(i + 1, 0));
+  const queue = [pr(100, 0, { red: true }), clean[0]!, risky(pr(50, 0)), ...clean.slice(1, 30), risky(pr(60, 0)), ...clean.slice(30)];
+  const layers = orderLayers(queue, { on: "quiet", layer: 14, freeSlots: 8 });
+  const without = orderLayers([pr(100, 0, { red: true }), ...clean], { on: "quiet", layer: 14, freeSlots: 8 });
+  assert.deepEqual(numbers(layers)[0], [100], "the red-main PR stays the bottom layer");
+  assert.deepEqual(numbers(layers).slice(-2), [[50], [60]], "each risky PR is a layer of its own on top, in rank order");
+  assert.deepEqual(numbers(layers).slice(0, -2), numbers(without), "the other PRs split as they would without the risky ones");
+});
+
+test("slots go out in rank order: a risky PR ranked first takes the only slot and the others wait, and the other way round", () => {
+  const first = orderLayers([risky(pr(1, 0)), pr(2, 0), pr(3, 0)], { on: "quiet", layer: 14, freeSlots: 1 });
+  assert.deepEqual(numbers(first), [[1]], "the risky PR is never starved");
+  const after = orderLayers([pr(2, 0), pr(3, 0), risky(pr(1, 0))], { on: "quiet", layer: 14, freeSlots: 1 });
+  assert.deepEqual(numbers(after), [[2, 3]], "the others take the slot, and the risky PR waits for the next car");
+  const two = orderLayers([pr(2, 0), risky(pr(1, 0)), pr(3, 0), risky(pr(4, 0))], { on: "quiet", layer: 14, freeSlots: 2 });
+  assert.deepEqual(numbers(two), [[2, 3], [1]], "a risky PR past the last slot stays in the queue");
+});
+
+test("a hold close packs the other PRs in one layer under the risky ones", () => {
+  const clean = Array.from({ length: 40 }, (_, i) => pr(i + 1, 0));
+  const layers = orderLayers([...clean.slice(0, 20), risky(pr(99, 0)), ...clean.slice(20)], { on: "hold", layer: 14, freeSlots: 4 });
+  assert.deepEqual(numbers(layers), [clean.map((w) => w.item.number), [99]]);
 });

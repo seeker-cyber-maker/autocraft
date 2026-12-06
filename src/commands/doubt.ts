@@ -1,5 +1,5 @@
 // What keeps a reading of a person's text from running: negation, hedges, questions, conditions and later times, and after an entry
-// word's colon the clauses about the process rather than the code. The exact match (parse.ts) uses colonEnd on `fix-up: <words>`;
+// word's colon the clauses about the process rather than the code. The exact match (parse.ts) uses colonEnd on a merge's colon tail and a close's comment;
 // the router (read.ts) uses hedged and instructionsInDoubt before a reading runs without asking. Pure; no Node imports.
 
 /** Inline code is the person's words about the code, never about the process. */
@@ -46,16 +46,21 @@ export function hedged(text: string): boolean {
   return GUARD.test(s) || MEANING_WORDS.test(s) || LATER.test(s) || s.toLowerCase().split(/[^\p{L}']+/u).some((w) => CONDITION.test(w));
 }
 
-// After an entry word's colon a clause about the code is the person's instructions, whatever words it uses ("merge the two layers",
+// After a merge or close colon a clause about the code is the person's instructions, whatever words it uses ("merge the two layers",
 // "we keep both rows"); only a clause about the process counts: the merge, waiting or holding, keeping the item open, a person looking
 // or approving first, or a time. One that clearly puts the merge off ("we'll merge it later", "let me look before it goes in") keeps the
 // work from merging; any other ("then merge", "once CI is green", "don't wait for me") leaves the end open. Code words err toward the
 // process: a clause about code that reads as a wait only keeps the work from merging, and one that reads as anything else runs nothing.
+/** The default branch, as merged into the pull request's branch: "main", "the latest main", "current master", "origin/main", "the base branch". */
+const DEFAULT_BRANCH = String.raw`(?:the\s+)?(?:(?:latest|current|new)\s+)?(?:main|master|trunk|upstream|origin\/[\w./-]+|default\s+branch|base\s+branch|target\s+branch)(?![\w-])`;
+/** After a merge word: a merge of the default branch into the pull request's branch ("merge main", "merging in current main"). */
+const NOT_DEFAULT_BRANCH = String.raw`(?!\s+(?:(?:in|from)\s+)?${DEFAULT_BRANCH})`;
 /**
  * A verb of the process rather than the code; "the review" names what it found. A merge conflict, merge marker or merge commit is code,
- * and so is merging the default branch into the pull request's branch ("merge main first", "merge in the latest default branch").
+ * and so is merging the default branch into the pull request's branch ("merge main first", "merge in the latest default branch",
+ * "after merging current main").
  */
-const PROCESS_WORD = /(?<![\w-])(?:merg(?:e|es|ed|ing)(?!\s+(?:conflicts?|markers?|commits?|base|(?:(?:in|from)\s+)?(?:the\s+)?(?:latest\s+)?(?:main|master|trunk|upstream|origin\/[\w./-]+|default\s+branch|base\s+branch|target\s+branch)(?![\w-])))|land(?:s|ed)?|ship(?:s|ped)?|push(?:es|ed)?|approv(?:e|es|ed|al)|decid(?:e|es|ed)|ping|tell|wait(?:s|ing)?|hold(?:s|ing)?|leave|(?<!(?:the|a|this|that|its|their|our|latest|last)\s+)review(?:s|ed)?|look(?:s|ed)?|check\s+with|goes\s+in|go\s+in|keep\s+(?:it|this|that)\s+open|rush|hurry)(?![\w-])/i;
+const PROCESS_WORD = new RegExp(String.raw`(?<![\w-])(?:merg(?:e|es|ed|ing)(?!\s+(?:conflicts?|markers?|commits?|base))${NOT_DEFAULT_BRANCH}|land(?:s|ed)?|ship(?:s|ped)?|push(?:es|ed)?|approv(?:e|es|ed|al)|decid(?:e|es|ed)|ping|tell|wait(?:s|ing)?|hold(?:s|ing)?|leave|(?<!(?:the|a|this|that|its|their|our|latest|last)\s+)review(?:s|ed)?|look(?:s|ed)?|check\s+with|goes\s+in|go\s+in|keep\s+(?:it|this|that)\s+open|rush|hurry)(?![\w-])`, "i");
 /** A condition word, which is about the process when the checks follow it ("once CI is green"). */
 const PROCESS_CONDITION = /(?<![\w-])(?:as\s+soon\s+as|once|when(?:ever)?|after|before|until|till|if|unless)(?![\w-])(.*)$/i;
 const CHECKS = /(?<![\w-])(?:ci|checks?|green|tests?\s+pass(?:es)?|builds?\s+pass(?:es)?|ready)(?![\w-])/i;
@@ -69,7 +74,7 @@ const COLON_WAIT = new RegExp([
   String.raw`(?<![\w-])hold(?:s|ing)?(?:\s+(?:off|it|this|that|merging|the\s+(?:merge|pr|pull\s+request|merging)|for\s+now|until|till)(?![\w-])|\s*$)`,
   String.raw`(?<![\w-])(?:keep|leave)\s+(?:it|this|that|the\s+(?:pr|pull\s+request|issue))\s+open(?![\w-])`,
   String.raw`(?<![\w-])(?:later|tomorrow|tonight|eventually|someday|sometime|for\s+now|next\s+(?:week|time|release|sprint))(?![\w-])`,
-  String.raw`(?<![\w-])(?:before|until|till|after)\s+(?:.*\s)?(?:merg(?:e|es|ed|ing)|land(?:s|ed|ing)?|(?:goes|go|gets|get)\s+in|releases?|approv(?:e|es|ed|al)|reviews?|reviewed|sign(?:s|ed)?\s+off|i|we|me|us|you|@[\w-]+)(?![\w-])`,
+  String.raw`(?<![\w-])(?:before|until|till|after)\s+(?:.*\s)?(?:merg(?:e|es|ed|ing)${NOT_DEFAULT_BRANCH}|land(?:s|ed|ing)?|(?:goes|go|gets|get)\s+in|releases?|approv(?:e|es|ed|al)|reviews?|reviewed|sign(?:s|ed)?\s+off|i|we|me|us|you|@[\w-]+)(?![\w-])`,
 ].join("|"), "i");
 /** The merge as the process: landing, shipping or going in. */
 const COLON_MERGE = /(?<![\w-])(?:land(?:s|ed)?|ship(?:s|ped)?\s+(?:it|this|that)|(?:goes|go|gets|get)\s+in)(?![\w-])/i;

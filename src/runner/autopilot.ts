@@ -15,6 +15,8 @@ import { TOPICS } from "../db/live.ts";
 import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
 import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
 import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
+import { GROOM_MAX_FAILURES, GROOM_SWEEP_MS } from "../groom/schedule.ts";
+import { loadGroomMarks, loadReposWithDueRefs, loadReposWithNewMerges } from "../data/groom/index.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
@@ -166,6 +168,26 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       }
       const repos = ctx.tracked.filter((repo) => due.has(repo));
       return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => ({ step: "labels-apply", params: { repo } }));
+    },
+  },
+  {
+    // The grooming of AutoCraft's own issues: a repo whose default branch got a merge no grooming run saw, that has a reference
+    // not checked yet, or whose daily sweep of the timelines is due. A sweep's due time moves with the clock.
+    name: "groom",
+    extra: async () => String(Math.floor(Date.now() / 3_600_000)),
+    detect: async (db, ctx) => {
+      if (!ctx.tracked.length) return [];
+      const marks = await loadGroomMarks(db);
+      const [merged, due] = await Promise.all([loadReposWithNewMerges(db, ctx.tracked, marks), loadReposWithDueRefs(db, GROOM_MAX_FAILURES)]);
+      const t = Date.now();
+      const sweeps = new Set<string>(), repos: string[] = [];
+      for (const repo of ctx.tracked) {
+        const swept = marks.get(repo)?.sweptAt;
+        const next = swept ? Date.parse(swept) + GROOM_SWEEP_MS : 0;
+        if (next <= t) sweeps.add(repo); else ctx.wake.push(next);
+        if (sweeps.has(repo) || merged.has(repo) || due.has(repo)) repos.push(repo);
+      }
+      return (await withWriteRoom(db, ctx, "groom", "groom-comment", repos)).map((repo) => ({ step: "groom", params: { repo, sweep: sweeps.has(repo) ? "yes" : "no" } }));
     },
   },
   {

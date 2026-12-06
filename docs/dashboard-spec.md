@@ -35,15 +35,15 @@ Open items count by their label (Not started, Working, Waiting, Waiting for auth
 
 ## Pages
 
-The rail lists Home, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
+The rail lists Home, Merge train, Overview, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
 
-The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Items, Work queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
+The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue, Merge train and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
 
 ### Home (`/`)
 
 One response, `GET /api/v2/home`, in this order:
 
-- A Task Runner line that links to the Runner page: "0 Task Runners connected · Set up a Task Runner", or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
+- A Task Runner line that links to the Overview page: "0 Task Runners connected · Set up a Task Runner" (that part links to the Runner page), or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
 - **Needs your answer**: the open questions in the reader's inbox, up to 20, each with its item and state line. The rail's Home entry counts them together with unread notes.
 - **Notes to you**: unread notes written to the reader, with who wrote them and when (shown only when there are some). A note leaves the inbox when the reader opens its item.
 - **Waiting longer than expected**: items whose wait is past its bound, up to 20.
@@ -53,9 +53,37 @@ One response, `GET /api/v2/home`, in this order:
 
 Problems of the instance (breakers, limits, sync, workers) are on Health, not on Home.
 
+### Overview (`/overview`)
+
+Whether AutoCraft is healthy or stuck, from one response, `GET /api/v2/overview`, in six cards (one column on a phone, two or three on a
+wide screen). It reads again when its live topics move and every 15 seconds, for the numbers that change only with time. Each number
+links to the list behind it; a part only operators and maintainers may see says so to other readers.
+
+- **Capacity**: the connected Task Runners (links to Runner), their call slots in total, in use now and on average over the last hour
+  and 24 hours (the overlap of the runner model calls with each window), the same per model family the runner reports (Claude,
+  Codex); the model calls waiting for a slot and the oldest wait (links to Agents). Runners and slots: operators and maintainers.
+- **Flow of work**: items working, waiting, needing an answer and on hold, each with its oldest item and how many have not changed
+  for 2 hours; the waiting ones per wait kind; and the stuck count (working, waiting and asking items unchanged for 2 hours). The
+  counts link to Items with `autocraft:`, `wait:` and `unmoved:2h` searches.
+- **Throughput** (last 24 hours): PRs merged by AutoCraft (a person started or approved it) and by hand, per hour as columns and per
+  repo (links to Items' merged PRs of the repo); approval to merge p50 and p90; reviews, fix-ups and implementations that ended done
+  (links to Agents).
+- **Merge trains**, per repo with a queue (links to its Merge train page): PRs queued, cars in CI and about how many minutes the last has
+  left, cars rebuilt in 24 hours by reason (default branch moved outside the queue, a PR left, a PR was ejected, no check reported,
+  the car below ended), and the car CI jobs and runs still queued more than 10 minutes, each named.
+- **AutoCraft queues**: tasks queued and running (links to Agents), pipeline jobs running against the job ceiling, pending GitHub
+  writes and the oldest, the GitHub write budget used per identity and owner in the last hour against its limit (operators and
+  maintainers), the jobs that failed in the last hour per step (links to Pipeline's failed jobs), tripped breakers (links to
+  Pipeline).
+- **Service** (operators and maintainers): runner copies (the leader and its standbys), database connections against the limit and
+  the writer-lock wait p50 from the runner's latest scale reading, build and workspace pods in use against their slots (links to
+  Environments and Workspaces), and when the leading runner copy started (a deploy or a failover).
+
+`g o` opens it. The CLI and MCP `overview` return the same response.
+
 ### Items (`/items`)
 
-One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`).
+One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`). `wait:ci,runner` lists the waiting items by what they wait on, and `unmoved:2h` the working, waiting, asking and held items whose item has not been updated for that long (the Overview links to both).
 
 - **Quick views** (operators and maintainers): Needs you (`is:open is:asked`, the default), Mine (`is:open is:mine`) and All (`is:open`), each with its count. Viewers start at `is:open`.
 - **Search box.** Text with item references in it (`repo#n`, `owner/repo#n`, GitHub issue or pull request links) lists exactly those items, so a pasted list is a filter like any other (its other words are dropped, qualifiers kept); other text lists the items whose title holds it. Pasting never sends a command.
@@ -82,20 +110,25 @@ One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s lab
 
 ### Work queue (`/queue`)
 
-`GET /api/v2/queue` and `GET /api/v2/agents`. **Tasks**: the running and queued tasks. Then one **Merge queue** per repo with entries, showing its merge train. Read only.
+`GET /api/v2/agents` and `GET /api/v2/queue` (for the count line only): **Tasks**, the running and queued tasks. Under them one line counts the PRs queued to merge, says when the next car lands and links to the Merge train page. Read only.
 
-- The train as a vertical stack: the default branch first, then the cars from the one that lands next. Each car shows its number, its phase (Building; CI running, about n min left; Green, landing; Failed in a job; Failed, finding the culprit), its integration PR on GitHub, and its PRs in build order.
-- **Waiting**: the queued PRs in no car, with what the next car waits for in one line: waiting for company until a time, the next car's start time, the cars ahead, or the cars running.
-- **Ejected**: PRs ejected from a car in the last day, with the reason and the time.
-- **Landed**: the last three landed cars, with the time, the integration PR and their PRs.
-- A red-main PR carries a red main badge; for staff, a PR shows the last merge refusal.
+### Merge train (`/merge-train`)
+
+`GET /api/v2/queue`: when the queued PRs land. The page reads the queue; its one write is Add, below.
+
+- **Add** (for whoever runs a repo): a button beside the filters that opens an overlay with one large box to paste PR links or `repo#12` refs into, one or many, split on spaces, commas or lines (`#12` alone when the reader runs one repo). It lists the PRs it read and what it could not; one press sends `merge` for all of them through `POST /api/v2/request`, as a typed command: it approves each merge and queues it, and a PR nobody started goes straight to the merge queue. The reply says what ran, or why nothing did.
+- Filters, kept in the URL: All or Mine (PRs the reader queued or wrote), one repo (`?repo=`), and words in the title, the number or a login.
+- Per repo with entries, a line with its cars, the PRs waiting, when the last car lands and the red cars, then one list grouped by car, from the one that lands next. A car's head has its state icon, what it waits on ("Waits on build (~14:39), then test"), a short bar from its CI start to its late estimate, and its landing estimate ("~14:41 · in 3 min", the late estimate in its tip); a red car, and every car built on it, does not land as it is. The head opens the car's times, integration PR, checks and timeline. Under it each PR is one row: number, title, who queued it (the merge rule when no one did), and a red main or refused mark.
+- **Next car**: the queued PRs in no car, with when the next car leaves and lands, or why it has no time yet.
+- **Recently landed and ejected**, folded per repo: the last three landed cars with their PRs and timeline, and the PRs ejected in the last day with the reason.
+- The landing estimates come from the check times of the repo's last 20 landed cars (`src/merge/landing.ts`); MCP `list_merge_queue` and `merge queue` give the same.
 - Repos with nothing queued share one line at the end.
 
 ### Agents (`/agents`)
 
 `GET /api/v2/agents`: **Running**, **Waiting** and **Recently finished** (the last 50) tasks, each with its item, kind, state or outcome, Task Runner and who asked for it; for operators and maintainers also **Task Runners**, each with its running tasks and its cost over 24 hours. Cost a Task Runner did not report shows as "cost not reported", never as zero.
 
-The transcript pages are for operators and maintainers of a repo the run touches. Each try in an item's Events links to its transcript ("Transcript of try N").
+The transcript pages are for operators and maintainers of a repo the run touches. Each try in an item's Events links to its transcript ("Transcript of try N"). `get_item` (and `autocraft item`) gives the same readers the same links for the item's current task, the running try's live.
 
 A transcript reads as a thread: the model's own text turns in full, and everything else folded to one line each that a button opens: each tool call with its result as one row (the tool, its main argument such as the file, command or pattern, and how its result came out: line count, error, or running), thinking (with its first words), session and other events, and a subagent's whole run as one row that opens to its own thread. Expand all and Collapse all act on the rows shown; rows that arrive later start folded, so a live transcript grows below without moving.
 
@@ -144,7 +177,7 @@ Concept and trust rules: [pipeline.md](pipeline.md#build-environments-and-tasks)
 - **Summary**: queued and running tasks and free slots (`GET /api/build/summary`).
 
 
-Settings navigation group; everyone signed in opens the page, for repos they can see. The list (`GET /api/workspaces?state=live|all&cursor=`, newest first, keyset-paged) shows per workspace the repo and commit, state, the item of its first session (`ItemRef`), node, how the target started (the warm version copied, or "started cold: <why>"), age and the cost of its sessions' model calls. Live is the default; All adds ended and failed ones (`?show=all`). A workspace opens `/workspaces/<id>` (`GET /api/workspaces/:id`): the header facts (commit, app, state and since when, node, warm start, error), the sessions (who they ran for, outcome, cost, the model's reply, a link to the job, the prompt on request) and the call log (`GET /api/workspaces/:id/calls?before=`, 60 per page, oldest first, "Load earlier calls"). A call row shows the tool, its short argument (the shell command, the path, the app binary), duration and a Running or Failed badge; it opens to the output as stored (text in monospace, long output cut in the middle) and a screenshot opens full size (`GET /api/workspaces/:id/calls/:call/image`, sandboxed, served from the call's stored result, never inlined in JSON). A screenshot whose bytes were not kept (past the session's 60 kept images, or 30 days after the workspace ended) shows as "Screenshot not kept (N bytes, sha256 …)" with the reason, and its image endpoint answers 404. Running calls update through the `workspaces` live topic, which is not planner input. Operators and maintainers with write on the repo see errors, prompts, replies, outcomes, costs and the call log; everyone else gets the header, the sessions' state and the item link only, and the calls and image endpoints answer 403. The page is read-only.
+Settings navigation group; everyone signed in opens the page, for repos they can see. The list (`GET /api/workspaces?state=live|all&cursor=`, newest first, keyset-paged) shows per workspace the repo and commit, state, the item of its first session (`ItemRef`), node, how the target started (the warm version copied, or "started cold: <why>"), age and the cost of its sessions' model calls. Live is the default; All adds ended and failed ones (`?show=all`). Above the list, operators and maintainers see Agent builds (`GET /api/agent-builds`, 403 for viewers, who do not see the block): the agent build share's slots in use of the total and free (its note says each user may use at most the per-user cap "unless an operator set a limit for that user"), the viewer's own limits of build pods at once and live workspaces ("Your limits", each number marked "an operator's limit for you" only when an operator set that one; the other is the instance setting), each user's live agent workspaces by state with badges for their builds running and waiting, and the line of waiting builds in order with how long each has waited; another user's workspace is named only to operators. A workspace opens `/workspaces/<id>` (`GET /api/workspaces/:id`): the header facts (commit, app, state and since when, node, warm start, error), the sessions (who they ran for, outcome, cost, the model's reply, a link to the job, the prompt on request) and the call log (`GET /api/workspaces/:id/calls?before=`, 60 per page, oldest first, "Load earlier calls"). A call row shows the tool, its short argument (the shell command, the path, the app binary), duration and a Running or Failed badge; it opens to the output as stored (text in monospace, long output cut in the middle) and a screenshot opens full size (`GET /api/workspaces/:id/calls/:call/image`, sandboxed, served from the call's stored result, never inlined in JSON). A screenshot whose bytes were not kept (past the session's 60 kept images, or 30 days after the workspace ended) shows as "Screenshot not kept (N bytes, sha256 …)" with the reason, and its image endpoint answers 404. Running calls update through the `workspaces` live topic, which is not planner input. Operators and maintainers with write on the repo see errors, prompts, replies, outcomes, costs and the call log; everyone else gets the header, the sessions' state and the item link only, and the calls and image endpoints answer 403. The page is read-only.
 
 
 ### Repos (`/repos`, `/repos/<name>`)
@@ -165,7 +198,7 @@ The audit log, newest first, filtered by login and action (`GET /api/audit`). A 
 
 | Page | Holds |
 |---|---|
-| Users and access (`/admin/users`) | The access list (login, role, note; add, remove, change role), active sessions with revoke, agent tokens |
+| Users and access (`/admin/users`) | The access list (login, role, note; add, remove, change role), agent limits per login (an operator's own limit of a login's live agent workspaces and agent build pods at once, over the instance settings; set and clear), active sessions with revoke, agent tokens |
 | Health (`/admin/health`) | The pipeline switch and every failing check, each with a link to its cause, or Acknowledge for a job past its deadline and a GitHub App installed where it may not be used. `GET /healthz/checks` serves the same checks |
 | Instance settings (`/admin/settings`) | The global pipeline switch |
 | Inference (`/admin/inference`) | The accepted model families and the lowest effort per tier; Jev |
@@ -201,8 +234,8 @@ The whole dashboard sits behind GitHub sign-in: every page, asset and endpoint e
 
 ### Who can sign in
 
-- Only GitHub logins on the **access list** (`access` table: `login`, `role` = `operator` | `maintainer` | `viewer`, `added_by`, `added_at`, `note`, `github_id`, `workspaces`). A login not on the list sees a plain "not authorised" page after GitHub's redirect, and no session is created.
-- Operators add and remove logins on the Users and access page or with `autocraft-server access add <login> [--operator|--maintainer] [--note]` / `access remove <login>`. The first operator is added with the CLI. `autocraft-server access workspaces <login> on|off` grants or takes back the workspaces permission, which the MCP Connector's workspace tools need ([operations.md](operations.md#mcp-connector)).
+- Only GitHub logins on the **access list** (`access` table: `login`, `role` = `operator` | `maintainer` | `viewer`, `added_by`, `added_at`, `note`, `github_id`, `workspaces`, `workspaces_off`, `agent_workspaces_max`, `agent_build_slots_max`). A login not on the list sees a plain "not authorised" page after GitHub's redirect, and no session is created.
+- Operators add and remove logins on the Users and access page or with `autocraft-server access add <login> [--operator|--maintainer] [--note]` / `access remove <login>`. The first operator is added with the CLI. `autocraft-server access workspaces <login> on|off` grants or turns off the workspaces permission, which the MCP Connector's workspace tools need and operators and maintainers have by default ([operations.md](operations.md#mcp-connector)). `autocraft-server access limits <login> [--workspaces N|default] [--builds N|default]`, or the page's Agent limits per login block, gives one login its own limit of live agent workspaces and agent build pods at once in place of the instance settings; only operators set it.
 - Removing a login or changing its role ends its sessions at once.
 - Access is bound to the numeric GitHub user id, not only the login. The id from `GET /user` is stored in `github_id` at the login's first sign-in, and every later sign-in must present the same id. A different id (a renamed or released login taken by someone else) is refused like an unlisted login and audited. Removing and re-adding a login clears the binding.
 

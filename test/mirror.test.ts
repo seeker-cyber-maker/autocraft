@@ -24,6 +24,7 @@ test("incremental sync stops at the first old item and requests no further page"
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { reconcileRepo, runSync } from "../src/mirror.ts";
+import { setHomeOwner } from "../src/repos.ts";
 import { itemText, textHash } from "../src/embed/text.ts";
 import { inputHash } from "../src/runner/classify.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -51,9 +52,7 @@ function fakeClient(nodes: unknown[], issueCount = nodes.length, failAfter = Inf
 async function scratch() {
   const dir = mkdtempSync(join(SCRATCH, "fastsync-"));
   const db = await connectDb(join(dir, "m.db"));
-  // Only a and b are tracked and known: none of the new database's seeded repos.
-  await db.run(db.k.deleteFrom("tracked_repos"));
-  await db.run(db.k.deleteFrom("repos"));
+  await setHomeOwner(db, "t", "storytold");
   await db.run(db.k.insertInto("tracked_repos").values(["a", "b"].map((name) => ({ name, added_by: "t", added_at: "x", pipeline: 1 }))));
   const seen = "2026-11-02T09:00:00Z";
   await putRepos(db, ["a", "b"].map((name) => ({ name, synced_at: seen, high_water: seen, reconciled_at: seen })));
@@ -68,7 +67,7 @@ test("search mode writes tracked results, ignores untracked, advances the high w
   const { db } = await scratch();
   const c = fakeClient([node("a", 1), node("zzz", 2), node("b", 3, "CLOSED")]);
   const r = await runSync(db, c, opts, new Date("2026-11-02T10:05:00Z"));
-  assert.deepEqual(r, { mode: "search", items: 2 });
+  assert.deepEqual(r, { mode: "search", items: 2, stopped: false, catchupStopped: false });
   assert.equal(c.calls.length, 1);
   assert.match(String(c.calls[0].variables.q), /updated:2026-11-02T09:20:00Z\.\.2026-11-02T10:05:00Z/);
   const rows = await db.all(db.k.selectFrom("items").select(["repo", "number", "detail_level"]).orderBy("number"));
@@ -142,6 +141,94 @@ test("a search run stopped mid-way keeps the pages it stored, and the high water
   await runSync(db, again, opts, new Date("2026-11-02T10:31:00Z"));
   assert.ok(again.windows[0].from > "2026-11-02T09:20:00Z", "the next run starts from the kept high water");
   assert.equal((await db.all(db.k.selectFrom("items").select("number"))).length, all.length);
+});
+
+test("a poll slower than its time budget stops with its cursor saved, and the chores after it still run", async () => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const all: Indexed[] = Array.from({ length: 70 }, (_, i) => node(i % 2 ? "a" : "b", i + 1, "OPEN", at(i * 5)));
+  const c = searchClient(all);
+  const query = c.query;
+  let answered = 0;
+  c.query = async (q, v) => { const r = await query(q, v); answered++; return r; };
+  let depsRan = false;
+  await syncPass(db, c, { ...opts, pastBudget: () => answered > 0 }, {
+    reason: async () => "test", chores: [{ name: "deps", run: async () => { depsRan = true; } }], stuck: [],
+  });
+  assert.ok(depsRan, "the deps chore ran after the stopped poll");
+  const run = (await db.get(db.k.selectFrom("sync_runs").select(["ended_at", "mode", "error"])))!;
+  assert.ok(run.ended_at, "the run is finished");
+  assert.equal(run.error, null, "a stop is no error");
+  assert.match(String(run.mode), /stopped/);
+  const stored = (await db.all(db.k.selectFrom("items").select("number"))).length;
+  assert.ok(stored > 0 && stored < all.length, "the poll read part of the changes");
+  assert.ok((await hw(db))! > "2026-11-02T09:30:00Z", "the high water moved with the stored pages");
+  assert.equal((await loadSyncState(db)).polled_at, null, "a stopped poll does not count as a poll");
+
+  const again = searchClient(all);
+  await runSync(db, again, opts, new Date("2026-11-02T10:31:00Z"));
+  assert.ok(again.windows[0].from > "2026-11-02T09:20:00Z", "the next run starts from the kept high water");
+  assert.equal((await db.all(db.k.selectFrom("items").select("number"))).length, all.length);
+});
+
+test("a catch-up cut at the budget after a finished poll is reported as the catch-up, not as a stopped poll", async () => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  await saveSyncState(db, { search_catchup_at: null });
+  // Old items only the catch-up's window reaches, on several pages.
+  const old = (i: number) => new Date(Date.UTC(2026, 10, 2, 4, 0, 0) + i * 60_000).toISOString().replace(".000Z", "Z");
+  const c = searchClient(Array.from({ length: 70 }, (_, i) => node(i % 2 ? "a" : "b", i + 1, "OPEN", old(i))));
+  const query = c.query;
+  let answered = 0;
+  c.query = async (q, v) => { const r = await query(q, v); answered++; return r; };
+  // The budget runs out after the main search and the catch-up's first answer.
+  await syncPass(db, c, { ...opts, pastBudget: () => answered > 1 }, { reason: async () => "test", chores: [], stuck: [] });
+  const run = (await db.get(db.k.selectFrom("sync_runs").select(["mode", "error"])))!;
+  assert.equal(run.error, null);
+  assert.match(String(run.mode), /catch-up/);
+  assert.doesNotMatch(String(run.mode), /^search, stopped/);
+  assert.ok((await loadSyncState(db)).polled_at, "the main poll finished");
+});
+
+test("a per-repo poll past its budget stops between repos, reads the first one, and records no finished poll", async () => {
+  const { db } = await scratch();
+  await saveSyncState(db, { org_high_water: null });
+  const read: string[] = [];
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const c = {
+    spent: 0, remaining: 4000 as number | null,
+    async query(q: string, v: Record<string, unknown>) {
+      if (q.includes("repositoryOwner")) {
+        const repo = (name: string) => ({ name, visibility: "PUBLIC", defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 0 } });
+        return { repositoryOwner: { repositories: { nodes: [repo("a"), repo("b")], pageInfo: { hasNextPage: false, endCursor: null } } } };
+      }
+      if (!read.includes(String(v.name))) read.push(String(v.name));
+      const open = (v.states as string[]).includes("OPEN");
+      return { repository: { issues: conn(open ? [node(String(v.name), 1, "OPEN", "2026-11-02T10:00:00Z")] : []), pullRequests: conn([]) } };
+    },
+  };
+  const before = (await db.all(db.k.selectFrom("repos").select(["name", "high_water"]).orderBy("name"))).map((r) => ({ ...r }));
+  // The budget runs out once the first repo was read.
+  const r = await runSync(db, c, { ...opts, pastBudget: () => read.length > 0 }, new Date("2026-11-02T10:05:00Z"));
+  assert.equal(r.mode, "per-repo");
+  assert.ok(r.stopped);
+  assert.deepEqual(read, ["a"], "the first repo was read and the second was not");
+  const high = async () => (await db.all(db.k.selectFrom("repos").select(["name", "high_water"]).orderBy("name"))).map((x) => ({ ...x }));
+  const after = await high();
+  assert.ok(after[0].high_water! > before[0].high_water!, "the repo read kept its own high water");
+  assert.deepEqual(after[1], before[1], "the repo not read keeps its high water");
+  const state = await loadSyncState(db);
+  assert.equal(state.org_high_water, null, "a stopped pass sets no org high water");
+  assert.equal(state.polled_at, null, "a stopped pass does not count as a poll");
+
+  // Past its budget from the start, a full re-sync still reads the first repo, and keeps its cursor for the rest.
+  read.length = 0;
+  const f = await runSync(db, c, { ...opts, full: true, pastBudget: () => true }, new Date("2026-11-02T10:06:00Z"));
+  assert.ok(f.stopped);
+  assert.deepEqual(read, ["a"]);
+  const cursor = await loadSyncState(db);
+  assert.equal(cursor.full_sync_cursor, "tracked|a", "the cursor stays after the last repo finished");
+  assert.equal(cursor.org_high_water, null);
 });
 
 test("sync stores the text hashes the planner compares", async () => {

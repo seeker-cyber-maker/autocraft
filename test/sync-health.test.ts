@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { computeChecks, serveChecks } from "../src/health-checks.ts";
 import { GithubError, reconcileNext, runSync } from "../src/mirror.ts";
-import { reloadRepoOwners } from "../src/repos.ts";
+import { reloadRepoOwners, setHomeOwner } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
@@ -16,7 +16,7 @@ import { putRepos } from "./helpers/repos.ts";
 
 async function scratchDb() {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "synchealth-")), "m.db"));
-  await db.run(db.k.deleteFrom("tracked_repos"));
+  await setHomeOwner(db, "t", "storytold");
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "a", added_by: "t", added_at: "x" }, { name: "b", added_by: "t", added_at: "x" }]));
   return db;
 }

@@ -171,6 +171,44 @@ test("read_item queues no second read when the one it queued ends without a copy
   assert.deepEqual(await requests(), []);
 });
 
+test("get_item gives a maintainer the running task's tries with their transcript links, the running one's in the header; a viewer neither", async () => {
+  const task = await db.get(db.k.selectFrom("main.tasks").select("id").where("repo", "=", "photocraft").where("number", "=", 1));
+  const taskId = Number(task!.id);
+  await db.write(async () => {
+    // Try 1 ended after a call of agent run 701; try 2 runs, and its call is agent run 702.
+    for (const [id, run] of [[811, 701], [812, 702]] as const) {
+      await db.run(db.k.insertInto("main.remote_calls").values({
+        id, step: "task", stage: 6, prompt_id: "review.full", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: id === 811 ? "done" : "leased",
+        items: "[]", since: 1, seen_at: 1, queued_since: 1, max_attempts: 2, timeout_ms: 1_200_000, run_id: run,
+      } as never));
+    }
+    await db.run(db.k.insertInto("main.task_runs").values([
+      { task_id: taskId, try: 1, runner_login: "mira", call_id: "811", claimed_at: T, ended_at: "2026-11-05T00:10:00Z", end_kind: "infra", layer: "runner", turns: 1, cost: 0 },
+      { task_id: taskId, try: 2, runner_login: "mira", call_id: "812", claimed_at: "2026-11-05T00:20:00Z", turns: 0, cost: 0 },
+      // Try 3 is claimed and has made no call yet: no transcript, and no header line of its own.
+      { task_id: taskId, try: 3, runner_login: "mira", call_id: null, claimed_at: "2026-11-05T00:30:00Z", turns: 0, cost: 0 },
+    ] as never));
+  });
+  const maintainer = { ...as("mia", "maintainer"), baseUrl: "https://auto.example" };
+  const got = await call("get_item", { item: "photocraft#1" }, maintainer);
+  assert.equal(got.isError, false, got.text);
+  const tries = data(got.text).task.tries as { try: number; endedAt: string | null; transcript: string | null }[];
+  assert.deepEqual(tries.map((x) => x.try), [1, 2, 3]);
+  assert.ok(tries[0]!.transcript?.startsWith("https://auto.example/") && tries[0]!.transcript.endsWith("/agents/701/transcript"), tries[0]!.transcript ?? "none");
+  assert.ok(tries[1]!.transcript?.endsWith("/agents/702/transcript"), tries[1]!.transcript ?? "none");
+  assert.equal(tries[2]!.transcript, null);
+  // The header carries the latest running try that has a transcript (try 2), not the ended one's and not the one without a call.
+  const header = got.text.slice(0, got.text.indexOf("<<<untrusted"));
+  assert.match(header, /Transcript of try 2 \(live\): \S+\/agents\/702\/transcript/);
+  assert.doesNotMatch(header, /\/agents\/701\//);
+  assert.doesNotMatch(header, /Transcript of try 3/);
+  assert.equal(header.match(/\(live\)/g)?.length, 1);
+  const viewer = await call("get_item", { item: "photocraft#1" }, { ...as("vic", "viewer"), baseUrl: "https://auto.example" });
+  assert.equal(viewer.isError, false, viewer.text);
+  assert.equal(data(viewer.text).task.tries, undefined);
+  assert.doesNotMatch(viewer.text, /\/agents\//);
+});
+
 test("get_item on an item AutoCraft has not read yet reads it from GitHub first and shows it", async () => {
   await db.run(db.k.deleteFrom("main.sync_requests"));
   // The runner's drain: once the read is queued, it writes the new issue, its read and the row the mirror write's events make.
