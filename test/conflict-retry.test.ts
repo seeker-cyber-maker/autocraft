@@ -37,4 +37,12 @@ test("a cluster API call that fails for a moment and a database lock timeout are
   ]) assert.equal(infraLayerOf(e), "cluster");
   assert.equal(infraLayerOf(Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" })), "database");
   assert.equal(infraLayerOf(new KubeError(403, `${pods}: HTTP 403 forbidden`)), null);
+  // A lost database connection or an answer that never came is the database's, also as the cause of another error; the same
+  // socket code from another client is not.
+  const { AnswerTimeout, ConnectionLost } = await import("../src/db/errors.ts");
+  const lost = new ConnectionLost(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+  assert.equal(infraLayerOf(lost), "database");
+  assert.equal(infraLayerOf(new Error("loading the task failed", { cause: lost })), "database");
+  assert.equal(infraLayerOf(new AnswerTimeout("db: no answer from the server within 30000 ms; the connection is closed")), "database");
+  assert.equal(infraLayerOf(Object.assign(new Error("fetch failed: read ECONNRESET"), { code: "ECONNRESET" })), null);
 });

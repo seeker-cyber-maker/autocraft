@@ -1,7 +1,7 @@
 // The workspace relay on SQLite: a session's tool calls queued by the dashboard side reach the session of the job waiting
 // for the remote call, run side by side, and come back with their images; a call still queued when the remote call ends
-// is answered with a refusal, and so is one no job takes in time; a later lease's calls start once the earlier run's
-// shells are killed, outside the claim's transaction.
+// is answered with a refusal, and so is one no job takes in time, and one a job took but has no result by its deadline; a
+// later lease's calls start once the earlier run's shells are killed, outside the claim's transaction.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -10,7 +10,8 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
 import type { Req } from "../src/dash/types.ts";
@@ -271,12 +272,73 @@ describe("workspace relay", async () => {
     for (let i = 1; i < STOPPED_STREAK; i++) assert.match((await shell()).text, /dialing backend/);
     assert.equal(await workspaceStoppedFor(db, s.ws, s.id), null, "fewer failures in a row than the streak");
     await shell();
-    assert.match((await workspaceStoppedFor(db, s.ws, s.id))!, /dialing backend/);
+    assert.deepEqual(await workspaceStoppedFor(db, s.ws, s.id), { text: "failed: exec in ws-1: HTTP 500 error dialing backend", layer: "workspace" });
     down = false;
     await shell();
     assert.equal(await workspaceStoppedFor(db, s.ws, s.id), null, "a call that ran after them");
     await submitCall(db, s.secret, ok);
     await waiting;
+  });
+
+  test("a streak of tool calls whose exec never started is the cluster's failure, one with any other infrastructure failure the workspace's", () => {
+    const row = (result: object) => ({ result: JSON.stringify(result) });
+    const start = row({ text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
+    const pod = row({ text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
+    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "cluster");
+    assert.equal(workspaceStopped([...Array.from({ length: STOPPED_STREAK - 1 }, () => start), pod])?.layer, "workspace");
+  });
+
+  test("a claimed call with no result by its deadline is answered with an error, and the workspace's next call gets its result", { timeout: 20_000 }, async (t) => {
+    const s = await session();
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    let first: number | null = null;
+    // The first call hangs in the session (a stalled exec); later ones run.
+    const fake: ToolSession = {
+      call: async (_name, _args, row) => {
+        first ??= row;
+        if (row === first) await held;
+        return { text: "ran" };
+      },
+    };
+    const server = (await WorkspaceServer.open(db, s.id, () => fake))!;
+    const live = async () => true;
+    const was = WAIT_LIMIT.ms;
+    WAIT_LIMIT.ms = 100;
+    try {
+      const relayed = relayWorkspaceCall(db, s, "shell", { command: "cat a b" }, { live });
+      while (first === null) {
+        await server.serve();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      // The clock passes the claim's deadline (the wait limit and the call's grace).
+      const now = Date.now.bind(Date);
+      t.mock.method(Date, "now", () => now() + 120_000);
+      const r = await relayed;
+      t.mock.restoreAll();
+      assert.ok(r.isError && /no result by the call's deadline/.test(r.text), r.text);
+      const row = async () => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("id", "=", first!)))!;
+      assert.equal((await row()).state, "failed");
+      assert.equal((JSON.parse((await row()).result!) as { start?: string }).start, "relay");
+
+      // Serve until the call's result is in: on Postgres the server's own listener may claim the row before a poll sees it queued.
+      let answered = false;
+      const next = relayWorkspaceCall(db, s, "read", { path: "/work/src/a" }, { live }).finally(() => { answered = true; });
+      while (!answered) {
+        await server.serve();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal((await next).text, "ran");
+      // The hung call ends late: what the session was told stays on its row.
+      release();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal((JSON.parse((await row()).result!) as { start?: string }).start, "relay");
+    } finally {
+      WAIT_LIMIT.ms = was;
+      release();
+      await server.end();
+      await submitCall(db, s.secret, ok);
+    }
   });
 
   test("a model call's last fetch_dependencies call that AutoCraft's infrastructure failed names its layer", () => {

@@ -2,12 +2,12 @@
 // task's scope sentence and passes or names what is outside the scope or blocking. It runs on the Task Runner that runs the
 // task's session (the run's runner, which the item core's routing chose), in a call of its own with no tools.
 import type { Db } from "../db/index.ts";
-import type { GateInput, GateProblem } from "./contract.ts";
+import { NO_ROOM, type GateInput, type GateProblem, type Task } from "./contract.ts";
 import type { PushCheckInput } from "../prompts/tasks.ts";
 import { runsOf } from "../data/task/index.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
-import { claudeArgs, claudeParts, claudePromptOf, withoutTaskBudget } from "../prompts/index.ts";
+import { claudeArgs, claudeParts, claudePromptOf, withoutTaskBudget, type ClaudeInput, type ClaudePromptId } from "../prompts/index.ts";
 import { awaitCall, enqueueCall } from "../remote/calls.ts";
 import { callLevel } from "../remote/level.ts";
 import { tierOfModel } from "../remote/mode.ts";
@@ -59,40 +59,51 @@ export function readPushCheck(text: string): GateProblem[] | null {
  */
 export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]> {
   const { task } = input;
+  const title = (await loadItems(db, [task.item], "text")).get(refKey(task.item.repo, task.item.number))?.title ?? "";
+  const { id, text } = await askTaskRunner(db, task, PUSH_CHECK_ID, [pushCheckInput(input, title)], "push check");
+  const problems = readPushCheck(text);
+  if (problems === null) throw new InfraError("call", `push check call ${id} replied with no verdict`);
+  return problems;
+}
+
+/**
+ * One read-only call of a registered prompt with no tools (the push check's, a review takeover's readings) on the Task Runner of the
+ * task's open run, in one of that runner's slots or in the maintainer's own lane for their own `do` task on their own runner: the
+ * call's id and its reply text. No runner, no taker within PUSH_CHECK_QUEUE_WAIT_MS or a failed call is infra (runner or call);
+ * `what` names the call in those errors.
+ */
+export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task, promptId: K, input: ClaudeInput[K], what: string): Promise<{ id: number; text: string }> {
   const run = (await runsOf(db, task.id)).find((r) => r.endedAt === null && r.runner !== null);
   const login = run?.runner?.login;
-  if (!login) throw new InfraError("runner", `task ${task.id} has no open run on a Task Runner for its push check`);
+  if (!login) throw new InfraError("runner", `task ${task.id} has no open run on a Task Runner for its ${what}`);
   await ensurePrompts(db);
-  const p = claudePromptOf(PUSH_CHECK_ID);
+  const p = claudePromptOf(promptId);
   const model = p.models[0]!;
   const items = [{ repo: task.item.repo, number: task.item.number }];
-  const title = (await loadItems(db, items, "text")).get(refKey(task.item.repo, task.item.number))?.title ?? "";
-  const parts = claudeParts(PUSH_CHECK_ID, [pushCheckInput(input, title)], false);
+  const parts = claudeParts(promptId, input, false);
   const tier = tierOfModel(model);
   const own = runLane(task, login) === "own";
-  const args = claudeArgs(PUSH_CHECK_ID, model, false, undefined, parts.system);
+  const args = claudeArgs(promptId, model, false, undefined, parts.system);
   let out: Awaited<ReturnType<typeof awaitCall>>, id: number;
   try {
     id = await enqueueCall(db, {
-      promptId: PUSH_CHECK_ID, promptVersion: parts.version, tier, effort: p.effort, askedModel: model, items, level: await callLevel(db, items[0]!),
+      promptId, promptVersion: parts.version, tier, effort: p.effort, askedModel: model, items, level: await callLevel(db, items[0]!),
       maxAttempts: p.limits.attempts, forLogin: login, boundSlot: !own,
       bundle: {
-        promptId: PUSH_CHECK_ID, promptVersion: parts.version, tier, effort: p.effort, timeoutSeconds: p.limits.timeoutSeconds, maxTurns: null,
+        promptId, promptVersion: parts.version, tier, effort: p.effort, timeoutSeconds: p.limits.timeoutSeconds, maxTurns: null,
         stdin: parts.stdin, system: parts.system, mounts: [], mcpServers: [], keepSession: false,
         hints: { claude: { args: withoutTaskBudget(args) } },
       },
     });
     // A cancel since the try's last check did not see this call: withdrawn here; the try reads its task and stops.
-    if (await withdrawIfStopped(db, task.id, id)) throw new InfraError("call", `task ${task.id} ended; its push check call ${id} was withdrawn`);
+    if (await withdrawIfStopped(db, task.id, id)) throw new InfraError("call", `task ${task.id} ended; its ${what} call ${id} was withdrawn`);
     out = await awaitCall(db, id, { log: () => {}, maxWaitMs: PUSH_CHECK_QUEUE_WAIT_MS });
   } catch (e) {
-    if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", (e as Error).message, { cause: e });
+    if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", `${NO_ROOM} ${(e as Error).message}`, { cause: e });
     throw e;
   }
   await finishCallRun(db, out);
-  if (out.state === "unclaimed") throw new InfraError("runner", `push check call ${id} was not taken by the task's Task Runner`);
-  if (out.state === "failed") throw new InfraError("call", `push check call ${id} failed: ${out.error.slice(0, 300)}`);
-  const problems = readPushCheck(out.text);
-  if (problems === null) throw new InfraError("call", `push check call ${id} replied with no verdict`);
-  return problems;
+  if (out.state === "unclaimed") throw new InfraError("runner", `${NO_ROOM} ${what} call ${id} was not taken by the task's Task Runner`);
+  if (out.state === "failed") throw new InfraError("call", `${what} call ${id} failed: ${out.error.slice(0, 300)}`);
+  return { id, text: out.text };
 }

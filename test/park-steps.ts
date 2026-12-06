@@ -103,5 +103,5 @@ export const steps: StepDef[] = [
       }
     },
   },
-  idle("item"), idle("effects"), idle("sweep"), idle("read"),
+  idle("item"), idle("effects"), idle("sweep"), idle("estimates"), idle("read"),
 ];

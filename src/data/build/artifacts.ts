@@ -98,21 +98,25 @@ export async function loadLogTails(db: Db, tasks: { id: number; step?: string }[
   const want = kx.valuesTable(db, tasks.map((t) => ({ id: t.id, step: t.step ?? null })), { id: "bigint", step: "text" }, "w");
   const [chunks, sizes] = await db.together(async () => await Promise.all([
     q.all(q.k.selectFrom((eb) => eb.selectFrom("build_task_logs as l").innerJoin(want, (j) => j.onRef("w.id", "=", "l.task_id").on((e) => e.or([e("w.step", "is", null), e("w.step", "=", e.ref("l.step"))])))
-      .select((e) => ["l.task_id", "l.seq", "l.chunk", byteLen(db, "l.chunk").as("len"),
+      .select((e) => ["l.task_id", "l.seq", "l.chunk", "l.step", byteLen(db, "l.chunk").as("len"),
         e.fn.sum(byteLen(db, "l.chunk")).over((w) => w.partitionBy("l.task_id").orderBy("l.seq", "desc")).as("cum"),
         e.fn.agg<number>("row_number").over((w) => w.partitionBy("l.task_id").orderBy("l.seq", "desc")).as("rn")]).as("s"))
-      .select(["s.task_id", "s.seq", "s.chunk"]).where((e) => e.and([e(e("s.cum", "-", e.ref("s.len")), "<", o.maxBytes), ...(o.maxChunks ? [e("s.rn", "<=", o.maxChunks)] : [])]))
+      .select(["s.task_id", "s.seq", "s.chunk", "s.step"]).where((e) => e.and([e(e("s.cum", "-", e.ref("s.len")), "<", o.maxBytes), ...(o.maxChunks ? [e("s.rn", "<=", o.maxChunks)] : [])]))
       .orderBy("s.task_id").orderBy("s.seq", "desc"), { label: "build.loadLogTails" }),
     q.all(q.k.selectFrom("build_tasks").select(["id", "log_bytes"]).where(kx.inList(db, "id", tasks.map((t) => t.id), "bigint")), { label: "build.loadLogTails" }),
   ]));
-  const parts = new Map<number, string[]>();
-  for (const c of chunks) (parts.get(c.task_id) ?? parts.set(c.task_id, []).get(c.task_id)!).push(c.chunk);
+  const parts = new Map<number, string[]>(), newest = new Map<number, string>();
+  // Chunks come newest first per task.
+  for (const c of chunks) {
+    if (!newest.has(c.task_id)) newest.set(c.task_id, c.step);
+    (parts.get(c.task_id) ?? parts.set(c.task_id, []).get(c.task_id)!).push(c.chunk);
+  }
   const out = new Map<number, LogTail>();
   for (const s of sizes) {
     const joined = (parts.get(s.id) ?? []).reverse().join("");
     const size = Buffer.byteLength(joined);
     const text = size > o.maxBytes ? Buffer.from(joined).subarray(-o.maxBytes).toString("utf8") : joined;
-    out.set(s.id, { text, bytes: s.log_bytes, truncated: s.log_bytes > Buffer.byteLength(text) });
+    out.set(s.id, { text, bytes: s.log_bytes, truncated: s.log_bytes > Buffer.byteLength(text), step: newest.get(s.id) ?? null });
   }
   return out;
 }

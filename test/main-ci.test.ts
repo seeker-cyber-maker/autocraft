@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { classify, derive, prNumberOf, type HeadRow, type MainCheck } from "../src/mainci/classify.ts";
-import { mainCiRepos, pollMainCi, redMainHeads } from "../src/mainci/index.ts";
+import { mainCiRepos, pollMainCi, redMainHeads, settledMainHeads } from "../src/mainci/index.ts";
 import { loadTrip, loadTrips, tripStage } from "../src/data/control/index.ts";
 import type { Querier } from "../src/mirror.ts";
 import { saveMainHeads } from "../src/data/mirror/mainci.ts";
@@ -30,6 +30,17 @@ test("classify: gate failures are red, optional failures are not, pending is run
   assert.equal(classify([c("build", "success"), c("sonarcloud / Tests 1/4", "failure")], ["sonarcloud / *"]), "optional", "a prefix entry matches the workflow's jobs");
   assert.equal(classify([c("build", "success"), c("sonar-other", "failure")], ["sonarcloud / *"]), "red", "a name outside the prefix still counts");
   assert.equal(classify([c("build", "success"), c("sonar", "failure")], ["*"]), "red", "a bare * matches nothing");
+});
+
+test("classify: a run whose turn passed and whose gate legs were all skipped is superseded, not green", () => {
+  const legs = (state: MainCheck["state"]) => [c("ci / gate (ubuntu-24.04)", state), c("ci / gate (windows-2025)", state)];
+  assert.equal(classify([c("ci / main CI turn", "success"), ...legs("skipped")]), "superseded");
+  assert.equal(classify(legs("skipped")), "green", "no turn check: a run from before it existed keeps its result");
+  assert.equal(classify([c("ci / main CI turn", "success"), ...legs("success")]), "green", "the gate legs ran");
+  assert.equal(classify([c("ci / main CI turn", "success"), c("ci / gate (ubuntu-24.04)", "success"), c("ci / gate (windows-2025)", "pending")]), "running");
+  assert.equal(classify([c("ci / main CI turn", "success"), c("ci / gate (ubuntu-24.04)", "failure"), c("ci / gate (windows-2025)", "skipped")]), "red");
+  assert.equal(classify([c("ci / main CI turn", "success"), ...legs("skipped")], [], ["AutoCraft CI"]), "running", "an expected check that has not reported keeps the head running");
+  assert.equal(classify([c("ci / main CI turn", "success"), ...legs("skipped"), c("lint", "failure")]), "superseded", "a failed non-gate check does not show on a run that tested nothing");
 });
 
 test("prNumberOf reads merge commits and squash titles", () => {
@@ -58,6 +69,15 @@ test("derive: a green head ends the red run; with no green head the oldest red h
   assert.equal(never.culprit?.sha, "a");
   assert.equal(never.lastGreenSha, null);
   assert.equal(derive([]), null);
+});
+
+test("derive: a superseded head tested nothing: it neither ends nor starts a red streak and is never the last green head", () => {
+  const red = derive([row("a", "green", "2026-01-01"), row("b", "red", "2026-01-02"), row("c", "superseded", "2026-01-03")])!;
+  assert.deepEqual([red.state, red.settled.sha, red.culprit?.sha, red.lastGreenSha], ["red", "b", "b", "a"]);
+  const after = derive([row("a", "green", "2026-01-01"), row("b", "superseded", "2026-01-02")])!;
+  assert.deepEqual([after.state, after.lastGreenSha], ["superseded", "a"]);
+  const fixed = derive([row("a", "red", "2026-01-01"), row("b", "superseded", "2026-01-02"), row("c", "green", "2026-01-03")])!;
+  assert.deepEqual([fixed.state, fixed.culprit, fixed.lastGreenSha], ["green", null, "c"]);
 });
 
 test("a red branch stays red while a head's checks run, also a rerun of the red head, comparing with its red head, until a head goes green", async () => {
@@ -98,6 +118,24 @@ test("a red branch stays red while a head's checks run, also a rerun of the red 
   await poll("f", 70, "green", 70);
   assert.equal(await held(ms(75)), false);
   assert.equal((await row(ms(75))).culprit, null);
+});
+
+test("a superseded head after a red one keeps the branch red at the red head and is not a settled head", async () => {
+  mkdirSync(SCRATCH, { recursive: true });
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));
+  const at = (min: number) => new Date(Date.parse("2026-01-01T00:00:00Z") + min * 60_000).toISOString();
+  const ms = (min: number) => Date.parse(at(min));
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 1 }));
+  const poll = async (sha: string, min: number, state: string, failing: string[] = []) => await saveMainHeads(db, [{
+    repo: "app", sha, branch: "main", state, failing: JSON.stringify(failing.map((name) => ({ name, url: null }))), checks: "[]", committed_at: at(min), headline: `Change ${sha}`,
+  }], at(min));
+  await poll("a", 0, "green");
+  await poll("b", 10, "red", ["ci / gate (ubuntu-24.04)"]);
+  await poll("c", 20, "superseded");
+  assert.equal((await redMainHeads(db, ms(25))).get("app")?.sha, "b");
+  const r = (await mainCiRepos(db, [], ms(25)))[0]!;
+  assert.deepEqual([r.state, r.headState, r.headSha, r.culprit?.sha, r.lastGreenSha], ["red", "superseded", "c", "b", "a"]);
+  assert.equal((await settledMainHeads(db, ms(25))).has("app"), false);
 });
 
 test("a red main after AutoCraft's merge trips no merge breaker, and the cut-over retires the old core's push and merge breakers", async () => {

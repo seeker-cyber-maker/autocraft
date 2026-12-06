@@ -3,7 +3,7 @@
 // see the repo's security pseudo repo (operators, and maintainers who can see the repo). Operators and maintainers with write on
 // the repo also read errors, sessions' prompts, replies and outcomes, call arguments, outputs and screenshots (the rule for job
 // logs and model outputs). Everything a pod or a model wrote is text, never HTML; images are served with a sandbox policy.
-import type { WorkspaceCall, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../../web/src/api/types.ts";
+import type { AgentBuildQueue, WorkspaceCall, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../../web/src/api/types.ts";
 import { OWN_CALLS } from "../../build/workspace-tools.ts";
 import { warmOf } from "../../build/workspace-layout.ts";
 import { isSecurityWorkspace, loadCallImage, loadCallOutput, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces } from "../../data/build/index.ts";
@@ -13,6 +13,7 @@ import { securityRepo } from "../../security/rules.ts";
 import type { Db } from "../../db/index.ts";
 import { audit } from "../audit.ts";
 import { agentOf } from "../../build/agent-workspaces.ts";
+import { agentBuildQueue } from "../../build/agent-build-slots.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
@@ -73,6 +74,15 @@ async function summaries(db: Db, req: Req, rows: Row[]): Promise<WorkspaceSummar
       costUsd: canSee && costs.length ? costs.reduce((a, b) => a + b, 0) : null, canSee,
     };
   });
+}
+
+/**
+ * The agent build share (src/build/agent-build-slots.ts): who has agent workspaces and builds, the slots in use of the total and
+ * the line. Operators and maintainers only; other users' workspace ids only for operators, as in workspace_queue.
+ */
+export async function agentBuilds(db: Db, req: Req): Promise<AgentBuildQueue> {
+  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers see the agent build share");
+  return await agentBuildQueue(db, { login: req.user.login, operator: req.user.role === "operator" });
 }
 
 /** Newest first, keyset-paged by id; `state=live` (default) leaves out ended and failed ones. */

@@ -10,7 +10,7 @@ import { callSite, siteError, withoutInsertId } from "./handle.ts";
 import type { BatchResult, DB, DbRole, Row } from "./index.ts";
 import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, type ParsedParams } from "./params.ts";
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
-import { fenceSql } from "./fence.ts";
+import { fenceSql, jobFenceSessionSql } from "./fence.ts";
 import { CHANNEL, listensViaParent, parentListener } from "./ipc-listener.ts";
 import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSessionLockSql, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
 import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
@@ -23,11 +23,13 @@ import { rootSection } from "../loop-sections.ts";
  * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
  * processes, which listen through the runner (src/db/ipc-listener.ts). Jobs run in the runner's worker pool (src/runner/pool.ts)
  * hold no connection of their own: W workers x 8 pool, plus up to EXCLUSIVE_AT_ONCE lock connections each, within the runner's
- * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1. The
- * dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
+ * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1.
+ * A job worker (`jobworker`, src/jobworker/main.ts) runs its jobs in its own process: 8 pool, its one listening connection and up
+ * to EXCLUSIVE_AT_ONCE lock connections, so the connections grow with the workers, not with the jobs they run.
+ * The dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
  */
-export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };
-/** Db.exclusive lock connections a worker process holds at once (each lock takes a connection of its own): later ones wait their turn. */
+export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, jobworker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };
+/** Db.exclusive lock connections a worker or job worker process holds at once (each lock takes a connection of its own): later ones wait their turn. */
 export const EXCLUSIVE_AT_ONCE = 2;
 
 /** Up to `n` holders at once: `take` waits up to `ms` for a turn and returns what gives it back (once). */
@@ -542,9 +544,9 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // Locks are taken in one order: domains, gate, writer, named, fence, streams. A write takes the writer lock exclusive unless
-  // it names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only
-  // in a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
+  // Locks are taken in one order: domains, gate, writer, named, role fence, job fence, streams. A write takes the writer lock exclusive unless
+  // it names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one also
+  // in a fenced process or a leased job, where it takes ROWS_GATE for the fence locks). A write with domains (WriteOptions.locks) whose
   // classes are all enabled (`tx.shared`) takes it shared: first its domains' locks, in their one order (src/db/domains.ts),
   // so its wait for a domain holds no writer lock and keeps no exclusive writer waiting, nor the shared requests queued
   // behind one; then the gate, the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock
@@ -555,9 +557,12 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   // mode whose classes are all enabled (`tx.noWriter`) takes its domains' locks, then the gate ROW EXCLUSIVE, and no writer
   // lock. A write under the writer lock takes the gate SHARE (shared) or EXCLUSIVE (exclusive) before it. It is
   // all one round trip, whose statements the server runs in this order. A fenced process (src/db/fence.ts) checks its epoch
-  // under its fence lock.
+  // under its fence lock, and a leased job its job's lease under the job's fence lock; a serializable write in a leased job
+  // takes that lock before its BEGIN, after its first domains (sessionFirst), so the claim of the job, which takes it
+  // exclusive after the role fence, can meet it in a cycle only while the processes disagree on `pg_write_mode`, where
+  // Postgres ends one of them as a deadlock.
   const beginWrite = (tx: Tx | undefined, gate: boolean) => {
-    const fence = fenceSql();
+    const fence = fenceSql({ serializable: !!tx?.serializable });
     const head = (level: string): string => `BEGIN ISOLATION LEVEL ${level}; SET LOCAL lock_timeout = ${lockTimeout(tx)}`;
     const sql = (ls: ReturnType<typeof domainLocks>) => domainLockSql(ls).map((l) => `; ${l}`).join("");
     const streamsOf = (locks: ReturnType<typeof domainLocks>) => sql(locks.filter((l) => l.cls === "stream"));
@@ -642,7 +647,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   /**
    * Every statement on `conn` passes here. Outside a transaction, a write runs as a transaction of its own under the writer
    * lock, so it waits for an open write transaction as on SQLite, where a count-then-write inside db.write would otherwise
-   * race with it. Reads outside a transaction take no lock, nor do the writes of a rowWrites handle in a process without a fence.
+   * race with it. Reads outside a transaction take no lock, nor do the writes of a rowWrites handle in a process without a fence outside a leased job (inside one, a lone write takes its locks and checks the fence).
    */
   const lockWrites = (conn: K.DatabaseConnection): void => {
     const run = conn.executeQuery.bind(conn);
@@ -670,14 +675,17 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       for (let attempt = 1; ; attempt++) {
         let committing = false;
         try {
-          await run(raw(beginWrite(lone, gate)));
+          // A serializable lone write in a leased job takes the job's fence lock before its BEGIN (sessionFirst).
+          await run(raw(sessionFirst(lone) + beginWrite(lone, gate)));
           const r = await run<R>(q);
           committing = true;
-          await run(raw("COMMIT"));
+          await run(raw(holding.has(lone) ? `COMMIT; ${UNLOCK}` : "COMMIT"));
+          holding.delete(lone);
           return r;
         } catch (e) {
           markBroken(e);
           await run(raw("ROLLBACK")).catch(() => undefined);
+          await unlockSession(conn, lone);
           if (lone.serializable && isConflict(e) && !fromBrokenConnection(e)) {
             if (attempt >= SERIAL_TRIES) {
               noteSerialFailure();
@@ -699,16 +707,18 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const holding = new WeakSet<Tx>();
   /**
    * A serializable write's domains to take first (src/db/write-mode.ts, joins): those of enabled classes it declares, joined
-   * on an earlier try or its site joined before. Marks them held on `tx`, and returns the text that takes them as session
-   * locks in their one order, each in the implicit transaction the COMMIT ends, so the write's snapshot comes after the wait.
+   * on an earlier try or its site joined before; inside a leased job, then the job's fence lock (src/db/fence.ts). Marks them
+   * held on `tx`, and returns the text that takes them as session locks in this order, each in the implicit transaction the
+   * COMMIT ends, so the write's snapshot comes after the wait.
    */
   const sessionFirst = (tx: Tx | undefined): string => {
     if (!tx?.serializable) return "";
     const first = domainLocks([...(tx.locks ?? []), ...(tx.preLocks?.() ?? [])]).filter((l) => l.cls !== "stream" && tx.lockedClasses?.has(l.cls));
-    if (!first.length) return "";
-    tx.sessionLocks = first.map((l) => l.key);
+    const job = jobFenceSessionSql();
+    if (!first.length && !job) return "";
+    if (first.length) tx.sessionLocks = first.map((l) => l.key);
     holding.add(tx);
-    return `SELECT set_config('lock_timeout', '${lockTimeout(tx)}', true); ${domainSessionLockSql(first).join("; ")}; COMMIT; `;
+    return `SELECT set_config('lock_timeout', '${lockTimeout(tx)}', true); ${[...domainSessionLockSql(first), ...(job ? [job] : [])].join("; ")}; COMMIT; `;
   };
   /**
    * Releases a connection's session locks; a pooled connection holds none but a transaction's (Tx.sessionLocks). Past the
@@ -835,10 +845,10 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
-      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE). A worker process runs many
-      // jobs, so its lock connections are capped (EXCLUSIVE_AT_ONCE); the wait for a turn counts toward `waitMs`.
+      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE). A worker or job worker process runs
+      // many jobs, so its lock connections are capped (EXCLUSIVE_AT_ONCE); the wait for a turn counts toward `waitMs`.
       const t0 = Date.now();
-      const turn = opts.role === "worker" ? await lockTurns.take(waitMs) : () => {};
+      const turn = opts.role === "worker" || opts.role === "jobworker" ? await lockTurns.take(waitMs) : () => {};
       const wait = Math.max(1, Math.floor(waitMs - (Date.now() - t0)));
       const c = new pg.Client({ connectionString: pgConnectionString(url), application_name: "autocraft-lock", keepAlive: true, keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS, connectionTimeoutMillis: 10_000, query_timeout: wait + 5_000 });
       let held = false;

@@ -12,8 +12,9 @@ import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
-import { guardCoreEffect, guardCoreFiling, guardCoreRuns } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, liveOf, type Live } from "../github/guard.ts";
+import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
@@ -44,6 +45,8 @@ export const ACTOR = "core";
 
 export type WriterDeps = {
   exec: Exec; querier: () => Querier; discord: () => ThreadRest | null;
+  /** The live read of a PR's state and head (src/github/guard.ts liveOf), for a write that holds only at one head. */
+  live?: (db: Db) => Live;
   /** The Discord keys a reply's thread follow is sealed with; null when this process has no key file. */
   discordKeys: () => DiscordKeys | null;
   /** The channel of `notify` effects; null when this instance has no Discord bot. */
@@ -282,7 +285,48 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
   return { unassigned: await releaseItem(w, g.item, q, repo, number, info, me, { effect: row.id }) };
 }
 
-/** Every writer the core sends through. `request-merge` never reaches a writer (the effects step runs the merge pass instead). */
+/**
+ * Dismisses a writer's changes-requested review a review takeover proved made (src/item/reduce.ts takeoverEnds). The reviews are read
+ * live first (the reading is stored for the planner): a review that no longer requests changes, or a PR that moved off the proven
+ * head or closed, is skipped, since the dismissal holds only for the code the proof read. Then under the core's grant at that head,
+ * as the app; the message mentions the reviewer.
+ */
+async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row: EffectRow): Promise<unknown> {
+  const { repo, number } = e.item;
+  const q = d.querier();
+  const read = await readGate(db, q, repo, number, (line) => console.log(line), new Date().toISOString());
+  if ("failures" in read) throw new InfraError("github", `${itemId(e.item)}: its reviews could not be read before the dismissal`);
+  const r = read.reviews.find((x) => x.id === e.reviewId);
+  if (!r || r.state !== "CHANGES_REQUESTED") return { skipped: `the review of ${e.reviewer} no longer requests changes` };
+  const live = (d.live ?? ((x: Db) => liveOf(x, q)))(db);
+  const now = await live(repo, number);
+  if (!now || now.state !== "OPEN" || now.head !== e.head) return { skipped: now ? `the pull request is ${now.state === "OPEN" ? `at ${now.head.slice(0, 7)}, not ${e.head.slice(0, 7)}` : now.state.toLowerCase()}` : "GitHub returned no such pull request" };
+  const g = await guardCoreDismiss(db, e.item, e.head, live, e.as);
+  if ("refused" in g) throw new Error(g.refused);
+  const out = await ghDismissReview({ db, login: ACTOR }, g, q, live, { repo, number, reviewId: e.reviewId, head: e.head, message: e.body }, { by: "model", kind: "review dismissal", model: null }, { effect: row.id });
+  if ("refused" in out) return { skipped: out.refused };
+  return { dismissed: e.reviewId, reviewer: e.reviewer, state: out.state };
+}
+
+/**
+ * Edits the title and description of one of AutoCraft's own PRs as a fix's description-only parts asked (src/item/reduce.ts
+ * describeEnds), under the core's grant for the item. The write reads the PR live: a PR whose author is not AutoCraft's, or one
+ * where no edit's text is in the body, is skipped; an edit whose text is gone is left out (named in the result) and the rest is made;
+ * an edit made already sends nothing.
+ */
+async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row: EffectRow): Promise<unknown> {
+  const g = await grants(db, e);
+  const out = await ghEditOwnPr({ db, login: ACTOR }, g.item, d.exec, { repo: e.item.repo, number: e.item.number, ...(e.title && { title: e.title }), edits: e.edits }, { effect: row.id, parts: e.parts });
+  if ("refused" in out) return { skipped: out.refused };
+  if ("unchanged" in out) return { unchanged: out.unchanged };
+  if (out.code !== 0) throw failed(`${itemId(e.item)}: the pull request's description was not edited`, out);
+  return { edited: e.parts, ...(out.left && { skipped: out.left }) };
+}
+
+/**
+ * Every writer the core sends through. `request-merge` and `leave-merge` never reach a writer (the effects step runs the merge pass
+ * instead).
+ */
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
   let rest: RestClient | undefined;
@@ -294,6 +338,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     return file ? (rest ??= new RestClient({ token: readTokenFile(file) })) : null;
   };
   const d: WriterDeps = {
+    ...(deps?.live && { live: deps.live }),
     exec: deps?.exec ?? realExec,
     querier: deps?.querier ?? (() => (client ??= new Client(1000))),
     discord: deps?.discord ?? bot,
@@ -315,7 +360,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     comment: (db, e, row) => comment(db, d, e, e.body, noteOf(e), "core-comment", row),
     "comment-edit": (db, e, row) => editComment(db, d, e, row),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
-    "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),
+    "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec: d.exec, ...(batch && { batch }) }),
     reply: (db, e, row) => reply(db, d, e, row),
     "approve-runs": (db, e, row) => approveRuns(db, d, e, row),
     "rerun-failed": (db, e, row) => rerunFailed(db, d, e, row),
@@ -327,6 +372,8 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     "ask-author": (db, e, row) => askAuthor(db, d, e, row),
     notify: (db, e) => notify(db, d, e),
     assignment: (db, e, row) => assignment(db, d, e, row),
+    "dismiss-review": (db, e, row) => dismissReview(db, d, e, row),
+    "pr-description": (db, e, row) => prDescription(db, d, e, row),
     ...redMainWriters(),
     ...carryWriters(),
   };

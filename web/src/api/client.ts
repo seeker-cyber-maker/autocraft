@@ -2,8 +2,8 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse } from "./v2";
-import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
+import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -119,6 +119,8 @@ export interface Api {
     statsCost(days: number): Promise<CostResponse>;
     /** Model calls per step per hour (24h) or day (7d). */
     statsRates(window: "24h" | "7d"): Promise<RatesResponse>;
+    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, merge trains, queues and service. */
+    overview(): Promise<OverviewResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;
   };
@@ -195,6 +197,8 @@ export interface Api {
     setRole(login: string, role: Role): Promise<AccessOverview>;
     revokeSession(id: number): Promise<AccessOverview>;
     revokeToken(id: number): Promise<AccessOverview>;
+    /** Sets an operator's limits for one login's agents; null clears one (the instance setting applies), a field left out stays. */
+    setLimits(login: string, limits: { workspaces?: number | null; builds?: number | null }): Promise<AccessOverview>;
     audit(filter: AuditFilter): Promise<AuditPage>;
   };
   /** Operator only. */
@@ -302,6 +306,8 @@ export interface Api {
     output(id: number, call: number): Promise<WorkspaceCallOutput>;
     /** Where the first image of a call is served. */
     imageUrl(id: number, call: number): string;
+    /** The agent build share: who has agent workspaces and builds, the slots in use and the line. Operators and maintainers only. */
+    agentBuilds(): Promise<AgentBuildQueue>;
   };
   /** Every registered model prompt, with the server's commit. */
   prompts(): Promise<PromptsReport>;

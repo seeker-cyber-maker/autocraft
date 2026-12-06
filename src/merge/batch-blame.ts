@@ -20,7 +20,7 @@ export const MAX_SUSPECTS = 3;
  */
 export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha: string }, members: readonly { number: number; head_oid: string }[], locations: readonly Location[]): Promise<Map<number, string>> {
   const out = new Map<number, string>();
-  if (members.length < 2 || !locations.length) return out;
+  if (!members.length || !locations.length) return out;
   const commits = new Map<number, Set<string>>();
   const files = new Map<number, Set<string>>();
   for (const m of members) {

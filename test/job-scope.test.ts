@@ -19,6 +19,7 @@ const { currentJobId, setCallContext } = await import("../src/agents/call.ts");
 const { leaseSkips, skipItem } = await import("../src/runner/leases.ts");
 const { enqueue, getJob, requestCancel } = await import("../src/runner/jobs.ts");
 const { Runner } = await import("../src/runner/runner.ts");
+const { WorkerPool } = await import("../src/runner/pool.ts");
 const { saveSettings } = await import("../src/data/control/index.ts");
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -89,7 +90,7 @@ describe("worker pool", () => {
   });
 
   test("a cancel stops one pooled job; one that ignores its stop gets its worker restarted and the other job resumes", async () => {
-    db = await connectDb(dbFile);
+    db ??= await connectDb(dbFile);
     await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }).onConflict((oc) => oc.doNothing()));
     await putRepos(db, { name: "app" });
     await saveSettings(db, [{ key: "runner_pool_steps", value: "all" }], "test");
@@ -109,17 +110,26 @@ describe("worker pool", () => {
     assert.equal(pidOf(sibling), first);
 
     const spin = (await enqueue(db, "test-spin", {}, "boss")).id;
-    await until(async () => (await job(spin)).state === "running");
+    await until(async () => (await job(spin)).progress === "blocking");
     assert.equal(pidOf(spin), first);
-    // Blocking now: it never reads the stop.
-    await sleep(1000);
     await requestCancel(db, spin, "boss");
     await until(async () => (await job(spin)).state === "cancelled");
     assert.ok(lines.some((l) => /worker 0 .* restarts: job \d+ did not stop/.test(l)), lines.join("\n"));
     // The sibling resumed after the restart, under its id, in a new worker.
-    await until(async () => (await job(sibling)).state === "running" && await resumes(sibling) >= 1 && pidOf(sibling) !== undefined);
+    await until(async () => (await job(sibling)).state === "running" && await resumes(sibling) >= 1 && pidOf(sibling) !== undefined && pidOf(sibling) !== first);
     assert.notEqual(pidOf(sibling), first);
     await requestCancel(db, sibling, "boss");
     await until(async () => (await job(sibling)).state === "cancelled");
+  });
+
+  test("a pooled job stopped while its worker still starts ends at once", async () => {
+    db ??= await connectDb(dbFile);
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    const pool = new WorkerPool({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, forward: false, log: () => {}, size: 1 });
+    const ends: unknown[] = [];
+    assert.ok(pool.start(1000, join(dir, "logs", "job-1000.log"), 0, (e) => ends.push(e))?.pid);
+    pool.stop(1000);
+    assert.deepEqual(ends, [{ code: 143, signal: null, spawnError: null, graceful: false }], "it ends as a stopped job, before its worker is ready");
+    await pool.close();
   });
 });

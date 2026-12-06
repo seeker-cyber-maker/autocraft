@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { testDatabase } from "../test-db.ts";
 import { coreSimDeps } from "../core-sim.ts";
 import { runScenario } from "./run.ts";
-import { sim, simWorld, SIM_APP, SIM_MENTION, type Sim } from "./world.ts";
+import { sim, simWorld, SIM_APP, SIM_CHECK, SIM_MENTION, type Sim } from "./world.ts";
 import { runTrainPass, type TrainMerge, type TrainPassRunner } from "./merge-real.ts";
 import type { Db } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
@@ -24,6 +24,8 @@ import { loadCars, loadTrain, openBurst, recordEjections, releaseEjection, updat
 import { saveSettings, SETTINGS } from "../../src/data/control/index.ts";
 import { computeChecks } from "../../src/health-checks.ts";
 import { PUBLISH_FAILED_NOTE, UNREPORTED_NOTE } from "../../src/merge/train/pass.ts";
+import { carLines } from "../../src/merge/queue-view.ts";
+import { queueText } from "../../src/merge/cli.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const MIN = 60_000;
@@ -175,4 +177,106 @@ test("a car held by a required check that never reports shows as a health warnin
   assert.equal(w?.state, "warn");
   assert.match(w!.text, new RegExp(`${REPO}.*"ci / build"`));
   await t.close();
+});
+
+test("a PR that fails in every car costs the clean PRs at most one rebuild, then rides alone and lands alone once fixed", async () => {
+  const t = await testDatabase("", "sqlite");
+  const db = await t.open({ app: true });
+  const w = simWorld(db, START);
+  /** What `merge queue` and the car lines said about cars that ride alone, after each pass. */
+  const said: { car: number; members: number[]; alone: string }[] = [];
+  const text: string[] = [];
+  const pass: TrainPassRunner = async (p) => {
+    const r = await runTrainPass(p);
+    const train = await loadTrain(p.db, p.repo);
+    for (const c of await carLines(p.db, train, p.deps.now())) if (c.alone) said.push({ car: c.id, members: c.members, alone: c.alone });
+    if (train.cars.some((c) => c.alone)) text.push(await queueText(p.db, p.repo, p.deps.now()));
+    return r;
+  };
+  const real = (await coreSimDeps(w, { train: true, trainPass: pass })) as TrainMerge;
+  const prs: ItemKey[] = [];
+  await runScenario(w, {
+    name: "risky alone", repos: [REPO], maintainers: ["mira"], settleMs: 6 * 60 * MIN,
+    steps: [
+      { atMs: 0, act: async (x) => {
+        await x.runners.connect("mira", { slots: 4 });
+        for (let i = 0; i < 5; i++) prs.push(await x.github.openPr({ repo: REPO, author: "contributor" }));
+        // The first PR fails merged with the default branch, so in every car, until its CI fix; its own head still passes alone.
+        sim(x).github.failsWithMain(prs[0]!, [{ id: "test app::with_main", check: SIM_CHECK }]);
+        // The car's triage runs on its last PR and finds no cause there: the culprit read decides, as for a car with no triage.
+        for (const k of prs.slice(1)) sim(x).runners.script(k, "ci-fix", Array.from({ length: 6 }, () => ({ outcome: "nothing-to-do" as const, summary: "Nothing to change in this PR.", notThePrs: true })));
+        await sim(x).github.mainMoves(REPO);
+      } },
+      { atMs: MIN, act: async (x) => { for (const k of prs) await x.github.comment(k, "mira", `${SIM_MENTION} merge`); } },
+    ],
+  });
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batch_prs as bp").innerJoin("merge_batches as b", "b.id", "bp.batch_id")
+    .select(["bp.number", "bp.head_oid", "b.id", "b.state", "b.alone"]).where("b.repo", "=", REPO).orderBy("b.id"));
+  const members = new Map<number, number>();
+  for (const r of rows) members.set(Number(r.id), (members.get(Number(r.id)) ?? 0) + 1);
+  const carsOf = (n: number) => rows.filter((r) => Number(r.number) === n);
+  await t.close();
+
+  assert.deepEqual([...real.unknown.keys()].filter((k) => k.startsWith("git")), [], "every git command of the pass has an answer");
+  const [bad, ...clean] = prs.map((k) => k.number) as [number, ...number[]];
+  for (const k of prs) assert.equal(w.state.items.get(`${REPO}#${k.number}`)!.state, "merged", `#${k.number} landed`);
+  for (const n of clean) assert.ok(carsOf(n).length <= 2, `#${n} was built once and rebuilt at most once (${carsOf(n).length} cars)`);
+  const badCars = carsOf(bad);
+  const firstHead = badCars[0]!.head_oid;
+  const later = badCars.filter((r) => r.head_oid !== firstHead);
+  assert.ok(later.length > 0, "the bad PR came back at a fixing head");
+  for (const r of later) {
+    assert.equal(members.get(Number(r.id)), 1, `car ${r.id} of the fixed head holds the bad PR alone`);
+    assert.match(r.alone ?? "", /failed in car/, "the car names why it rides alone");
+  }
+  assert.equal(later.at(-1)!.state, "merged", "the bad PR landed alone once fixed");
+  assert.ok(said.some((c) => c.members.length === 1 && c.members[0] === bad && /failed in car/.test(c.alone)), "the car lines name the reason");
+  assert.ok(text.some((x) => x.includes("rides alone: ") && /failed in car/.test(x)), "`merge queue` names the reason");
+});
+
+test("a red car of two in a slow triage moves to the top: the PRs above it land before the triage ends, and the culprit is ejected", async () => {
+  const t = await testDatabase("", "sqlite");
+  const db = await t.open({ app: true });
+  const w = simWorld(db, START);
+  const real = (await coreSimDeps(w, { train: true, trainPass: runTrainPass })) as TrainMerge;
+  const prs: ItemKey[] = [];
+  await runScenario(w, {
+    name: "moved red car", repos: [REPO], maintainers: ["mira"], settleMs: 6 * 60 * MIN,
+    steps: [
+      { atMs: 0, act: async (x) => {
+        const s = sim(x);
+        await x.runners.connect("mira", { slots: 4 });
+        for (let i = 0; i < 4; i++) prs.push(await x.github.openPr({ repo: REPO, author: "contributor" }));
+        // #1 and #2 fail only together, and nothing in the log names either; their car's triage, on #2, outlasts its wait.
+        s.github.pair(prs[0]!, prs[1]!, "semantic");
+        x.runners.script(prs[1]!, "ci-fix", [{ minutes: 90 }]);
+        // A default branch the PRs are behind: none lands alone on its own CI.
+        await s.github.mainMoves(REPO);
+      } },
+      { atMs: MIN, act: async (x) => { for (const k of prs.slice(0, 2)) await x.github.comment(k, "mira", `${SIM_MENTION} merge`); } },
+      // Approved once the car of #1 and #2 runs: they go into a car above it.
+      { atMs: 13 * MIN, act: async (x) => { for (const k of prs.slice(2)) await x.github.comment(k, "mira", `${SIM_MENTION} merge`); } },
+    ],
+  });
+  const q = w.state.q;
+  const merges = await q.all(q.k.selectFrom("main.merges").select(["number", "head_oid", "at"]).where("repo", "=", REPO).where("outcome", "=", "merged").orderBy("at"));
+  const landedAt = (k: ItemKey): string | undefined => merges.find((m) => m.number === k.number)?.at;
+  const triage = await q.get(q.k.selectFrom("main.tasks").select(["id", "ended_at"]).where("repo", "=", REPO).where("number", "=", prs[1]!.number).where("kind", "=", "ci-fix").orderBy("id"));
+  const moved = await q.all(q.k.selectFrom("merge_batches").select(["id", "parent_id"]).where("repo", "=", REPO).where("moved", "=", 1));
+  const ejections = await q.all(q.k.selectFrom("merge_ejections").select(["number", "head", "batch_id"]).where("repo", "=", REPO));
+  await t.close();
+
+  assert.deepEqual([...real.unknown.keys()], []);
+  assert.deepEqual(w.state.trainFindings, []);
+  assert.equal(moved.length, 1, "the red car moved to the top once");
+  assert.ok(triage?.ended_at, "the triage ended");
+  for (const k of prs.slice(2)) {
+    const at = landedAt(k);
+    assert.ok(at && at < triage.ended_at!, `#${k.number} landed at ${at}, before the triage ended at ${triage.ended_at}`);
+  }
+  const out = ejections.find((e) => e.number === prs[1]!.number && e.batch_id === moved[0]!.id);
+  assert.ok(out, "the culprit is ejected from the moved car");
+  assert.ok(!merges.some((m) => m.number === prs[1]!.number && m.head_oid === out.head), "the culprit never lands at the head it was ejected at");
+  assert.ok(landedAt(prs[0]!), "its partner lands");
 });

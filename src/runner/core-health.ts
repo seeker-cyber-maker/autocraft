@@ -11,16 +11,18 @@ import { freshConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { ownFaultAfter } from "../data/task/index.ts";
 import type { InfraLayer } from "../task/contract.ts";
 
-/** What a layer's health check found when it last ran. */
-export type LayerSeen = { healthy: boolean; at: string };
+/** What a layer's health check found when it last ran, and `since` when it last changed (absent: never since the first check). */
+export type LayerSeen = { healthy: boolean; at: string; since?: string };
 /**
  * `releasedAt`: when faults were last released; only faults that ended after it hold `harness`. `releasedFor`: the code
  * versions (codeVersion) that released them, newest last, so a version released once never releases again, also when two
  * versions run side by side during a rollout or a rollback returns to an older one.
  */
-export type CoreHealth = { releasedAt?: string; releasedFor: string[]; layers: Partial<Record<InfraLayer, LayerSeen>> };
+export type CoreHealth = { releasedAt?: string; releasedFor: string[]; layers: Partial<Record<InfraLayer, LayerSeen>>; /** Each new code version's first run, oldest first: the deploys the self-evaluation's grooming reads. */ releases: Release[] };
+/** When code `version` first ran. */
+export type Release = { version: string; at: string };
 
-/** Released versions kept. */
+/** Released versions (and their release times) kept. */
 const VERSIONS_KEPT = 50;
 
 export async function loadCoreHealth(db: Db): Promise<CoreHealth> {
@@ -31,10 +33,20 @@ export async function loadCoreHealth(db: Db): Promise<CoreHealth> {
       ...(typeof v.releasedAt === "string" && { releasedAt: v.releasedAt }),
       releasedFor: Array.isArray(v.releasedFor) ? v.releasedFor.filter((x): x is string => typeof x === "string") : typeof v.releasedFor === "string" ? [v.releasedFor] : [],
       layers: v.layers && typeof v.layers === "object" ? v.layers : {},
+      releases: releasesOf((v as { releases?: unknown }).releases),
     };
   } catch {
-    return { releasedFor: [], layers: {} };
+    return { releasedFor: [], layers: {}, releases: [] };
   }
+}
+
+const releasesOf = (v: unknown): Release[] => (Array.isArray(v)
+  ? v.flatMap((r) => (r && typeof r === "object" && typeof r.version === "string" && typeof r.at === "string" && Number.isFinite(Date.parse(r.at)) ? [{ version: r.version as string, at: r.at as string }] : []))
+  : []);
+
+/** The recorded deploys (each new code version's first run), oldest first. */
+export async function loadReleases(db: Db): Promise<Release[]> {
+  return (await loadCoreHealth(db)).releases.slice().sort((a, b) => a.at.localeCompare(b.at));
 }
 
 /** Reads, changes and writes the row in one write transaction; `next` null writes nothing. */
@@ -57,7 +69,10 @@ export async function harnessHealthy(db: Db): Promise<boolean> {
  * the same deploy, a restart of the same code, the old version still running beside the new one, or a rollback).
  */
 export async function releaseFaults(db: Db, version: string, at: string): Promise<boolean> {
-  return await change(db, (h) => (h.releasedFor.includes(version) ? { next: null, out: false } : { next: { ...h, releasedAt: at, releasedFor: [...h.releasedFor, version].slice(-VERSIONS_KEPT) }, out: true }));
+  return await change(db, (h) => (h.releasedFor.includes(version) ? { next: null, out: false } : {
+    next: { ...h, releasedAt: at, releasedFor: [...h.releasedFor, version].slice(-VERSIONS_KEPT), releases: [...h.releases, { version, at }].slice(-VERSIONS_KEPT) },
+    out: true,
+  }));
 }
 
 /** Whether code `version` released AutoCraft's own faults before. */
@@ -80,8 +95,11 @@ export async function storeLayerHealth(db: Db, found: ReadonlyMap<InfraLayer, bo
     const layers = { ...h.layers };
     const flips: { layer: InfraLayer; healthy: boolean }[] = [];
     for (const [layer, healthy] of found) {
-      if ((layers[layer]?.healthy ?? true) !== healthy) flips.push({ layer, healthy });
-      layers[layer] = { healthy, at };
+      const prev = layers[layer];
+      const flipped = (prev?.healthy ?? true) !== healthy;
+      if (flipped) flips.push({ layer, healthy });
+      const since = flipped ? at : prev?.since;
+      layers[layer] = { healthy, at, ...(since !== undefined && { since }) };
     }
     return { next: { ...h, layers }, out: flips };
   });

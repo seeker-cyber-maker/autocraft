@@ -15,7 +15,7 @@ import { saveUserSettings } from "../src/data/runners/user-settings.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { CI_READ_MS } from "../src/runner/core-schedule.ts";
-import { ciReadIsDue, readPlan } from "../src/item/ci-poll.ts";
+import { CI_READ_PER_REPO, ciReadDue, ciReadIsDue, readCi, readPlan } from "../src/item/ci-poll.ts";
 import { CHECKS_PER_QUERY } from "../src/github/pr-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { createEnv } from "../src/build/envs.ts";
@@ -110,6 +110,76 @@ test("a queued PR whose rollup is PENDING only for AutoCraft's own merge check i
   assert.equal(ciReadIsDue(row, later), true, "without our check, PENDING against green is a change");
   assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "failure" }, later), true, "a stored failure would roll up as FAILURE");
   assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "pending" }, later), true, "stored pending checks may have gone green behind our check");
+});
+
+/** PRs of "app" the CI read may pick: `unread` ones have no stored checks, the others have a reading old enough to be due. */
+async function dueItems(w: Awaited<ReturnType<typeof world>>, prs: { n: number; unread?: boolean; approved?: boolean }[]): Promise<void> {
+  const now = new Date().toISOString();
+  await w.repo();
+  for (const { n, unread, approved } of prs) {
+    await w.pr(n);
+    if (unread) await w.db.prepare("DELETE FROM pr_checks WHERE repo = 'app' AND number = ?").run(n);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, started_by, started_at, started_via, accepted_head, seen_head, wait_kind, wait_ref, wait_since, wait_detail, updated_at)
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, ?, ?, ?, ?, ?, 'ci', ?, ?, ?, ?)`)
+      .run(n, approved ? "maint" : null, approved ? now : null, approved ? "github" : null, approved ? "maint" : null, approved ? now : null, approved ? "github" : null, `sha${n}`, `sha${n}`, `head:sha${n}`, now, JSON.stringify({ head: `sha${n}`, running: 0, total: 0 }), now);
+  }
+}
+
+test("with more PRs due than the per-repo cap, heads never read come before re-reads, and the items AutoCraft works on come first in each", async () => {
+  const w = await world();
+  const range = (from: number, n: number) => Array.from({ length: n }, (_, i) => from + i);
+  await dueItems(w, [
+    // Re-reads of approved PRs waiting on CI, more than the cap: they are due again every period.
+    ...range(101, CI_READ_PER_REPO + 10).map((n) => ({ n, approved: true })),
+    // Heads never read: plain PRs, and one approved PR with a higher number than all of them.
+    ...range(1, 100).map((n) => ({ n, unread: true })),
+    { n: 300, unread: true, approved: true },
+  ]);
+  const later = new Date(Date.now() + 86_400_000).toISOString();
+  const picked = (await ciReadDue(w.db as unknown as Db, later)).get("app")!.map((r) => r.number);
+  assert.equal(picked.length, CI_READ_PER_REPO, "the cap holds");
+  assert.equal(picked[0], 300, "the approved PR whose head was never read is read first");
+  assert.ok(picked.slice(1).every((n) => n <= 100), "no re-read takes the place of a head that was never read");
+
+  // With fewer unread heads than the cap, the re-reads fill the rest, approved ones in number order.
+  await w.db.prepare("DELETE FROM item_state WHERE repo = 'app' AND number BETWEEN 6 AND 100").run();
+  await w.db.prepare("DELETE FROM item_state WHERE repo = 'app' AND number = 300").run();
+  const rest = (await ciReadDue(w.db as unknown as Db, later)).get("app")!.map((r) => r.number);
+  assert.deepEqual(rest.slice(0, 5), [1, 2, 3, 4, 5], "the unread heads come first");
+  assert.equal(rest.length, CI_READ_PER_REPO);
+  assert.ok(rest.slice(5).every((n) => n >= 101), "the re-reads follow");
+  w.close();
+});
+
+test("a repo read in two parts keeps the part that read when the other fails: it is stored, and the repo's pass reports both", async () => {
+  const w = await world();
+  const db = w.db as unknown as Db;
+  await dueItems(w, Array.from({ length: CHECKS_PER_QUERY + 1 }, (_, i) => ({ n: i + 1, unread: true })));
+  const last = CHECKS_PER_QUERY + 1;
+  const node = (n: number) => ({
+    number: n, state: "OPEN", isDraft: false, headRefOid: `sha${n}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
+    commits: { nodes: [{ commit: { oid: `sha${n}`, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null }] } } } }] },
+  });
+  const q = {
+    spent: 0, remaining: 5000,
+    async query(text: string) {
+      if (text.includes(`pr${last}:`)) throw new Error("GitHub could not read the second part");
+      const numbers = [...text.matchAll(/pr(\d+): pullRequest/g)].map((m) => Number(m[1]));
+      return {
+        rateLimit: { cost: 1, remaining: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString() },
+        a0: Object.fromEntries(numbers.map((n) => [`pr${n}`, node(n)])),
+      };
+    },
+  };
+  const passes = await readCi(db, () => q as never, new Date().toISOString(), () => {}, null);
+  assert.equal(passes.length, 1, "one pass entry for the repo");
+  assert.equal(passes[0]!.repo, "app");
+  assert.equal(passes[0]!.read, CHECKS_PER_QUERY, "the part that read is counted");
+  assert.match(passes[0]!.error ?? "", /second part/, "the failed part's error stays in the pass");
+  const stored = (await w.rows("SELECT number FROM pr_checks WHERE repo = 'app'")).map((r) => Number(r.number));
+  assert.equal(stored.length, CHECKS_PER_QUERY, "the part that read is stored");
+  assert.ok(!stored.includes(last), "the failed part's PR has no reading");
+  w.close();
 });
 
 test("one CI read packs several repos' due PRs into queries of at most the per-query limit; a repo with no known owner fails alone", async () => {

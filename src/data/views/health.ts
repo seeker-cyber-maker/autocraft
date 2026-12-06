@@ -11,7 +11,7 @@ import * as jobs from "../jobs/index.ts";
 import * as mirror from "../mirror/index.ts";
 import * as runners from "../runners/index.ts";
 import * as security from "../security/index.ts";
-import type { RunnerHealth } from "../runners/types.ts";
+import type { RunnerHealth, UserSettings } from "../runners/types.ts";
 import type { HealthThresholds } from "../runners/views.ts";
 import type { EndpointStatus } from "../build/types.ts";
 import type { DeadlineStop, StepRun } from "../jobs/types.ts";
@@ -23,7 +23,8 @@ export type LeaderFacts = { role: string; status: { leader: { at: string; since:
 export type RemovalRow = { at: string; target: string | null; details: string | null };
 /** A waiting item's wait as item_state stores it (src/data/item). */
 export type CoreWait = { repo: string; number: number; kind: string; ref: string | null; since: string; until: string | null; detail: string | null };
-export type TakerRow = { id: number; login: string; role: string; slots: string | null; readiness: string | null; until: string | null; models: string | null; reported_at: number | string | null; cooled: boolean };
+/** A maintainer's or operator's Task Runner token with its last status and its user's Task Runner settings (the Discord taker check). */
+export type TakerRow = { id: number; login: string; role: string; settings: UserSettings; readiness: string | null; until: string | null; models: string | null; reported_at: number | string | null; cooled: boolean };
 
 export type HealthFacts = {
   heartbeat: string | null;
@@ -55,7 +56,14 @@ export type HealthFacts = {
   surge: { trip: TripRow | undefined; held: number };
   runner: RunnerHealth | null;
   takers: TakerRow[] | null;
+  /** Workspace tool calls of the last START_DEADLINE_WINDOW_MS that hit a start deadline: of the exec into the pod, or of the relay. */
+  startDeadlines: { exec: number; relay: number };
+  /** The job workers and the jobs dispatched to them (src/data/jobs/workers.ts), and where jobs run (setting job_host). */
+  jobWorkers: jobs.JobWorkerFacts & { host: "runner" | "workers" };
 };
+
+/** The window of HealthFacts.startDeadlines. */
+export const START_DEADLINE_WINDOW_MS = 3600_000;
 
 export type HealthOptions = {
   thresholds: HealthThresholds; leaderStaleMs: number; taskQueuedMs: number; foreignWarnMs: number;
@@ -63,15 +71,24 @@ export type HealthOptions = {
   discord: boolean; stepWindow: number; stepDays: number; stepLast: number;
 };
 
-/** Operators' Task Runner tokens with their helper status and Interactive slots, for the Discord taker check. */
+/**
+ * The live Task Runner tokens of maintainers and operators (the roles whose runners take Discord calls) with their helper status and
+ * their users' Task Runner settings, for the Discord taker check. One wave of 2 statements.
+ */
 export async function loadTakerRows(db: Db, nowMs: number): Promise<TakerRow[]> {
   const q = queryDb(db);
-  return (await q.all(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.access as a", "a.login", "t.login")
-    .leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
-    .leftJoin("main.user_settings as us", (j) => j.onRef("us.login", "=", "t.login").on("us.key", "=", "interactive_slots"))
-    .select(["t.id", "t.login", "a.role", "us.value as slots", "h.readiness", "h.until", "h.models", "h.reported_at",
-      (eb) => eb.exists(eb.selectFrom("main.remote_runner_cooloffs as co").select(eb.lit(1).as("one")).whereRef("co.token_id", "=", "t.id").where("co.until", ">", nowMs)).as("cooled")])
-    .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(nowMs).toISOString()).where("a.role", "=", "operator"))) as unknown as TakerRow[];
+  const [rows, settings] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.access as a", "a.login", "t.login")
+      .leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
+      .select(["t.id", "t.login", "a.role", "h.readiness", "h.until", "h.models", "h.reported_at",
+        (eb) => eb.exists(eb.selectFrom("main.remote_runner_cooloffs as co").select(eb.lit(1).as("one")).whereRef("co.token_id", "=", "t.id").where("co.until", ">", nowMs)).as("cooled")])
+      .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(nowMs).toISOString()).where("a.role", "in", ["maintainer", "operator"])),
+    runners.loadUserSettings(db, "all"),
+  ]));
+  return rows.map((r) => ({
+    ...r, id: Number(r.id), cooled: !!Number(r.cooled),
+    settings: settings.get(r.login.toLowerCase()) ?? runners.settingsByLogin([], [r.login]).get(r.login.toLowerCase())!,
+  })) as TakerRow[];
 }
 
 function failureOf(value: string | undefined): HealthFacts["tickFailure"] {
@@ -83,7 +100,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
   const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
-    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits] = await db.together(() => Promise.all([
+    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -108,9 +125,11 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     runners.loadRunnerHealth(db, nowMs, o.thresholds),
     o.discord ? loadTakerRows(db, nowMs) : Promise.resolve(null),
     Promise.all(LEADER_ROLES.map(async (role): Promise<LeaderFacts> => ({ role, status: await leaderStatus(db, role, o.leaderStaleMs, nowMs) }))),
-    control.readConfig(db, [control.SETTINGS.coreV2.name]),
+    control.readConfig(db, [control.SETTINGS.coreV2.name, control.SETTINGS.jobHost.name]),
     q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind as kind", "wait_ref as ref", "wait_since as since", "wait_until as until", "wait_detail as detail"])
       .where("state", "=", "waiting").where("wait_kind", "is not", null).orderBy("wait_since")),
+    build.countStartDeadlines(db, new Date(nowMs - START_DEADLINE_WINDOW_MS).toISOString()),
+    jobs.loadJobWorkerFacts(db, nowMs),
   ]));
   // Reading the unbound logins costs a scan, so it waits for an error that could make it matter.
   const unbound = syncState.author_ids_error ? new Set((await mirror.loadUnboundLoginPrs(db)).map((r) => r.login)).size : 0;
@@ -122,6 +141,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
     syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
-    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers,
+    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, startDeadlines,
+    jobWorkers: { ...jobWorkers, host: coreCfg.jobHost },
   };
 }

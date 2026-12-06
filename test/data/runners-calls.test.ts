@@ -118,7 +118,8 @@ for (const dialect of dialects) {
       const l1 = await lease(ids[0]!, NOW);
       const live = (await loadLiveLease(db, l1.secret, NOW + 1000))!;
       assert.equal(live.id, ids[0]);
-      assert.deepEqual(await heartbeatLease(db, l1.secret, { progress: "step", phase: "running" }, NOW + 1000), { runId: l1.runId });
+      const beat = await heartbeatLease(db, l1.secret, { progress: "step", phase: "running" }, NOW + 1000);
+      assert.deepEqual(beat && { id: beat.id, runId: beat.runId, steer: beat.steer }, { id: ids[0], runId: l1.runId, steer: false }, "a claim that does not steer leases a lease that cannot be steered");
       assert.deepEqual(await loadLeaseState(db, l1.secret), { id: ids[0], live: true });
       // No heartbeat for longer than the idle window: the next read ends the lease, and the secret answers as ended.
       const late = NOW + 3 * 60_000;

@@ -3,7 +3,8 @@
 // as completed, and nothing more once it was closed as not planned or a duplicate. Writes only through src/github/write.ts.
 // Every title, body and comment is built by issueDraft or commentDraft, which end with the public-text pass of src/eval/public.ts.
 //
-// A cause is `filing` before the create and `filed` after it. A create that sent nothing puts it back; one whose outcome is
+// A cause is `filing` before the create (or the grooming's comment that links it to an open issue, src/eval/groom.ts) and
+// `filed` after it. A create that sent nothing puts it back; one whose outcome is
 // unknown stays `filing` until its audit row settles it (settleStuck).
 /** How long a held filing may sit before it counts as stuck. */
 const HELD_STUCK_MS = 10 * 60_000;
@@ -15,6 +16,7 @@ import type { Db } from "../db/index.ts";
 import { listAudit } from "../data/control/index.ts";
 import { claimEvalFiling, loadEvalCauses, saveEvalCauses, type EvalCause } from "../data/eval/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
+import { Client, type Querier } from "../mirror.ts";
 import { REINVESTIGATE_MS } from "./causes.ts";
 import { findingOf, type EvalFinding } from "./prompt.ts";
 import { loadScrubber, scrubFinding, type Scrub } from "./public.ts";
@@ -25,27 +27,38 @@ export const ACTOR = "eval";
 /** Failed creates of one cause before it is left for an operator. */
 export const FILE_MAX_ATTEMPTS = 3;
 
-export type FileDeps = { exec: Exec; now: () => Date };
+/** `querier`: GitHub's GraphQL client for the grooming's live reads and closes (default: a Client, made when first used). */
+export type FileDeps = { exec: Exec; now: () => Date; querier?: () => Querier };
 export type FileSummary = { filed: number[]; commented: number[]; declined: number; failed: string[]; unknown: string[]; note: string | null; later?: string };
 
-export const defaultFileDeps = (): FileDeps => ({ exec: realExec, now: () => new Date() });
-const target = (repo: string): string => `${repo}:eval`;
+export const defaultFileDeps = (): FileDeps => { let client: Client | undefined; return { exec: realExec, now: () => new Date(), querier: () => (client ??= new Client(1000)) }; };
+/** The audit target of the eval repo's creates. */
+export const evalTarget = (repo: string): string => `${repo}:eval`;
+const target = evalTarget;
 const oneLine = (e: unknown): string => String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300);
-const previousOf = (note: string | null): number | null => { const m = /^previous:(\d+)$/.exec(note ?? ""); return m ? Number(m[1]) : null; };
+export const previousOf = (note: string | null): number | null => { const m = /^previous:(\d+)$/.exec(note ?? ""); return m ? Number(m[1]) : null; };
 
 /** Settles causes a stopped process left in `filing` from their audit rows: filed, back to be filed, or left with a note while unknown. */
 async function settleStuck(db: Db, repo: string, causes: EvalCause[], now: Date, log: (l: string) => void): Promise<EvalCause[]> {
   const stuck = causes.filter((c) => c.state === "filing");
   if (!stuck.length) return [];
-  const rows = await listAudit(db, { actions: ["eval-issue"], targets: [target(repo)], since: new Date(now.getTime() - 7 * 24 * 3_600_000).toISOString(), order: "desc" });
+  const since = new Date(now.getTime() - 7 * 24 * 3_600_000).toISOString();
+  const rows = await listAudit(db, { actions: ["eval-issue"], targets: [target(repo)], since, order: "desc" });
+  // The grooming's links: a comment on an open issue that took the cause in (src/eval/groom.ts), recorded on that issue.
+  const links = (await listAudit(db, { actions: ["eval-comment"], since, order: "desc" })).filter((a) => a.target?.startsWith(`${repo}#`) && Number.isInteger(a.details?.link));
   const out: EvalCause[] = [];
   for (const c of stuck) {
     const mine = rows.filter((a) => a.details?.cause === c.key);
     const done = mine.find((a) => a.details?.state === "done" && /\/issues\/\d+$/.test(String(a.details.url ?? "")));
-    if (done) {
+    const tried = links.filter((a) => a.details?.cause === c.key && (!c.filedAt || a.at >= c.filedAt));
+    const link = tried.find((a) => a.details?.state === "done");
+    if (link && !done) {
+      out.push({ ...c, state: "filed", issueNumber: Number(link.details!.link), filedAt: link.at, commentedAt: link.at, reportedSeen: c.seen, note: null });
+      log(`  ${c.key}: was linked to issue ${out[out.length - 1]!.issueNumber}`);
+    } else if (done) {
       out.push({ ...c, state: "filed", issueNumber: Number(/\/issues\/(\d+)$/.exec(String(done.details!.url))![1]), filedAt: done.at, reportedSeen: c.seen, note: null });
       log(`  ${c.key}: was filed as issue ${out[out.length - 1]!.issueNumber}`);
-    } else if (!mine.some((a) => unclearWrite(a.details)) && (mine.length || now.getTime() - Date.parse(c.filedAt ?? c.lastSeen) >= HELD_STUCK_MS)) {
+    } else if (![...mine, ...tried].some((a) => unclearWrite(a.details)) && (mine.length || tried.length || now.getTime() - Date.parse(c.filedAt ?? c.lastSeen) >= HELD_STUCK_MS)) {
       out.push({ ...c, state: "investigated", filedAt: null });
       log(`  ${c.key}: a stopped filing sent nothing`);
     } else if (c.note !== "outcome unknown; check GitHub") out.push({ ...c, note: "outcome unknown; check GitHub" });

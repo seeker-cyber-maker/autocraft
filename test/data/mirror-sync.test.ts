@@ -9,7 +9,7 @@ import type { MainHeadSummary } from "../../src/data/mirror/types.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import {
-  advanceOrgHighWater, advanceRepoHighWater, clearRepoFailures, finishSyncRun, hasSyncRequests, loadDecidingHeads, loadLastSyncEnd, loadLatestMainHeads, loadMainCi, loadMainCiAt, loadRepoErrors, loadRepos,
+  CI_WAIT_CAP_MS, advanceOrgHighWater, advanceRepoHighWater, clearRepoFailures, finishSyncRun, hasSyncRequests, loadDecidingHeads, loadLastSyncEnd, loadLatestMainHeads, loadMainCi, loadMainCiAt, loadRepoErrors, loadRepos,
   loadSyncPlan, loadSyncRequests, loadSyncRuns, loadSyncState, markReposRead, markReposReconciled, markReposSyncedByError, purgeRepoMirror, queueSyncRequests, recordRepoFailures,
   removeSyncRequests, requestReadsAfter, saveMainHeads, saveRepoList, saveSyncState, startSyncRun, countItemsByRepo,
 } from "../../src/data/mirror/index.ts";
@@ -123,8 +123,21 @@ both("sync requests: a CI delivery never moves back a request someone waits for,
   await queueSyncRequests(db, [{ repo: "a", number: 2, event: "status", requestedAt: T2 }, { repo: "a", number: 1, event: "issues", requestedAt: T1 }], { replace: true });
   assert.deepEqual((await loadSyncRequests(db, 10)).map((r) => [r.number, r.event, r.requested_at]), [[1, "issues", T1], [2, "issue_comment", T2]]);
   await queueSyncRequests(db, [{ repo: "a", number: 3, event: "check_suite", requestedAt: T0 }]);
-  assert.deepEqual((await loadSyncRequests(db, 10)).map((r) => r.number), [1, 2, 3]);
+  assert.deepEqual((await loadSyncRequests(db, 10, { now: new Date(T0) })).map((r) => r.number), [1, 2, 3]);
   assert.deepEqual((await loadSyncRequests(db, 10, { only: "person" })).map((r) => r.number), [1, 2]);
+});
+
+both("sync requests: a CI row past the wait cap is loaded with the person rows by time, a newer one still waits behind them", async (db) => {
+  const now = new Date("2026-01-05T12:00:00Z");
+  const at = (ms: number) => new Date(now.getTime() - ms).toISOString().replace(/\.\d+Z$/, "Z");
+  await queueSyncRequests(db, [
+    { repo: "a", number: 1, event: "check_suite", requestedAt: at(CI_WAIT_CAP_MS + 60_000) },
+    { repo: "a", number: 2, event: "issues", requestedAt: at(120_000) },
+    { repo: "a", number: 3, event: "issue_comment", requestedAt: at(60_000) },
+    { repo: "a", number: 4, event: "status", requestedAt: at(180_000) },
+  ]);
+  assert.deepEqual((await loadSyncRequests(db, 10, { now })).map((r) => r.number), [1, 2, 3, 4]);
+  assert.deepEqual((await loadSyncRequests(db, 10, { now, only: "person" })).map((r) => r.number), [2, 3]);
 });
 
 both("sync requests: a read a person asked for turns a queued CI row into a person's row and keeps its time", async (db) => {
@@ -132,7 +145,7 @@ both("sync requests: a read a person asked for turns a queued CI row into a pers
   const r = await requestReadsAfter(db, [{ ref: "a#1", after: T2 }, { ref: "a#2", after: T2 }], T2);
   assert.deepEqual(r.asked, []);
   assert.deepEqual((await loadSyncRequests(db, 10, { only: "person" })).map((x) => [x.number, x.event, x.requested_at]), [[1, "issue_comment", T0], [2, "issues", T0]]);
-  assert.deepEqual((await loadSyncRequests(db, 10)).map((x) => x.number), [1, 2, 3]);
+  assert.deepEqual((await loadSyncRequests(db, 10, { now: new Date(T0) })).map((x) => x.number), [1, 2, 3]);
 });
 
 both("repo failures keep `since` while the kind is unchanged; tracked repos only are listed; clearing honours kind and time", async (db) => {

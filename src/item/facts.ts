@@ -6,41 +6,50 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
-import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciMedianMsOf, effectsOf, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
-import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
-import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { classifyRun, loadSettled } from "../data/triage/index.ts";
+import type { Settled } from "../data/triage/types.ts";
+import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
+import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
+import { mergeBreakerKey } from "./merge-breaker.ts";
+import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
-import { loadPermissions, permKey } from "../data/access/index.ts";
+import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
-import { envSettings, sessionEnvProblem } from "../build/envs.ts";
+import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
 import { idleReady } from "../build/workspace-idle.ts";
+import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
+import { GATE_CHECK } from "../task/ci-logs.ts";
+import { recalledRequired } from "../merge/required-checks.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
+import { isAncestor } from "../deps/history.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { heldBy, instructionsOf, instructs, REVIEW_READ_FAILURES, type WriterReview } from "../merge/changes-requested.ts";
+import { heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
+import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
@@ -50,7 +59,7 @@ import { AUTOREPIN_TRIGGER, implementedCloseKey } from "./next.ts";
 import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, type ItemLink, type WaitEdge } from "../data/deps/index.ts";
-import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
+import { depsReadState, pinsInherited, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
 import { changedFrom, pinCheck, pinCommit } from "../deps/on-default.ts";
 import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
@@ -59,7 +68,7 @@ import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
-import { githubIdentity } from "../github/identity.ts";
+import { githubIdentity, plainLogin } from "../github/identity.ts";
 import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -78,6 +87,8 @@ export type FactsDeps = {
   readHead: HeadRead;
   /** Which default-branch commits the tree CI tested at a PR head holds (git and GitHub; `fromDefault`). */
   tested: TestedHolds;
+  /** Which of some commits a PR head holds (git; `reviewStartsUnder`). */
+  startsUnder: StartsUnder;
   /**
    * Readings of autorepin pins GitHub gave outside the reducer's transaction (`readPins`), by upstream id: why it still waits,
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
@@ -87,6 +98,8 @@ export type FactsDeps = {
   sensitive: SensitiveRead;
   /** Whether a PR head in a repo with no CI has the build AutoCraft runs, from GitHub (outside any transaction). */
   knownBuild: KnownBuildRead;
+  /** A live read of a PR's writer reviews, stored for the planner (src/merge/changes-requested.ts readReviewIds); handed to `readLater`. */
+  reviewIds: (db: Db, repo: string, number: number) => Promise<void>;
   /** The PR head logs the reducer read before this step's transaction (`prefetchReads`), by `headReadKey`. */
   headRead?: ReadonlyMap<string, Reading>;
   /**
@@ -101,7 +114,7 @@ let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, ...installed });
+const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -141,6 +154,21 @@ const unreadOf = (key: string, triesSince: string | null) => {
  * to `readLater`.
  */
 const knownBuildCache = new Map<string, boolean>();
+
+/**
+ * When each PR's reviews were last read live for their missing ids (`<repo>#<n>` → ms): at most one read per PR every
+ * REVIEW_READ_RETRY_MS, however many steps its item takes meanwhile. In memory: a restart reads again.
+ */
+const reviewIdReads = new Map<string, number>();
+const reviewIdsDue = (key: string): boolean => {
+  const last = reviewIdReads.get(key);
+  return last === undefined || Date.now() - last >= REVIEW_READ_RETRY_MS;
+};
+function reviewIdsRead(key: string): void {
+  if (reviewIdReads.size >= CACHE_MAX) { const oldest = reviewIdReads.keys().next().value; if (oldest !== undefined) reviewIdReads.delete(oldest); }
+  reviewIdReads.delete(key);
+  reviewIdReads.set(key, Date.now());
+}
 const KNOWN_BUILD_CACHE_MAX = 5_000;
 
 async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string, manifest: string): Promise<boolean | null> {
@@ -374,14 +402,14 @@ export function unseenBase(row: ItemRow, head: string, edges: readonly OwnEdge[]
     ...tasks.filter((t) => person(t.requestedBy)).map((t) => t.createdAt),
   );
   const deltas = tasks.filter((t) => t.kind === "review" && t.scope === "delta" && t.state === "done" && t.result?.accepted === true
-    && t.headAtStart !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
+    && coveredHead(t) !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
   const reached = new Set([head]);
   const froms = new Set<string>();
   let unnamed = false;
   for (const h of reached) {
     for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
     for (const t of deltas) {
-      if (t.headAtStart !== h) continue;
+      if (coveredHead(t) !== h) continue;
       const from = t.trigger.from;
       if (!from) { unnamed = true; continue; }
       froms.add(from);
@@ -401,7 +429,7 @@ function reachedByOwnOrDelta(edges: readonly OwnEdge[], deltas: readonly Task[],
   for (const h of reached) {
     if (h === base) return true;
     for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
-    for (const t of deltas) if (t.headAtStart === h && t.trigger.from) reached.add(t.trigger.from);
+    for (const t of deltas) if (coveredHead(t) === h && t.trigger.from) reached.add(t.trigger.from);
   }
   return false;
 }
@@ -425,6 +453,12 @@ export function workflowDiffChanged(before: string, after: string): boolean {
 
 // ---- pure: review cover -----------------------------------------------------------------------------------------------------
 
+/**
+ * The head a review read up to: the newer head its calls were steered to when it was kept through someone else's push
+ * (TaskResult.steeredTo), else its start head.
+ */
+export const coveredHead = (t: Pick<Task, "headAtStart" | "result">): string | null => t.result?.steeredTo ?? t.headAtStart;
+
 /** A review task that ended with a reading of the code (not failed, not cancelled). */
 const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
 
@@ -435,19 +469,21 @@ const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done"
  * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
  * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
+ * `headLeft`: a run found the live head elsewhere while the mirror shows `head` and has not read the PR since (ItemRow.headLeft).
  */
 export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null): ReviewFacts {
   const since = row.started?.at ?? null;
   const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
-  const covers = (t: Task) => t.headAtStart !== null && reachedByOwn(edges, t.headAtStart, head);
+  const covers = (t: Task) => { const h = coveredHead(t); return h !== null && reachedByOwn(edges, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
   return {
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
+    ...(row.headLeft && row.headLeft.from === head && (!readAt || Date.parse(readAt) <= Date.parse(row.headLeft.at)) && { headLeft: row.headLeft.to }),
     fullCovered: full.length > 0,
-    fullHeads: full.flatMap((t) => (t.headAtStart ? [t.headAtStart] : [])),
+    fullHeads: full.flatMap((t) => { const h = coveredHead(t); return h ? [h] : []; }),
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
@@ -464,7 +500,7 @@ export function issueReviewDone(row: ItemRow, tasks: readonly Task[]): boolean {
 /** An issue review since the item was started gave its recommendation, whatever the goal is now. */
 export function issueReviewEnded(row: ItemRow, tasks: readonly Task[]): boolean {
   const since = row.started?.at ?? null;
-  return tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
+  return tasks.some((t) => readCode(t) && isIssueReview(t) && t.outcome === "replied" && (since === null || t.createdAt >= since));
 }
 
 /** The issue's current plan: what its implementation follows (IssueFacts.plan). */
@@ -473,9 +509,35 @@ export function issuePlan(tasks: readonly Task[]): IssueFacts["plan"] {
   return p ? { taskId: p.taskId, rev: p.rev, head: p.head, size: p.plan.size } : null;
 }
 
+/** The type label that marks a bug, on GitHub and in the classification (src/classify/rules.ts). */
+export const BUG_LABEL = "bugfix";
+
+/**
+ * Whether the issue's review is an investigation (IssueFacts.investigates): a type label on the GitHub issue decides first (the bug
+ * label is a bug, any other type label is not), else the settled label of the current classification run; and whatever the labels
+ * say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed twice).
+ */
+export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
+  const since = o.row.started?.at ?? null;
+  if (o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since))) return true;
+  const typed = o.labels.find(isTypeLabel);
+  if (typed) return sameLabel(typed, BUG_LABEL);
+  return o.settled !== null && sameLabel(o.settled, BUG_LABEL);
+}
+
+/** The label names of a mirrored item (its JSON `labels` column); none when it cannot be read. */
+export function labelNames(labels: string | null | undefined): string[] {
+  try {
+    const v = JSON.parse(labels ?? "[]") as unknown;
+    return Array.isArray(v) ? v.flatMap((x) => (typeof x === "string" ? [x] : x && typeof x === "object" && typeof (x as { name?: unknown }).name === "string" ? [(x as { name: string }).name] : [])) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** The newest issue review task and its recommendation. */
 export function issueReview(tasks: readonly Task[]): IssueFacts["review"] {
-  const t = tasks.filter((x) => readCode(x) && x.scope === "issue").sort((a, b) => b.id - a.id)[0];
+  const t = tasks.filter((x) => readCode(x) && isIssueReview(x)).sort((a, b) => b.id - a.id)[0];
   return t ? { taskId: t.id, recommendation: t.result?.recommendation ?? null } : null;
 }
 
@@ -489,12 +551,13 @@ export type StoredChecksRow = { head: string; overall: string; checks: StoredChe
 
 /**
  * The CI summary at `head` (design 2.7 checks 15–18) from the stored checks, with the repo's optional checks read as if
- * they had not run. `unreported`: no reading at this head, or nothing ran on a repo that has CI. `pending`: a check still
- * runs, or runs we approved there have not reported. `transient`: every failing check ended with a transient conclusion.
- * The comparison with the default branch and the fork-run facts are the caller's.
+ * they had not run. `unread`: no reading at this head (no row, or a row read at an older head). `unreported`: a reading at
+ * this head where nothing ran, on a repo that has CI. `pending`: a check still runs, or runs we approved there have not
+ * reported. `transient`: every failing check ended with a transient conclusion. The comparison with the default branch and
+ * the fork-run facts are the caller's.
  */
 export function ciSummary(o: { head: string; stored: StoredChecksRow | null; optional: readonly string[]; noCi: boolean; approvedRunsPending: boolean }): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
-  if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unreported", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
+  if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unread", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
   const isOptional = optionalMatcher(o.optional);
   const checks = o.stored.checks.filter((c) => !isOptional(c.name));
   const failed = checks.filter((c) => c.state === "failure");
@@ -579,6 +642,23 @@ function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt:
     if (x.kind === "approve-runs" && x.head === head && e.state === "failed" && !retired(e)) refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
   }
   return { reruns, rerunAfter, rerunInFlight, refused };
+}
+
+/** Effects that start CI at a head: the settle bound of a held reading counts from the latest (CiFacts.held). */
+const CI_STARTS: ReadonlySet<string> = new Set(["approve-runs", "rerun-failed", "restart-ci"]);
+
+/**
+ * The latest thing that started CI at `head`: the head first seen, an approval of its fork runs, a rerun or restart AutoCraft
+ * sent there, or a read of its checks that showed CI starting (`readAt`, pr_checks.ci_started_at: a rerun or an approval on
+ * GitHub, a check that started to run). Null when none is known, so no bound applies.
+ */
+function ciStartedAt(head: string, seenAt: string | undefined, approval: RunApproval | undefined, effects: readonly EffectRow[], readAt: string | null): string | null {
+  const times: string[] = [];
+  if (seenAt) times.push(seenAt);
+  if (readAt) times.push(readAt);
+  if (approval?.head === head && approval.approvedAt) times.push(approval.approvedAt);
+  for (const e of effects) if (CI_STARTS.has(e.effect.kind) && "head" in e.effect && e.effect.head === head) times.push(e.doneAt ?? e.createdAt);
+  return times.length ? times.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a)) : null;
 }
 
 /** The `restart-ci` effects at a head (design 5.1): how many were sent, and the newest one the outbox did not skip. */
@@ -834,6 +914,41 @@ function gitTested(root = fixupDir(), tested: TestedRead = readTested): TestedHo
   };
 }
 
+/**
+ * Which of `shas` PR head `head` holds (each is `head` or one of its ancestors). A commit that is not a full id, cannot be fetched
+ * or git cannot place is left out; so is every one when the head cannot be read.
+ */
+export type StartsUnder = (repo: string, number: number, head: string, shas: readonly string[]) => Promise<Set<string>>;
+
+/**
+ * The real `StartsUnder`: AutoCraft's clone of the repo under `root` (fetching a commit it lacks, then the PR's head ref, as
+ * `gitTested` does). `gitOf` gives the clone, so a test can pass one of its own.
+ */
+export function gitStartsUnder(root = fixupDir(), gitOf: (repo: string) => Git = (repo) => new Git(exec, root, repo)): StartsUnder {
+  return async (repo, number, head, shas) => {
+    const out = new Set<string>();
+    if (!SHARED_NAME.test(repo) || !SHA40.test(head)) return out;
+    const git = gitOf(repo), org = ownerOf(repo);
+    try {
+      if (!await git.fetchCommit(org, repo, head)) {
+        await git.fetchPr(org, repo, number).catch(() => null);
+        if (!await git.fetchCommit(org, repo, head)) return out;
+      }
+      for (const sha of new Set(shas)) {
+        if (!SHA40.test(sha)) continue;
+        try {
+          if (await git.fetchCommit(org, repo, sha) && await isAncestor(git, sha, head)) out.add(sha);
+        } catch {
+          // Not read: not an ancestor.
+        }
+      }
+    } catch {
+      // The head could not be read: none is an ancestor.
+    }
+    return out;
+  };
+}
+
 /** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
 async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead, inTx: Parameters<typeof noNewFailures>[7] = {}): Promise<boolean | "unknown"> {
   if (redMain) {
@@ -881,7 +996,7 @@ export { automatic };
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
  * work, and the outside-surge breaker only automatic work on an outside author's item; the repo's merge breaker and the
- * merge's daily limit pause any merge, the breaker not a merge that ends it (`endsBreaker`).
+ * merge's daily limit pause any merge, the breaker not the red-main PR (`endsBreaker`).
  * A task a person asked for passes the switch and surge pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
  */
 export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; outside: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
@@ -891,7 +1006,7 @@ export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipel
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
     else if (auto && o.outside && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
-    // A post-merge review's security, data-loss or unclassed finding pauses every merge of the repo but those that end the pause (src/item/merge-breaker.ts).
+    // The repo's merge breaker (nothing trips it now; src/item/merge-breaker.ts) pauses every merge of the repo but the red-main PR's.
     else if (step === "merge" && !o.endsBreaker && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }
@@ -953,15 +1068,12 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
   return [];
 }
 
-/** The environments item sessions may run in (src/task/workspace.ts sessionEnv): enabled, kubernetes, neither confidential nor a warm producer. */
-const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
-  envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
-
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
- * seeding or ready and running or about to run something, below its `workspaceSlots`), or the item's live pushing session
- * already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
+ * seeding or ready and running or about to run something, below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
+ * or the item's live pushing session already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only
+ * task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
  */
@@ -973,10 +1085,11 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   const build = envs.some((e) => !e.confidential && ok(e));
   if (misconfigured) return { workspace: false, build, misconfigured };
   const env = session[0]!;
-  const slots = envSettings(env).workspaceSlots;
+  const slots = workspaceSlotsOf(env);
   return {
-    workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < Math.max(1, slots - 1), build,
-    ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id } : {}), ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
+    workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < (slots > 1 ? slots - 1 : slots), build,
+    ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id, ...(env.health.volumes && { volumes: env.health.volumes.provisioner }) } : {}),
+    ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
   };
 }
 
@@ -990,15 +1103,16 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
 /**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
  * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
- * holds no workspace counted already; and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
- * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
+ * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
+ * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
 export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
-  const slots = envSettings(env).workspaceSlots;
+  const slots = workspaceSlotsOf(env);
   // One wave: a claim reads it under the workspace slots' domain, which every other claim waits for.
   const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
     loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
@@ -1011,24 +1125,15 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
     const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
-  const unplaced = runs.filter((r) => r.runner !== null && r.workspaceId === null);
+  const unplaced = unplacedRuns(runs);
   // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
   const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
   const rows = all.filter((w) => !idle.has(w.id));
-  let active = rows.length;
+  const active = rows.length;
   if (active >= slots) return { active, holders: holders(), readyAt };
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
-  const counted = new Set(rows.map((w) => String(w.id)));
-  const holding = new Set(sessions.filter((s) => s.workspaceId !== null && counted.has(s.workspaceId)).map((s) => s.id));
-  const formHolding = new Set(sessions.filter((s) => holding.has(s.id)).map((s) => `${keyOf(s.item)} ${s.form}`));
-  for (const r of unplaced) {
-    const t = runTasks.get(r.taskId);
-    if (!t || HARNESS_KINDS.includes(t.kind)) continue;
-    // The run's session reuses (or is making) a workspace counted above.
-    if ((t.sessionId !== null && holding.has(t.sessionId)) || formHolding.has(`${keyOf(t.item)} ${t.pushes ? "push" : "read-only"}`)) continue;
-    active++;
-  }
-  return { active, holders: active >= slots ? holders() : new Set(), readyAt };
+  const used = active + promisedSlots(rows, unplaced, sessions, runTasks);
+  return { active: used, holders: used >= slots ? holders() : new Set(), readyAt };
 }
 
 /**
@@ -1057,15 +1162,6 @@ async function outsideItems(db: Db, keys: ItemKey[]): Promise<Set<string>> {
 // ---- loading ------------------------------------------------------------------------------------------------------------------
 
 const keyOf = (k: ItemKey): string => itemId(k);
-/** The issue numbers a PR's mirrored `closing_issues` (a JSON array of numbers in its repo) names. */
-const closingOf = (json: string | null | undefined): number[] => {
-  try {
-    const v: unknown = JSON.parse(json ?? "[]");
-    return Array.isArray(v) ? v.filter((n): n is number => typeof n === "number") : [];
-  } catch {
-    return [];
-  }
-};
 /** The key of ci_run_approvals readings (src/data/merge/read.ts headOf). */
 const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;
 const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
@@ -1075,7 +1171,8 @@ const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) 
  * The pins read at `head` whose commit is not known to be on its tracked repo's default branch (OnDefault), one per repo and
  * commit: only those the head changes compared with the default branch's own pins (`base`, changedFrom), so a pin the default
  * branch has too holds nothing, and without those a person ignored: a pin `ignore` at this head, or the ignored manifest link
- * (of this head) that names the same commit or branch.
+ * (of this head) that names the same commit or branch. The caller passes none for a head whose complete file list touches no
+ * manifest: its pins are inherited from its base, which the base update brings up to the default branch (pinsInherited).
  */
 export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: readonly Ignored[], found: readonly ItemLink[], base: readonly DepPin[] = []): OffDefaultPin[] {
   const out = new Map<string, OffDefaultPin>();
@@ -1112,6 +1209,13 @@ const repinsOf = (specs: readonly (Task | TaskSpec)[]): RepinOf[] =>
   specs.flatMap((s) => (s.kind === "do" && s.trigger.preset === "autorepin" && s.trigger.upstream && (!("state" in s) || s.state === "queued" || s.state === "running")
     ? [{ upstream: s.trigger.upstream, via: s.trigger.via ?? null }] : []));
 const prState = (s: string | null | undefined): "open" | "merged" | "closed" => (s === "OPEN" ? "open" : s === "MERGED" ? "merged" : "closed");
+
+/**
+ * Whether an item a link names has landed, as the mirror has it (WaitLink.state): a PR merged, or an issue closed as completed;
+ * an issue closed as not planned, as a duplicate or with no reason is `closed`. `unknown`: the mirror does not have it.
+ */
+const linkState = (it: { kind: string; state: string; state_reason?: string | null } | undefined): WaitLink["state"] =>
+  it === undefined ? "unknown" : it.kind === "issue" && it.state === "CLOSED" ? (it.state_reason === "COMPLETED" ? "merged" : "closed") : prState(it.state);
 
 /**
  * The red-main PRs among `prs`, by `<repo>#<n>`, with the default-branch head each was cut from. A PR is one only when AutoCraft
@@ -1177,7 +1281,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.map((r) => settingKey(REPO_SETTINGS.mergeDryRun.name, r))]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", SETTINGS.sourceMaxMib.name, ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverHours.name, r), settingKey(REPO_SETTINGS.sourceMaxMib.name, r)])]),
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1197,20 +1301,25 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const foundOf = (k: ItemKey): ItemLink[] => (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command" && !linkIgnored(rowOf(k).ignored, l));
   const dependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).filter((l) => l.source !== "command").map((l) => [keyOf(l.item), l.item] as const))).values()];
   // The other repos the links name: an item of one that is not public is shown without its name.
-  const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo)]))];
+  const afterOf = (k: ItemKey): ItemKey[] => (rowOf(k).after ?? []).filter((on) => !rowOf(k).ignored.some((x) => x.item && keyOf(x.item) === keyOf(on)));
+  const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo), ...afterOf(k).map((on) => on.repo)]))];
   const upKeys = [...new Map([
     ...[...repinOf.values()].flat().map((r) => [keyOf(r.upstream), r.upstream] as const),
     ...present.flatMap((k) => foundOf(k).map((l) => [keyOf(l.on), l.on] as const)),
+    ...present.flatMap((k) => afterOf(k).map((on) => [keyOf(on), on] as const)),
   ]).values()];
-  // A cycle of waits is followed only for a PR with goal merge that waits on a link; the wait graph is read once for all of them.
-  const cycleCandidates = present.some((k) => rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0);
+  // What holds an item's work: its text's `Depends on` links and a person's `after` (WaitLink.hold).
+  const holdsWork = (k: ItemKey): boolean => afterOf(k).length > 0 || foundOf(k).some((l) => l.hold);
+  // A cycle of waits is followed only for a PR with goal merge that waits on a link, or a started item whose work a dependency
+  // holds; the wait graph is read once for all of them.
+  const cycleCandidates = present.some((k) => (rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0) || (rowOf(k).goal !== null && holdsWork(k)));
   const mergeLimit = limits.get("merge")?.perDay ?? null;
   const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates] = await db.together(() => Promise.all([
-    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
+    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
     aheadFor(db, nowMs),
@@ -1227,6 +1336,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
     loadGates(db, prKeys),
+    // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
+    issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
   ]));
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
@@ -1251,7 +1362,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
-  const releasedAt = (await loadCoreHealth(db)).releasedAt ?? null;
+  // The layers' stored health checks: a pass after a task's last infra failure ends its infra wait (next.ts queuedHold).
+  const coreHealth = await loadCoreHealth(db);
+  const releasedAt = coreHealth.releasedAt ?? null;
+  const layerChecks = coreHealth.layers;
   // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
   // (or while that head's are unread) those of the head the branch was cut from.
   const mainNows = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, await mainNow(db, r, nowMs)] as const))));
@@ -1260,7 +1374,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return [key, now?.red && now.at && now.at !== cut ? [now.at, cut] : [cut]];
   }));
   const prHeads = prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; });
-  const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released] = await db.together(() => Promise.all([
+  const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...targetHeads].map(async ([key, shas]) => {
@@ -1277,7 +1391,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? githubIdentity(db) : Promise.resolve(null),
     loadEjectionsAt(db, prHeads),
     loadReleasedHeads(db, prKeys),
+    prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
+  const ours = new Set([...selfLogins].map(plainLogin));
   // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
@@ -1287,19 +1403,21 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
-  // Once a ci-fix of this failure ended without clearing it and the default branch moved past the car's base, the failure may be
-  // gone with the change on it: the PR goes into a car again on the new base, and a failure that is its own is ejected again there,
-  // where it gets its own ci-fix (and the retry rule's question). Every failure gets its ci-fix before the PR joins another car.
+  // The ejected head joins no car again: it stays out until a new head, a set-aside or a carry. Once a ci-fix of this car ended at
+  // the head without clearing it and the default branch moved past the car's base, the failure may be gone on the new default
+  // branch, or still there: the next ci-fix merges the head with that branch's head (MergeFacts.ejected.onMain), where a failure
+  // that is gone sets the ejection aside and one that stays is fixed.
   const tasksOfKey = new Map(own.map((o) => [keyOf(o.k), o.tasks] as const));
-  for (const [key, a] of aloneOf) {
+  const onMainOf = (key: string, a: { car: number }): string | null => {
     const b = aloneBatches.get(a.car), main = latestMain.get(key.slice(0, key.lastIndexOf("#")))?.head_sha ?? null;
-    const fixEnded = (tasksOfKey.get(key) ?? []).some((t) => t.kind === "ci-fix" && t.trigger.failedBatch?.id === a.car && t.state === "done");
-    if (b && main && main !== (b.root_sha ?? b.base_sha) && fixEnded) aloneOf.delete(key);
-  }
+    const head = headOfItem(present.find((x) => keyOf(x) === key)!);
+    const fixEnded = (tasksOfKey.get(key) ?? []).some((t) => t.kind === "ci-fix" && t.trigger.failedBatch?.id === a.car && t.state === "done" && t.headAtStart === head);
+    return b && main && main !== (b.root_sha ?? b.base_sha) && fixEnded ? main : null;
+  };
   const ejectedOf = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, a]) => {
     const k = present.find((x) => keyOf(x) === key)!;
     const failing = failingOf(await eventLines(db, k, { limit: EJECTED_LINES }), a.car);
-    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing }] as const;
+    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing, onMain: onMainOf(key, a) }] as const;
   }))));
   // A writer's changes-requested review (src/merge/changes-requested.ts), from the newest stored reading of the PR's writer
   // reviews; where one requests changes, each person's instructions on the item are read too.
@@ -1308,9 +1426,24 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   };
   const crKeys = prKeys.filter((k) => reviewsOf(k).some((r) => r.state === "CHANGES_REQUESTED"));
   const instructions = crKeys.length ? await latestInstructions(db, crKeys, instructs) : new Map<string, never>();
-  const changesRequestedOf = (k: ItemKey, row: ItemRow): MergeFacts["changesRequested"] => {
-    const by = heldBy(reviewsOf(k), instructionsOf(instructions.get(keyOf(k)), row));
-    return by.length ? { by } : null;
+  // The review takeover (src/task/takeover.ts) of the standing reviews: due review_takeover_hours after the latest of them and the
+  // author's last activity, for an item in the workflow (a person started or approved it, or the automatic rule took it up in a repo
+  // whose switch is on).
+  const changesRequestedOf = (k: ItemKey, row: ItemRow, authorActiveAt: string | null, tasks: readonly Task[]): MergeFacts["changesRequested"] => {
+    const instructed = instructionsOf(instructions.get(keyOf(k)), row);
+    const by = heldBy(reviewsOf(k), instructed);
+    if (!by.length) return null;
+    const reviews = standingReviews(reviewsOf(k), instructed);
+    const clock = takeoverClock(reviews, authorActiveAt);
+    const inWorkflow = startedByPerson(row) || (automatic(row) && (tracked.get(k.repo)?.on ?? false));
+    const hours = cfg.repo(k.repo).reviewTakeoverHours;
+    // A stored reading without a holding review's id or submission time (one stored before they were kept) gets a live read after
+    // the step, which reduces the item again: otherwise nothing reads a PR nobody touches, and its takeover never comes due.
+    if (inWorkflow && hours > 0 && reviews.length < by.length && deps.readLater && reviewIdsDue(keyOf(k))) {
+      deps.readLater(`review-ids:${keyOf(k)}`, () => { reviewIdsRead(keyOf(k)); return deps.reviewIds(db, k.repo, k.number); });
+    }
+    const takeoverAt = inWorkflow && reviews.length === by.length ? takeoverAtOf(clock, hours) : null;
+    return { by, reviews, clock, takeoverAt, takeover: takeoverRan(tasks, reviews, clock) };
   };
   const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
     const g = gates.get(keyOf(k));
@@ -1322,22 +1455,21 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // A repo with no CI: AutoCraft's build and test is the check of a merge-goal PR head that has no GitHub check (design Q5).
   const noCiKeys = prKeys.filter((k) => noCi.has(k.repo) && rowOf(k).goal === "merge");
   const builds = noCiKeys.length ? await loadStepTasks(db, BUILD_CHECK_STEP, noCiKeys) : new Map<string, TaskRecord[]>();
-  const medians = new Map<string, Promise<number | null>>();
-  const medianOf = (repo: string): Promise<number | null> => medians.get(repo) ?? medians.set(repo, ciMedianMsOf(db, repo)).get(repo)!;
+  const ciTimes = new Map<string, Promise<number[]>>();
+  const timesOf = (repo: string): Promise<number[]> => ciTimes.get(repo) ?? ciTimes.set(repo, ciTimesMsOf(db, repo)).get(repo)!;
+  const medianOf = async (repo: string): Promise<number | null> => medianMs(await timesOf(repo));
+  const p95Of = async (repo: string): Promise<number | null> => p95Ms(await timesOf(repo));
+  // The checks the default branch requires: the merge train's reading of its rules, else what its recent cars stored, else the gate checks.
+  const required = new Map<string, Promise<(name: string) => boolean>>();
+  const requiredOf = (repo: string): Promise<(name: string) => boolean> => required.get(repo) ?? required.set(repo, (async () => {
+    const rules = recalledRequired(repo)?.names;
+    if (rules) return (n: string) => rules.has(n);
+    const cars = await loadRequiredCheckNames(db, repo);
+    return cars.size ? (n: string) => cars.has(n) : (n: string) => GATE_CHECK.test(n);
+  })()).get(repo)!;
 
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
-  // While a repo's merges are paused, the merges that end the pause (endsMergeBreaker) read their texts and the pause's causes.
-  const pausedRepos = repoNames.filter((r) => trips.has(mergeBreakerKey(r)));
-  const breakerEnds: Map<string, BreakerEnds> = pausedRepos.length ? await mergeBreakerEnds(db, trips.values(), pausedRepos) : new Map();
-  const pausedPrs = prKeys.filter((k) => breakerEnds.has(k.repo));
-  const prTexts = pausedPrs.length ? await loadItems(db, pausedPrs, "text") : new Map<string, never>();
-  const endsBreaker = (k: ItemKey, redMain: boolean): boolean => {
-    const ends = breakerEnds.get(k.repo);
-    if (!ends) return false;
-    const kind = rowOf(k).kind, text = prTexts.get(keyOf(k));
-    return endsMergeBreaker(ends, { number: k.number, kind, closing: closingOf(text?.closing_issues), title: text?.title ?? "", body: text?.body ?? "", redMain });
-  };
   const health = new Map<HealthLayer, Promise<boolean>>();
   const healthy = (l: HealthLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
   const deferred = deps.readLater !== undefined && db.inTransaction();
@@ -1361,7 +1493,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const neededBy = new Map<string, ItemKey>();
     const people = new Map<string, string>();
     for (const l of links.to.get(key) ?? []) {
-      if (l.source === "command") continue;
+      // A dependency within one repo (a `Depends on #N` line) asks nobody to start this item: only another repo's PRs do.
+      if (l.source === "command" || (l.hold && l.item.repo === k.repo)) continue;
       const r = dependents.get(keyOf(l.item));
       if (!r || r.goal !== "merge" || r.parked || r.state === "merged" || r.state === "closed" || linkIgnored(r.ignored, l)) continue;
       neededBy.set(keyOf(l.item), l.item);
@@ -1369,19 +1502,29 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     }
     // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
     const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
-    const waitsOn = foundOf(k).map((l): WaitLink => {
-      const st = upstreams.get(keyOf(l.on))?.state;
+    // A head whose whole file list touches no manifest only inherits its pins from its base: the base update brings the default
+    // branch's pins, so none of them is the PR's to repin (pinsInherited). Its manifest links wait on nothing and start no repin.
+    const paths = (files.get(key) ?? []).map((f) => f.path);
+    const inherited = pinsInherited(paths, prs.get(key)?.item.changed_files);
+    const waitsOn = foundOf(k).filter((l) => !(inherited && l.source === "manifest")).map((l): WaitLink => {
       const ran = repinRan(l.on);
-      return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, head: l.source === "manifest" ? l.head : null, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
+      return {
+        item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: linkState(upstreams.get(keyOf(l.on))), pin: l.pin, head: l.source === "manifest" ? l.head : null,
+        atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran, ...(l.hold ? { hold: true as const } : {}),
+      };
     });
+    for (const on of afterOf(k)) {
+      if (waitsOn.some((l) => l.hold && keyOf(l.item) === keyOf(on))) continue;
+      waitsOn.push({ item: on, source: "after", state: linkState(upstreams.get(keyOf(on))), pin: null, head: null, atHead: true, repinRan: false, hold: true });
+    }
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
-    const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests((files.get(key) ?? []).map((f) => f.path));
+    const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests(paths);
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    const offDefault = (itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
+    const offDefault = (itemHead !== null && stored?.head === itemHead && !inherited ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
       .map((p) => (p.merged ? { ...p, repinRan: repinRan({ repo: p.upstream, number: p.merged.number }) } : p));
-    const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
+    const chain = (row.kind === "pr" && row.goal === "merge" && waitsOn.length) || (row.goal !== null && waitsOn.some((l) => l.hold)) ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
     const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? []), ...offDefault.map((p) => ({ repo: p.upstream, number: 0 }))];
     const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && namedRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
@@ -1417,9 +1560,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       }
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
-    // A `do` next() starts is the automatic autorepin of a found link (a person's own `do` reads ownRunners).
+    // A `do` next() starts is the automatic autorepin of a found link or a review takeover, both routed as fix-ups (a person's own
+    // `do` reads ownRunners).
     for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, asker: askers[kind] ?? null, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
-    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: endsBreaker(k, isRedMain) });
+    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};
@@ -1428,7 +1572,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const linkFacts = linkFactsOf(k, row, tasks, itemHead);
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
     const asker = question?.taskId != null ? tasks.find((x) => x.id === question.taskId) ?? null : null;
-    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), repins, links: linkFacts, paced: pacedOf(effects) };
+    // The repo's source size limit: its own, else the instance's (src/build/source-limit.ts sourceLimit).
+    const ownSourceMax = cfg.repo(k.repo).sourceMaxMib;
+    const sourceMaxBytes = (ownSourceMax ?? cfg.sourceMaxMib) * 1024 ** 2;
+    const sourceSetting = ownSourceMax !== null ? settingKey(REPO_SETTINGS.sourceMaxMib.name, k.repo) : SETTINGS.sourceMaxMib.name;
+    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, sourceMaxBytes, sourceSetting, infra, ...(releasedAt !== null && { released: releasedAt }), layerChecks, repins, links: linkFacts, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);
@@ -1440,6 +1588,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         reviewDone: issueReviewDone(row, tasks),
         reviewEnded: issueReviewEnded(row, tasks),
         review: issueReview(tasks),
+        investigates: issueInvestigates({ labels: labelNames(it.labels), settled: settled.get(key)?.label ?? null, row, tasks }),
         plan: issuePlan(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
         closeRefused: closeRefused(effects, k, row.prNumber),
@@ -1476,23 +1625,66 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
     const touchesWorkflows = !accepted || !fork.awaiting ? !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/"))
       : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks }, deferred ? (read) => deps.readLater!(`workflows:${keyOf(k)}@${head}`, read) : undefined);
+    const seenAt = headSeenAt(head, commits.get(key) ?? [], madeHere, row);
+    // Runs a person must approve (a refused approval, workflow changes) are a question, never settled by time. A rerun in flight
+    // is not held: its effect ends it, and the facts read from a red head (noNewFailures) are read only once it ended.
+    const personApproves = !!(refusedRun ?? fork.denied) || (fork.awaiting && touchesWorkflows);
+    const forkRunsSig = fork.awaiting && approval ? runsSig(approval.runs) : undefined;
+    const approvalSent = forkRunsSig !== undefined && effects.some((e) => e.effect.kind === "approve-runs" && e.effect.key === forkApprovalKey(k, head, forkRunsSig));
+    const storedAt = atHead ? parseStoredChecks(atHead.checks) : [];
+    // A check that started, waits for an environment's approval, or is an app's check run queued with no workflow run behind it
+    // can get stuck. An Actions job still queued waits for a runner however long that takes (GitHub cancels it after a day), and
+    // a wait whose pending checks are all such jobs has no settle bound.
+    const isOptional = optionalMatcher(optionalOf(k.repo));
+    const started = storedAt.filter((c) => c.state === "pending" && !isOptional(c.name)
+      && (c.status === "running" || c.status === "waiting" || (c.status === "queued" && c.run === undefined)));
+    const since = raw && sum === raw && !personApproves && (sum.running > 0 ? started.length > 0 : fork.awaiting || sum.state === "pending")
+      ? ciStartedAt(head, seenAt, approval, effects, atHead?.ci_started_at ?? null) : null;
+    const boundMs = since ? ciSettleBoundMs(await p95Of(k.repo)) : 0;
+    // Such a check still pending past the settle bound is stuck and no longer counts as running: a required one means CI did
+    // not report at the head, one in a workflow run where a job failed holds that run, and any other (a third-party app's
+    // status) is left out.
+    let stuck: CiFacts["stuck"];
+    if (since && started.length && nowMs >= Date.parse(since) + boundMs) {
+      const failedRuns = new Set(storedAt.flatMap((c) => (c.state === "failure" && c.run !== undefined ? [c.run] : [])));
+      const names = [...new Set(started.map((c) => c.name))];
+      const inFailedRun = [...new Set(started.filter((c) => c.run !== undefined && failedRuns.has(c.run)).map((c) => c.name))];
+      const isRequired = await requiredOf(k.repo);
+      stuck = {
+        names, required: names.filter((n) => !inFailedRun.includes(n) && isRequired(n)), ...(inFailedRun.length ? { inFailedRun } : {}),
+        restart: restartAt(effects.filter((e) => isStuckRestartKey(e.effect.key ?? "")), head),
+      };
+    }
+    // With a required check stuck the head counts as not reported once no queued check is left to wait for.
+    const settledSum = (approvedRunsPending: boolean): typeof sum => {
+      if (!atHead) return ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: null });
+      const left = stuck ? storedAt.filter((c) => !started.includes(c)) : storedAt;
+      const s = ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: { head, overall: stuck ? "none" : atHead.overall, checks: left } });
+      return stuck?.required.length && s.state !== "red" && s.running === 0 ? { ...s, state: "unreported" } : s;
+    };
+    const ciSum = stuck ? settledSum(!!approval?.approved.length) : sum;
+    const held = since ? { held: { state: settledSum(false).state, since, boundMs } } : {};
     const ci: CiFacts = {
-      ...sum,
+      ...ciSum,
+      ...held,
+      ...(stuck ? { stuck } : {}),
       rerunsAtHead: reruns,
       ...(rerunAfter.length ? { rerunAfter } : {}),
       ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
-      noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
+      noNewFailures: ciSum.state !== "red" ? true : build ? false : ciSum.running > 0 || stuck?.inFailedRun ? "unknown" : await noNew(db, k.repo, head, ciSum.failing, ciSum.failingChecks, redMain, deps.readHead, deferred ? {
         given: deps.headRead,
-        missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead)),
+        missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, ciSum.failing, ciSum.failingChecks, redMain, deps.readHead)),
       } : {}),
-      ...(build ? {} : await triageAt(db, k.repo, sum, (files.get(key) ?? []).map((f) => f.path))),
+      ...(build ? {} : await triageAt(db, k.repo, ciSum, (files.get(key) ?? []).map((f) => f.path))),
       forkRunsAwaiting: fork.awaiting,
+      ...(forkRunsSig !== undefined ? { forkRunsSig } : {}),
+      ...(approvalSent ? { forkRunsApprovalSent: true as const } : {}),
       forkApprovalRefused: refusedRun ?? fork.denied,
       touchesWorkflows,
-      seenAt: headSeenAt(head, commits.get(key) ?? [], madeHere, row),
-      medianMs: sum.total === 0 && (sum.state === "pending" || sum.state === "unreported") ? await medianOf(k.repo) : null,
+      seenAt,
+      medianMs: noCheckReported(ciSum) ? await medianOf(k.repo) : null,
       restart: restartAt(effects, head),
       ...(build ? { build } : {}),
     };
@@ -1512,6 +1704,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       // A refusal of a car's landing holds only while the PR is in that car.
       && (row.mergeRefused.batch === undefined || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
+    const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
@@ -1528,10 +1721,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ejected: ejectedOf.get(key) ?? null,
       carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
-      changesRequested: changesRequestedOf(k, row),
+      changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
       reviewsUnread: reviewsUnreadOf(k),
     };
-    const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
     const facts: PrFacts = {
       ...base, kind: "pr",
@@ -1539,6 +1731,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
+        // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
+        ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
       },
       app: identity === "app",
       ...(afterUpdate ? { afterUpdate } : {}),
@@ -1626,6 +1820,24 @@ async function itemEdges(db: Db, row: ItemRow): Promise<OwnEdge[]> {
 export async function droppedPushes(db: Db, row: ItemRow, head: string): Promise<string[] | null> {
   if (row.acceptedHead === null || row.acceptedHead === head) return null;
   return pushesBetween(await itemEdges(db, row), head, row.acceptedHead);
+}
+
+/**
+ * For someone else's push to `head`: which start heads of the PR's running reviews (not post-merge) the new head holds, so those
+ * reviews go on and a delta review covers the commits after them (src/item/reduce.ts). Git and GitHub are read, so the reducer
+ * calls this before its transaction. A start the read cannot place, and every one when git fails, is left out: its review is
+ * cancelled as at a force-push.
+ */
+export async function reviewStartsUnder(db: Db, item: ItemKey, head: string): Promise<Set<string>> {
+  const none = new Set<string>();
+  if (db.inTransaction()) return none;
+  const [rows, live] = await db.together(() => Promise.all([loadItemRows(db, [item]), liveTasksMany(db, [item])]));
+  if (rows.get(keyOf(item))?.kind !== "pr") return none;
+  const starts = [...new Set((live.get(keyOf(item)) ?? []).flatMap((t) => (
+    t.state === "running" && !t.pushes && t.kind === "review" && t.scope !== "post-merge" && t.headAtStart !== null && t.headAtStart !== head ? [t.headAtStart] : []
+  )))];
+  if (!starts.length) return none;
+  return await realDeps().startsUnder(item.repo, item.number, head, starts).catch(() => new Set<string>());
 }
 
 /** The heads of our own pushes on the way from `base` up to `top` (`top` included, `base` not), or null when `top` is not reached from `base` by them alone. */

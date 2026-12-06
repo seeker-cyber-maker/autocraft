@@ -5,6 +5,7 @@ import { delayed, waitLine } from "../src/item/line.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { QUEUE_POLL_MS } from "../src/runner/core-schedule.ts";
 import { SWEEP_EVERY_MS } from "../src/item/sweep.ts";
+import { ESTIMATES_EVERY_MS } from "../src/sched/estimates.ts";
 import type { Wait } from "../src/item/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -31,6 +32,7 @@ test("the core's timers are registered with the periods the code runs on", () =>
   const every = (name: string) => CORE_TIMERS.find((x) => x.name === name)?.everyMs;
   assert.equal(every("Merge queue poll"), QUEUE_POLL_MS);
   assert.equal(every("Sweep"), SWEEP_EVERY_MS);
+  assert.equal(every("Resource estimates"), ESTIMATES_EVERY_MS);
 });
 
 test("the wait lines name the right thing", () => {

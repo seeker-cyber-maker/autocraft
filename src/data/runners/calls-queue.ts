@@ -21,7 +21,7 @@ export const RESUME_REPLACED = "replaced by the resumed run's call";
  * The running job's adoptions (src/runner/job-scope.ts): `adopted`, the calls it queued or adopted (a resumed run adopts each
  * earlier call once); `earlier`, of those, the earlier runs' calls it adopted (they belong to the run now, so a later call of it
  * does not withdraw them); `turn`, one adoption at a time, so two equal calls of one job made side by side do not adopt the same
- * earlier call.
+ * earlier call. An addition made inside a write that rolls back is undone (`adopt`).
  */
 const adoptions = scoped(() => ({ adopted: new Set<number>(), earlier: new Set<number>(), turn: Promise.resolve() as Promise<unknown> }));
 
@@ -75,10 +75,20 @@ async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
   }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id")));
   if (!r) return false;
   const a = adoptions();
-  a.adopted.add(id);
-  a.earlier.add(id);
+  adopt(db, a.adopted, id);
+  adopt(db, a.earlier, id);
   dropQueueCache(db);
   return true;
+}
+
+/**
+ * Adds call `id` to one of the job's adoption sets. Inside a caller's write the addition is undone if that write rolls back,
+ * so a write that runs again (after a deadlock or a restart) finds the call to adopt again instead of skipping it.
+ */
+function adopt(db: Db, set: Set<number>, id: number): void {
+  if (set.has(id)) return;
+  set.add(id);
+  db.afterRollback(() => set.delete(id));
 }
 
 /**
@@ -129,6 +139,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
           since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
           sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
           fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null,
+          repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
         };
       });
       const inserted: number[] = [];
@@ -137,7 +148,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
       for (const b of batches(items)) await q.run(q.k.insertInto("main.remote_call_items").values(b));
       return inserted;
     });
-    fresh.forEach(({ c, at }, i) => { ids[at] = inserted[i]!; if (c.job.jobId !== null) adoptions().adopted.add(inserted[i]!); });
+    fresh.forEach(({ c, at }, i) => { ids[at] = inserted[i]!; if (c.job.jobId !== null) adopt(db, adoptions().adopted, inserted[i]!); });
     dropQueueCache(db);
   }
   return ids as number[];
@@ -197,12 +208,13 @@ export async function withdrawCalls(db: Db, rows: { id: number; reason: string }
 }
 
 /**
- * Withdraws the open calls of a job, or of every job except resuming ones, and finishes their runs. With `keepOpenRuns` (the job
+ * Withdraws the open calls of a job, or of every job except resuming ones and the jobs `exceptJobs`, and finishes their runs. With `keepOpenRuns` (the job
  * ended for the runner's sake, not its own) the calls open task runs wait on stay (openRunCall): the task's next job takes them.
  */
-export async function withdrawJobCalls(db: Db, reason: string, jobId?: number, o: { keepOpenRuns?: boolean } = {}): Promise<number> {
+export async function withdrawJobCalls(db: Db, reason: string, jobId?: number, o: { keepOpenRuns?: boolean; exceptJobs?: readonly number[] } = {}): Promise<number> {
   return (await withdrawWhere(db, reason, Date.now(), (eb) => eb.and([eb("state", "in", ["queued", "leased"]),
     jobId === undefined ? eb("job_id", "is not", null) : eb("job_id", "=", jobId), eb("job_id", "not in", resumingJobs(db)),
+    ...(o.exceptJobs?.length ? [inList(db, "job_id", [...o.exceptJobs], "bigint", true)] : []),
     ...(o.keepOpenRuns ? [eb.not(openRunCall(db, eb, "remote_calls.id"))] : [])]))).length;
 }
 

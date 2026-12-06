@@ -385,6 +385,19 @@ export function isoMinusHours(d: D, e: Ex, hours: number): RawBuilder<string | n
     : sql`strftime('%Y-%m-%dT%H:%M:%fZ', ${x(e)}, '-' || ${n} || ' hours')`;
 }
 
+/**
+ * The database server's current UTC time plus `plusMs` (a whole number of milliseconds, may be negative), in the text form
+ * `Date.toISOString` writes. It is the clock every process of an install shares: times that processes on different machines write
+ * and compare (job leases) come from it, not from each process's own clock. SQLite runs in the process, so there it is the host's
+ * clock. `plusMs` is written into the statement text.
+ */
+export function serverIso(d: D, plusMs = 0): RawBuilder<string> {
+  const ms = Math.trunc(plusMs);
+  return pgOf(d)
+    ? sql`to_char((clock_timestamp() AT TIME ZONE 'UTC') + ${sql.lit(ms)} * interval '1 millisecond', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+    : sql`strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ${sql.lit(`${ms / 1000} seconds`)})`;
+}
+
 /** `text` with `esc` (one character), `%` and `_` escaped by `esc`: `like(db, "title", eb.val(`%${likeEscape(s)}%`), "\\")`. */
 export const likeEscape = (text: string, esc = "\\"): string => text.replaceAll(esc, esc + esc).replace(/[%_]/g, (c) => esc + c);
 

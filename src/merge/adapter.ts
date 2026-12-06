@@ -15,6 +15,7 @@ import { compareQueueRank } from "./rank.ts";
 import { instructionsOf, instructs, type Instructions } from "./changes-requested.ts";
 import { mergeDryRun } from "./dry-run.ts";
 import { trainPass, type PassOptions } from "./train/pass.ts";
+import { queueRisk } from "./train/risk.ts";
 import type { CarChange, MergeCall, MergeEvent, MergeJob, TrainPassResult } from "./train/events.ts";
 import type { TrainDeps, Waiting } from "./train/types.ts";
 
@@ -139,8 +140,9 @@ export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
 }
 
 /**
- * The queue of `rows` with each queued head's conflict resolution, which the core keeps for the merge (src/data/landing), and each
- * person's latest instruction on the item, which the landing's live review read needs (src/merge/changes-requested.ts).
+ * The queue of `rows` with each queued head's conflict resolution, which the core keeps for the merge (src/data/landing), each
+ * person's latest instruction on the item, which the landing's live review read needs (src/merge/changes-requested.ts), and each PR's
+ * stored reasons to ride in a car of its own (src/merge/train/risk.ts), so the pass, `merge queue` and the dashboard read the same.
  */
 async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Promise<MergeQueue> {
   const landing = await loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head })));
@@ -149,7 +151,8 @@ async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Prom
   const crItems = rows.map((r) => r.item).filter((i) => {
     try { return (JSON.parse(gates.get(refOf(repo, i.number))?.reviews ?? "[]") as { state?: string }[]).some((r) => r.state === "CHANGES_REQUESTED"); } catch { return false; }
   });
-  return rankQueue(repo, rows, landing, crItems.length ? await latestInstructions(db, crItems, instructs) : new Map());
+  const queue = rankQueue(repo, rows, landing, crItems.length ? await latestInstructions(db, crItems, instructs) : new Map());
+  return { repo, entries: await queueRisk(db, repo, queue.entries) };
 }
 
 /** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says, with each head's resolution. */

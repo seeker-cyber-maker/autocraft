@@ -9,13 +9,16 @@ import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { exec, type ExecResult } from "../src/github/exec.ts";
 import type { Querier } from "../src/mirror.ts";
+import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.ts";
+import { CI_CHECK_NAME } from "../src/autoci/index.ts";
+import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
 import { githubCarCi, judgeTip, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
 import { STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { coreOn } from "./helpers/core.ts";
 import { carLines } from "../src/merge/queue-view.ts";
 import { newAgainst } from "../src/mainci/no-new.ts";
-import type { TrainDeps } from "../src/merge/train/types.ts";
+import type { RerunStart, TrainDeps } from "../src/merge/train/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { tmpdir, world } from "./world-db.ts";
@@ -197,6 +200,97 @@ test("the line a car waits on follows its checks: the first check that reports r
   const stored = (await loadCarChecks(db, [car!.id])).get(car!.id)!;
   await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
   assert.deepEqual((await loadCarChecks(db, [car!.id])).get(car!.id), stored, "a read that sees the same checks leaves them as they are");
+});
+
+test("a rerun GitHub did not start gives the rerun back (also when other runs started) unless the refusal is final or has gone on too long", async () => {
+  const RATE = "HTTP 429: API rate limit exceeded";
+  const cases: { name: string; first: string | null; refuse: Record<number, string>; reruns: number; returned: RerunStart }[] = [
+    { name: "a permission refusal at the first try is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration", 2: "HTTP 403: Resource not accessible by integration" }, reruns: 0, returned: "again" },
+    { name: "a run that could not be read is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 404: Not Found" }, reruns: 0, returned: "again" },
+    { name: "one run started and another was rate limited: the refused one is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 2: RATE }, reruns: 0, returned: "again" },
+    { name: "a final refusal is the rerun used", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old", 2: "run 2 cannot be retried: it is over a month old" }, reruns: 1, returned: "used" },
+    { name: "a final refusal beside a run that started waits for that run", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old" }, reruns: 1, returned: "started" },
+    { name: "a refusal that went on past the bound is the rerun used", first: "2026-12-01T08:00:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration", 2: "HTTP 403: Resource not accessible by integration" }, reruns: 1, returned: "used" },
+    { name: "every run started", first: "2026-12-01T10:05:00.000Z", refuse: {}, reruns: 1, returned: "started" },
+  ];
+  for (const c of cases) {
+    const tip = sha("a"), member = sha("5");
+    const w = await world();
+    const db = w.db;
+    await coreOn(db);
+    await w.pr(5, { head: member });
+    const row = await ensureItemRow(db, { repo: "app", number: 5 }, "pr", NOW);
+    const by = { login: "op", at: NOW, via: "github" as const };
+    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+    const exec = async (_cmd: string, args: string[]): Promise<ExecResult> => {
+      const read = /actions\/runs\/(\d+)$/.exec(args[1] ?? "");
+      if (read) return { code: 0, stdout: JSON.stringify({ head_sha: tip, run_attempt: 1, status: "completed" }), stderr: "" };
+      if (args[0] === "run" && args[1] === "rerun") {
+        const refused = c.refuse[Number(args[2])];
+        return refused ? { code: 1, stdout: "", stderr: refused } : { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected gh ${args.join(" ")}` };
+    };
+    const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
+    const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }], state: "open" }], NOW, "t");
+    await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW, firstFailedAt: c.first, failedJob: "test" } }]);
+    const before = (await loadCars(db, [car!.id])).get(car!.id)!;
+    const took = await githubCarCi(db, deps).rerunFailed(before, [1, 2]);
+    const after = (await loadCars(db, [car!.id])).get(car!.id)!;
+    assert.equal(took, c.returned, c.name);
+    assert.equal(after.ciReruns, c.reruns, c.name);
+    if (!c.reruns) {
+      assert.equal(after.ciRerunAt, null, `${c.name}: the stamp is taken back`);
+      assert.equal(after.firstFailedAt, c.first, `${c.name}: the failure the bound counts from stays`);
+    }
+    await db.close();
+  }
+});
+
+test("a red car of one whose AutoCraft CI check failed reruns that check and waits for it within a bound; with nothing it can rerun, its rerun is used", async () => {
+  const tip = sha("a"), member = sha("5"), FAILED_AT = "2026-12-01T10:05:00Z";
+  const w = await world();
+  const db = w.db;
+  await w.repo();
+  await coreOn(db);
+  await w.pr(5, { head: member });
+  const row = await ensureItemRow(db, { repo: "app", number: 5 }, "pr", NOW);
+  const by = { login: "op", at: NOW, via: "github" as const };
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+  await saveSettings(db, [{ key: REPO_SETTINGS.ci.name, repo: "app", value: "autocraft" }], "test");
+  // The tip's workflow run passed; only AutoCraft's own CI check failed there, and its run ended failed.
+  const ownCheck = { name: CI_CHECK_NAME, status: "completed", conclusion: "failure", completed_at: FAILED_AT, details_url: "https://example.test/ci/1/log" };
+  const tips: Record<string, Tip> = { [tip]: { runs: [run(1, "completed", "success")], checks: [check("CI", "completed", "success"), ownCheck] } };
+  const deps: TrainDeps = { exec: fakeGh(tips), querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
+  const ci = githubCarCi(db, deps);
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }], state: "open" }], NOW, "t");
+  await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW } }]);
+  const runId = (await insertCiRun(db, { repo: "app", number: 9, head: tip, taskId: null, at: "2026-12-01T10:00:00.000Z" }))!;
+  assert.ok(await updateCiRun(db, runId, { state: "ended", conclusion: "failure", posted: "completed", endedAt: FAILED_AT }));
+
+  const red = await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
+  const facts = { failing: [{ id: `check:${CI_CHECK_NAME}`, check: CI_CHECK_NAME }], knownFlake: false, culprits: "none" as const, belowRunning: false, wrong: [] };
+  const params = { repo: "app", ciMs: 600_000, quietMs: 0, holdMs: 0, runs: 4, paceMs: 0, beta: 1, layer: 8, rate: 0 };
+  const before = (await loadCars(db, [car!.id])).get(car!.id)!;
+  const verdict = decideFailure(before, red, facts, params);
+  assert.ok(verdict.kind === "rerun" && !verdict.runIds.length, "the car of one is rerun, and no workflow run of its tip failed");
+  assert.equal(await ci.rerunFailed(before, verdict.runIds), "started", "the AutoCraft CI run at the tip runs again");
+  assert.equal((await loadCiRunsAt(db, [{ repo: "app", number: 9, head: tip }])).get(`app#9@${tip}`)?.state, "active");
+  const rerun = (await loadCars(db, [car!.id])).get(car!.id)!;
+  assert.ok(rerun.ciReruns > before.ciReruns, "the rerun counts as the car's one rerun");
+  // GitHub still shows the old failed check until the rerun's check is written: the car waits for it, also past the start grace.
+  const later = githubCarCi(db, { ...deps, now: () => new Date(Date.parse(NOW) + 2 * RERUN_START_GRACE_MS) });
+  const waiting = await later.read(rerun);
+  assert.deepEqual(decideFailure(rerun, waiting, facts, params), { kind: "wait", why: "rerun-running" });
+  // A rerun run that never gets a build (no room in the build queue) holds the car only within its bound: a day on, its PR is ejected.
+  const dayOn = await githubCarCi(db, { ...deps, now: () => new Date(Date.parse(NOW) + 86_400_000) }).read(rerun);
+  const late = decideFailure(rerun, dayOn, facts, params);
+  assert.ok(late.kind === "eject" && late.culprits.map((c) => c.number).join() === "5", "the car's one PR is ejected");
+
+  // With AutoCraft CI off for the repo nothing on the tip can be rerun: no pass could ever start one, so the rerun is used at once.
+  await saveSettings(db, [{ key: REPO_SETTINGS.ci.name, repo: "app", value: null }], "test");
+  assert.equal(await ci.rerunFailed(before, []), "used");
+  await db.close();
 });
 
 test("a fork run GitHub keeps at action_required after it stopped accepting approval is approved once per tip, then left to a person", async () => {

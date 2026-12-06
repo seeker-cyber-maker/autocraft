@@ -2,9 +2,10 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GIVEN_BACK, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -99,13 +100,18 @@ export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[
 /**
  * The queued tasks with the part of their item's row the routing reads (RouteRow), oldest first, for a routing pass: the tasks carry
  * no instruction or result (both null), so a task is loaded whole (loadTask) before it runs. Tasks of an item with no row are left out.
+ * `sched`: what the scheduler's score reads beside them: the item's rank score (item_rank; null: none) and whether the task's session
+ * is live and holds a workspace.
  */
-export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: RouteRow }[]> {
+export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
+    .leftJoin("item_rank as r", (j) => j.onRef("r.repo", "=", "t.repo").onRef("r.number", "=", "t.number"))
+    .leftJoin("item_sessions as ss", (j) => j.onRef("ss.id", "=", "t.session_id").on("ss.state", "=", "live").on("ss.workspace_id", "is not", null))
     .select(["t.id", "t.repo", "t.number", "t.kind", "t.scope", "t.pushes", "t.trigger", "t.requested_by", "t.requested_via", "t.head_at_start", "t.state", "t.outcome",
       "t.pushed_head", "t.tries", "t.infra_failures", "t.not_before", "t.session_id", "t.created_at", "t.ended_at",
-      "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via"])
+      "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via",
+      "r.score as rank", "ss.id as kept"])
     .where("t.state", "=", "queued").orderBy("t.created_at").orderBy("t.id"));
   const by = (login: string | null, at: string | null, via: string | null): By | null => (login === null || at === null ? null : { login, at, via: (via ?? "github") as Via });
   return rows.map((r) => ({
@@ -116,6 +122,7 @@ export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: Route
       approved: by(r.approved_by as string | null, r.approved_at as string | null, r.approved_via as string | null),
       redMain: parse<RouteRow["redMain"]>(r.red_main as string | null, null), wait: r.wait_kind === null ? null : { kind: r.wait_kind as NonNullable<RouteRow["wait"]>["kind"] },
     },
+    sched: { rank: r.rank === null || r.rank === undefined ? null : Number(r.rank), kept: r.kept !== null && r.kept !== undefined },
   }));
 }
 
@@ -129,11 +136,34 @@ export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number; atMos
   return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
-/** The item's plan tasks and issue reviews that ended with a result, oldest first: what its plans and current plan read (src/task/plan.ts). */
+/**
+ * The newest done code review (kind `review`, no post-merge, issue or investigation scope, not failed) of each PR that started at
+ * the given head, by `<repo>#<n>`; a PR with none is absent. The merge train's risk read takes its uncovered files. 1 statement per
+ * chunk of heads.
+ */
+export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head: string })[]): Promise<Map<string, Task>> {
+  const out = new Map<string, Task>();
+  if (!heads.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(heads.map((h): [string, number, string] => [h.repo, h.number, h.head]))) {
+    const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS)
+      .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_at_start")], part, ["text", "bigint", "text"]))
+      .where("kind", "=", "review").where("state", "=", "done").where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
+      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
+    // Oldest first: the newest of each PR stays.
+    for (const r of rows) { const t = taskOf(r as TaskDbRow); out.set(keyOf(t.item), t); }
+  }
+  return out;
+}
+
+/**
+ * The item's plan tasks and issue reviews (investigations included) that ended with a result, oldest first: what its plans, current
+ * plan and investigation read (src/task/plan.ts, src/task/investigate.ts).
+ */
 export async function planTasksOf(db: Db, item: ItemKey): Promise<Task[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number)
-    .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "=", "issue")])])).orderBy("id"));
+    .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "in", ["issue", "investigate"])])])).orderBy("id"));
   return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
@@ -175,8 +205,8 @@ export async function runningTasksOf(db: Db, ids: number[]): Promise<number[]> {
 /**
  * Whether a task's end leaves what started it in place: a nothing-to-do, a pushing kind that only replied, or a delta review
  * with no accepted verdict. A nothing-to-do moved the item on when it marked parts fixed (a fix that found them made), found
- * that the branch cannot take the default branch's merge (`landing`: the PR goes to a merge batch), or kept the head as it is
- * for a batch (`resolution`).
+ * that the branch cannot take the default branch's merge (`landing`: the PR goes to a merge batch), kept the head as it is
+ * for a batch (`resolution`), or found that a car's base takes no resolution (`carBase`: the PR goes back to the merge queue).
  */
 /** The landing an older release kept in a task's result (`forkWorkflows`, `pushDenied`), which its tries still read as progress. */
 const legacyLanding = (result: TaskResult | null): boolean => {
@@ -185,7 +215,7 @@ const legacyLanding = (result: TaskResult | null): boolean => {
 };
 
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution && !legacyLanding(result);
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution && !result?.carBase && !result?.unclean && !legacyLanding(result);
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
@@ -207,9 +237,14 @@ export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes:
  * created at or after it, still live, or with a run that ended at or after it. A task queued before the reset keeps
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
- * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. Not counted:
- * AutoCraft's own faults (FaultEnd), progress stops, and the newest run of a running task, whose end the reducer is applying
- * now. A progress stop the retry rule did not let go on (its task had a stop that went on already) was a failed work try.
+ * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
+ * bound counts those ends since the newest outcome or stop that went on (`infraBound`) and the newest same-error streak of one
+ * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
+ * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
+ * is still pending does not reset it either. Not counted:
+ * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
+ * a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
+ * that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
  * ended, it no longer counts, so the step is tried again under the new code, unless the newest counted try of its key was
@@ -231,6 +266,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.trigger", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
+    // Only infra ends need their data here (movedEnd): an outcome end's holds its whole result.
+    .select((eb) => eb.case().when("r.end_kind", "=", "infra").then(eb.ref("r.end_data")).else(null).end().as("end_data"))
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
   const endedSince = new Set(runRows.filter((r) => since !== null && r.ended_at !== null && (r.ended_at as string) >= since).map((r) => Number(r.task_id)));
@@ -239,14 +276,20 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const out: Partial<Record<TriesKey, Tries>> = {};
   const keyOfTask = new Map<number, TriesKey>();
   const running = new Set<number>();
+  // Queued or running tasks: the infra bound counts all their ends, also those before `since`.
+  const live = new Set<number>();
   // The `tries` of each counted task that runs may still take off `work`: a failed run whose end the reducer never applied raised none.
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
+  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak.
+  const atBound = new Set<number>();
   for (const t of taskRows) {
     const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
     const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
+    if (t.state === "done" && parse<TaskResult | null>(t.result as string | null, null)?.cannot?.rule === "infra-repeats") atBound.add(Number(t.id));
     if (t.state === "running") running.add(Number(t.id));
+    if (t.state === "queued" || t.state === "running") live.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
     triesLeft.set(Number(t.id), Number(t.tries));
@@ -255,6 +298,11 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const result = parse<TaskResult | null>(t.result as string | null, null);
     const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
     if (t.kind === "update" && trigger.notOurs) (e.updatedFor ??= []).push(trigger.notOurs.main);
+    if (t.kind === "update" && t.state === "done") {
+      if (result?.unclean) e.unclean = { taskId: Number(t.id), base: result.unclean.base };
+      else delete e.unclean;
+    }
+    if (t.kind === "conflict" && t.state === "done" && t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;
     const notOurs = t.state === "done" && notOursEnd(shape, t.outcome as Task["outcome"], result);
     if (notOurs) (e.notOurs ??= []).push({ taskId: Number(t.id), tests: trigger.failingTests ?? [] });
     const stalled = t.state === "done" && !notOurs && endsWithoutProgress(shape, t.outcome as Task["outcome"], result);
@@ -282,16 +330,35 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     // A progress stop is never an own fault.
     const stopped = r.end_kind === "infra" && isStopLayer(r.layer as string | null);
     const unread = r.end_kind === "infra" && r.layer === UNREAD_LAYER;
-    const own = !stopped && !unread && ownFault(r);
+    // A source over its size limit is no try and no infra failure; only the newest end's reading holds the item (lastSource).
+    const sourceSize = r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER;
+    const own = !stopped && !unread && !sourceSize && ownFault(r);
     const before = wentOn.get(taskId) ?? 0;
     if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
     // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
     const countedStop = stopped && before >= STOPS_CONTINUED_MAX;
-    // A call its bound Task Runner gave back says nothing about the task or a layer (retry.ts): it never counts, also for runs before this rule.
-    const givenBack = r.end_kind === "infra" && r.layer === "runner" && String(r.error ?? "").startsWith(GIVEN_BACK);
-    if (r.end_kind === "infra" && !stopped && !own && !givenBack && (since === null || ended >= since) && !applying) {
-      if (unread) e.unread = (e.unread ?? 0) + 1;
-      else e.infra += 1;
+    // A call its bound Task Runner gave back, or a report lost with its session, says nothing about the task or a layer
+    // (retry.ts): it never counts, also for runs before this rule.
+    // A head the PR had left before the run read its diff (InfraEnd.movedTo): the reducer cancelled the task, so it says nothing
+    // about a layer either.
+    const givenBack = r.end_kind === "infra" && ((r.layer === "runner" && (String(r.error ?? "").startsWith(GIVEN_BACK) || String(r.error ?? "").startsWith(REPORT_LOST))) || movedEnd(r));
+    const inWindow = (since === null || ended >= since) && !applying;
+    // The infra bound's window: a live task's ends count whatever moved `since`, so a task that stays queued cannot rerun for days.
+    const boundWindow = (live.has(taskId) || since === null || ended >= since) && !applying;
+    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize) {
+      if (inWindow) e.infra += 1;
+      if (boundWindow && !String(r.error ?? "").startsWith(NO_ROOM)) {
+        e.infraBound = (e.infraBound ?? 0) + 1;
+        const k = infraErrorKey(String(r.error ?? "")), s = e.sameInfra;
+        const goesOn = s !== undefined && s.key === k && (s.taskId === taskId || s.carries === true);
+        e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
+      }
+    } else if (r.end_kind === "infra" && unread && !givenBack && inWindow) e.unread = (e.unread ?? 0) + 1;
+    // Only an outcome or a stop the next run went on from ends the bound: a dropped stop started over at the seed, and a pending
+    // one may still be dropped.
+    else if ((r.end_kind === "outcome" || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
+      delete e.sameInfra;
+      delete e.infraBound;
     }
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
@@ -304,13 +371,19 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
       if (own && releasedAt !== null && ended < releasedAt) releasable.set(key, (releasable.get(key) ?? 0) + 1);
       else if (own) e.own = (e.own ?? 0) + 1;
     } else if (r.end_kind === "outcome" && stalledTasks.has(taskId) && newest.get(taskId) === Number(r.id)) tried(key, ended, false);
-    if (e.lastEndedAt === undefined || ended >= e.lastEndedAt) {
+    // A call given back or a lost report is no end of the task's: the newest end before it still decides the infra hold.
+    if (!givenBack && (e.lastEndedAt === undefined || ended >= e.lastEndedAt)) {
       e.lastEndedAt = ended;
       delete e.lastLayer;
       delete e.lastFault;
       delete e.lastUnread;
+      delete e.lastSource;
       if (r.end_kind === "infra" && own) e.lastFault = true;
       else if (unread) e.lastUnread = (r.error as string | null) ?? "";
+      else if (sourceSize) {
+        const d = parse<Partial<SourceSizeData>>(r.end_data as string | null, {});
+        if (d.head && (d.on === "pr" || d.on === "default") && typeof d.bytes === "number") e.lastSource = { head: d.head, on: d.on, bytes: d.bytes, setting: d.setting ?? "" };
+      }
       else if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
     }
   }
@@ -324,9 +397,10 @@ type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; requested_workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
+  merged_default: string | null;
 };
-/** Every column but pass_record, which only a resumed try reads (loadPassRecord). */
-const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record");
+/** Every column but pass_record, which only a resumed try reads (loadPassRecord), and steer_record, which only a review run's steering reads, before and after each of its turns and at its end (loadSteerRecord). */
+const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record" && c !== "steer_record");
 
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
@@ -337,6 +411,18 @@ type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pu
  */
 export const UNREAD_LAYER = "diff-unread";
 type UnreadData = { head: string };
+/**
+ * A source over its size limit (SourceSizeEnd) is stored as end_kind `infra` with this layer, which no InfraLayer takes, as an
+ * unread diff is: no try and no infra failure. Its error is the end's `error`, the rest is in `end_data`.
+ */
+export const SOURCE_SIZE_LAYER = "source-size";
+type SourceSizeData = Omit<SourceSizeEnd, "end" | "error">;
+
+/** What `end_data` holds for an infra end that names the live head its diff read found (InfraEnd.movedTo). */
+type InfraData = { movedTo?: string };
+/** Whether a run's stored end is an infra end that names the live head its diff read found (InfraEnd.movedTo). */
+const movedEnd = (r: { end_kind: string | null; end_data: string | null }): boolean =>
+  r.end_kind === "infra" && typeof parse<InfraData>(r.end_data, {}).movedTo === "string";
 
 /** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
 type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
@@ -355,8 +441,13 @@ function endOf(r: RunDbRow): RunEnd | null {
     return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
   }
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
+  if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
   const own = ownFault(r);
-  if (r.end_kind === "infra") return own ? { end: "fault", error: r.error ?? "" } : { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
+  if (r.end_kind === "infra") {
+    if (own) return { end: "fault", error: r.error ?? "" };
+    const movedTo = parse<InfraData>(r.end_data, {}).movedTo;
+    return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "", ...(typeof movedTo === "string" && { movedTo }) };
+  }
   const d = parse<OutcomeData>(r.end_data, {});
   if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}), ...(own ? { own: true as const } : {}) };
   return { end: "outcome", outcome: r.outcome as "pushed", result: d.result ?? { summary: "" }, ...(d.pushedHead ? { pushedHead: d.pushedHead } : {}) };
@@ -368,6 +459,7 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.requested_workspace_id !== null && { requestedWorkspaceId: r.requested_workspace_id }),
   claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost),
   ...(Number(r.cost_unreported) > 0 && { costUnreported: Number(r.cost_unreported) }), transcript: r.transcript,
+  ...(r.merged_default !== null && { mergedDefault: r.merged_default }),
 });
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
@@ -391,10 +483,15 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   // a rollback to the release before the fault column reading both as AutoCraft's own; drop it after the next deploy after
   // 2026-12-07 (with ownFault's layer test).
   const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
-  if (end.end === "infra" || end.end === "fault") error = end.error;
-  else if (end.end === "unread") {
+  if (end.end === "infra" || end.end === "fault") {
+    error = end.error;
+    if (end.end === "infra" && end.movedTo !== undefined) endData = json({ movedTo: end.movedTo } satisfies InfraData);
+  } else if (end.end === "unread") {
     error = end.error;
     endData = json({ head: end.head } satisfies UnreadData);
+  } else if (end.end === "source-size") {
+    error = end.error;
+    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting } satisfies SourceSizeData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
@@ -405,14 +502,19 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => {
     const ended = (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
     // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
     }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
-    // The run's journal serves only its own next job; a later try starts its stages afresh.
-    if (ended) await q.run(q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id));
+    // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
+    // end stays (pruneStages takes it later): its push may have landed before the cut, and the task's next run finds it there
+    // (src/task/session.ts headMovedEnd).
+    if (ended) {
+      const rows = q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id);
+      await q.run(end.end !== "infra" ? rows : rows.where((eb) => eb.not(eb.and([eb("stage", "like", `${GATE_STAGE_PREFIX}%`), eb("result", "is", null)]))));
+    }
     return ended;
   });
 }
@@ -459,6 +561,12 @@ export async function loadRun(db: Db, id: number): Promise<TaskRun | null> {
   return r ? runOf(r as RunDbRow) : null;
 }
 
+/** Records the default-branch head an open update run merged (TaskRun.mergedDefault). 1 statement. */
+export async function pinMergedDefault(db: Db, runId: number, sha: string): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ merged_default: sha }).where("id", "=", runId).where("ended_at", "is", null))));
+}
+
 /** The runs of each task, oldest first; one statement. */
 export async function runsOfTasks(db: Db, taskIds: readonly number[]): Promise<Map<number, TaskRun[]>> {
   const out = new Map<number, TaskRun[]>();
@@ -488,11 +596,14 @@ export async function taskStops(db: Db, taskId: number, exclude: number | null =
   return stopsOfRuns(await runsOf(db, taskId), exclude);
 }
 
-/** Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). 1 statement. */
+/**
+ * Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). A stop that went on stays so: the run
+ * after an infra end looks at the same pending stop again, and its workspace may be gone by then. 1 statement.
+ */
 export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
-    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS))));
+    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS.filter((l) => l !== STOP_LAYERS.wentOn)))));
 }
 
 /** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */
@@ -518,22 +629,41 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
  * The runs claimed and not ended: their login, what decides where they run (src/runner/core-route.ts runLane), and `calling`: the
  * run is about to take one of its runner's call slots, as its current call is queued and not yet leased, its workspace is ready
  * and it has made no call yet, or it was claimed within FIRST_CALL_WAIT_MS and has neither (so one routing pass after another does
- * not bind the same room again while its pod starts). A run whose call is leased (counted among the leases), whose pod is slow to
- * start, or that works between calls (a build, a check, a push) is not calling.
+ * not bind the same room again while its pod starts). A run in its passes (no main call, and a pass record that names calls) is
+ * calling only while one of its pass calls is queued on its own login: a leased pass call is counted among the leases, a finished
+ * one takes no slot, and one queued on another login is not this login's. The workspace rule applies only to a run with neither a
+ * main call nor pass calls. A run whose call is leased (counted among the leases), whose pod is slow to start, or that works
+ * between calls (a build, a check, a push) is not calling.
  */
 export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at"])
+    .select((eb) => ["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
+      // The record holds the whole saved plan; only a run with no main call reads it, so no other run's is fetched.
+      eb.case().when("r.call_id", "is", null).then(eb.ref("r.pass_record")).else(null).end().as("pass_record")])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
-  const callIds = [...new Set(rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])))];
-  const queued = new Set(callIds.length
-    ? (await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", callIds, "bigint")).where("state", "=", "queued"))).map((c) => Number(c.id))
-    : []);
-  return rows.map((r) => ({
-    login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
-    calling: r.call_id ? queued.has(Number(r.call_id)) : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
-  }));
+  // Each run's pass calls (task_runs.pass_record), with the login each was placed on; only runs with no main call read them.
+  const passCalls = rows.map((r) => {
+    if (r.call_id) return [];
+    const calls = parse<Partial<PassRecord> | null>(r.pass_record as string | null, null)?.calls;
+    return calls && typeof calls === "object"
+      ? Object.values(calls).flatMap((c) => (c && typeof c.call === "string" && /^\d{1,15}$/.test(c.call) ? [{ id: Number(c.call), login: c.login ?? null }] : []))
+      : [];
+  });
+  const callIds = [...new Set([...rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])), ...passCalls.flatMap((cs) => cs.map((c) => c.id))])];
+  const queued = new Set<number>();
+  for (const part of kx.chunks(callIds)) {
+    for (const c of await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", part, "bigint")).where("state", "=", "queued"))) queued.add(Number(c.id));
+  }
+  return rows.map((r, i) => {
+    const own = (r.login as string).toLowerCase(), passes = passCalls[i]!;
+    return {
+      login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
+      calling: r.call_id ? queued.has(Number(r.call_id))
+        : passes.length ? passes.some((c) => queued.has(c.id) && (c.login === null || c.login.toLowerCase() === own))
+        : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
+    };
+  });
 }
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a
@@ -546,6 +676,53 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
     .where((eb: any) => eb.not(eb.exists(eb.selectFrom("task_runs as n").select(eb.lit(1).as("one")).whereRef("n.task_id", "=", "r.task_id").whereRef("n.id", ">", "r.id"))));
   if (o?.taskId !== undefined) sel = sel.where("r.task_id", "=", o.taskId);
   return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
+}
+
+/**
+ * The agent run of each remote call among `callIds` (task_runs.call_id) that has one (remote_calls.run_id): the run whose
+ * transcript is at `/agents/<run>/transcript`. Ids that are not remote call numbers are skipped.
+ */
+export async function agentRunsOfCalls(db: Db, callIds: readonly (string | null)[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const ids = [...new Set(callIds.filter((c): c is string => c !== null && /^\d{1,15}$/.test(c)).map(Number))];
+  if (!ids.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(ids)) {
+    for (const r of await q.all(q.k.selectFrom("main.remote_calls").select(["id", "run_id"]).where(kx.inList(db, "id", part, "bigint")).where("run_id", "is not", null))) {
+      out.set(String(r.id), Number(r.run_id));
+    }
+  }
+  return out;
+}
+
+/** A task's newest run: its id and whether it is open; null when the task has none. */
+export async function newestRunOf(db: Db, taskId: number): Promise<{ id: number; open: boolean } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("task_runs").select(["id", "ended_at"]).where("task_id", "=", taskId).orderBy("id", "desc").limit(1));
+  return r ? { id: Number(r.id), open: r.ended_at === null } : null;
+}
+
+/**
+ * Running tasks with no open run whose newest run ended before `endedBefore`, or that never had one: no executor ends them, and
+ * no end the reducer applied moved them (the sweep corrects them, src/item/sweep.ts). Each with its item and its newest run.
+ */
+export async function strandedTasks(db: Db, endedBefore: string): Promise<{ taskId: number; item: ItemKey; runId: number | null }[]> {
+  const q = queryDb(db);
+  const running = await q.all(q.k.selectFrom("main.tasks").select(["id", "repo", "number"]).where("state", "=", "running").orderBy("id"));
+  if (!running.length) return [];
+  const runs = await q.all(q.k.selectFrom("task_runs").select(["id", "task_id", "ended_at"]).where(kx.inList(db, "task_id", running.map((r) => Number(r.id)), "bigint")));
+  const newest = new Map<number, { id: number; endedAt: string | null }>();
+  for (const r of runs) {
+    const id = Number(r.id), taskId = Number(r.task_id);
+    if ((newest.get(taskId)?.id ?? -1) < id) newest.set(taskId, { id, endedAt: r.ended_at === null ? null : String(r.ended_at) });
+  }
+  const out: { taskId: number; item: ItemKey; runId: number | null }[] = [];
+  for (const t of running) {
+    const n = newest.get(Number(t.id));
+    if (n && (n.endedAt === null || n.endedAt >= endedBefore)) continue;
+    out.push({ taskId: Number(t.id), item: { repo: t.repo, number: Number(t.number) }, runId: n?.id ?? null });
+  }
+  return out;
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";

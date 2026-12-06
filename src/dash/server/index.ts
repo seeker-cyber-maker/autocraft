@@ -945,14 +945,14 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const failed = errors as Map<string, string> | null;
         if (!out.lease && out.reason === undefined && failed?.size) out.reason = [...failed.values()][0];
         // How long the claim waited for a call, so a latency measurement can leave it out.
-        return reply(200, { ...out, encodings: [...ENCODINGS], ...(await servedHelperVersion().then((v) => v && { currentHelper: v }, () => undefined)) } satisfies ClaimReply, { "x-held-ms": String(heldMsOf(out)) });
+        return reply(200, { ...out, encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies ClaimReply, { "x-held-ms": String(heldMsOf(out)) });
       }
       if (path === ROUTES.status) {
         const caller = await runner();
         if (!caller) return;
         if (!remoteStatusLimit.allow(String(caller.tokenId))) return tooMany();
         await storeStatus(db, caller.tokenId, caller.login, parseStatus(await readRemoteJson(req)));
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS] } satisfies StatusReply);
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {
@@ -978,7 +978,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const b = await remote.bundleOf(db, bearer);
         return b ? reply(200, b) : gone();
       }
-      if (path === ROUTES.heartbeat) return await remote.heartbeat(db, bearer, await readRemoteJson(req)) ? reply(200, { ok: true }) : gone();
+      if (path === ROUTES.heartbeat) {
+        const beat = await remote.leaseHeartbeat(db, bearer, await readRemoteJson(req));
+        return beat ? reply(200, beat) : gone();
+      }
       if (path === ROUTES.release) return await remote.releaseCall(db, bearer, await readRemoteJson(req)) ? reply(200, { ok: true }) : gone();
       if (path === ROUTES.submit) {
         const out = await remote.submitCall(db, bearer, await readRemoteJson(req, SUBMIT_BODY_LIMIT));
@@ -1080,6 +1083,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const { mtimeMs } = await stat(HELPER_FILE);
     if (helperVersionCache?.mtimeMs !== mtimeMs) helperVersionCache = { mtimeMs, version: /export const HELPER_VERSION = "([^"]+)"/.exec(await readFile(HELPER_FILE, "utf8"))?.[1] ?? null };
     return helperVersionCache.version;
+  }
+
+  /** The `currentHelper` field of the claim and status replies: the served runner version, or nothing when it cannot be read. */
+  async function currentHelperField(): Promise<{ currentHelper?: string }> {
+    const v = await servedHelperVersion().catch(() => null);
+    return v ? { currentHelper: v } : {};
   }
 
   /** GET or HEAD of the helper script. */

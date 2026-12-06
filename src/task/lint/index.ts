@@ -5,9 +5,11 @@
 import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
+import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
+import { CLIPPY_COMMAND } from "../../worker/rust-targets.ts";
 import type { Db } from "../../db/index.ts";
 
 export const CLIPPY_ARTIFACT = "clippy.txt";
@@ -17,8 +19,9 @@ export const LINT_FILES_MAX = 40;
 /** Characters of one diagnostic's rendered text kept for the model. */
 const RENDERED_CAP = 2000;
 
-// The step ends in `true`: clippy exits non-zero on findings, and the artifacts must come back either way.
-const CLIPPY_SCRIPT = `cargo clippy --offline --locked --workspace --all-targets --message-format=json -- -D warnings > /out/${CLIPPY_ARTIFACT} 2> /out/${CLIPPY_ERR_ARTIFACT}; true`;
+// The step ends in `true`: clippy exits non-zero on findings, and the artifacts must come back either way. The JSON message
+// format changes only the output, not what cargo builds, so the warm producer's units still match.
+const CLIPPY_SCRIPT = `${CLIPPY_COMMAND.replace(" -- ", " --message-format=json -- ")} > /out/${CLIPPY_ARTIFACT} 2> /out/${CLIPPY_ERR_ARTIFACT}; true`;
 
 /** The paths of the patch's `.rs` files, new side (deleted files excluded). */
 export function changedRsFiles(patch: string): string[] {
@@ -47,8 +50,9 @@ export type Finding = { level: "warning" | "error"; code: string | null; message
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
  * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran), "network" when the
  * dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
+ * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf).
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network" } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
 
 /** Lines each file's patch adds or changes, by new-side line number. */
 export function patchLines(patch: string): Map<string, Set<number>> {
@@ -150,7 +154,10 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   const t = (await loadTasks(db, [taskId])).get(taskId);
   if (!t) return { kind: "infra-failed", reason: "the lint task is gone" };
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
-  if (t.results.length === 0) return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace" };
+  if (t.results.length === 0) {
+    const source = sourceRefusalOf(t);
+    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
+  }
   const killed = t.results.find((r) => r.timedOut || r.oomKilled);
   if (killed) return { kind: "infra-failed", reason: `the lint task's ${killed.step} step ${killed.timedOut ? "timed out" : "ran out of memory"}` };
   const failedStep = t.results.find((r) => r.exitCode !== 0);

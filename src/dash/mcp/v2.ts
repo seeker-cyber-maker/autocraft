@@ -11,10 +11,12 @@ import { view, views } from "../../item/view.ts";
 import { itemId, type ItemKey, type View } from "../../item/contract.ts";
 import { loadItems } from "../../data/mirror/index.ts";
 import { loadQuiet } from "../../data/security/index.ts";
+import { agentRunsOfCalls, runsOf } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
 import { historyFor } from "../api/v2/common.ts";
 import { visibleTo } from "../api/visible.ts";
+import { itemRunnerReasons } from "../api/v2/runners.ts";
 import type { User } from "../types.ts";
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
@@ -25,21 +27,50 @@ export function viewData(v: View, staff = false): Record<string, unknown> {
     item: refOf(v.item), kind: v.kind, state: v.label, line: v.line, delayed: v.delayed, goal: v.goal, fullReview: v.fullReview, weight: v.weight,
     people: v.people,
     question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
-    parts: v.parts, task: v.task, queue: v.queue, link: v.link ? refOf(v.link) : null,
+    parts: v.parts, task: v.task, queue: v.queue, wait: v.wait ? { resource: v.wait.resource, text: v.wait.text, ...(staff && { order: v.wait.order }) } : null, link: v.link ? refOf(v.link) : null,
     ...(v.plan && { plan: { revision: v.plan.rev, head: v.plan.head, current: v.plan.current, ...v.plan.plan } }), planned: v.planned,
+    ...(v.investigation && { investigation: { task: v.investigation.taskId, head: v.investigation.head, ...v.investigation.investigation } }),
     history: historyFor(v.history, staff).slice(-10),
   };
 }
 
-/** `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a viewer its state only. */
-export async function getItemV2(db: Db, user: User, item: ItemKey): Promise<{ header: string; data: Record<string, unknown> } | null> {
-  const v = await view(db, item);
+/** One try of the shown task, as get_item gives it to operators and maintainers: `transcript` is null before the try made a model call. */
+type TryData = { try: number; runner: string | null; claimedAt: string; endedAt: string | null; transcript: string | null };
+
+/**
+ * The tries of a task, oldest first, each with the dashboard link of its transcript: the agent run of its latest model call
+ * (remote_calls.run_id), as the item page's "Transcript of try N" links it; live while the try runs.
+ */
+async function triesOf(db: Db, taskId: number, link: (path: string) => string): Promise<TryData[]> {
+  const runs = await runsOf(db, taskId);
+  const agentRuns = await agentRunsOfCalls(db, runs.map((r) => r.callId));
+  return runs.map((r) => {
+    const run = r.callId === null ? undefined : agentRuns.get(r.callId);
+    return { try: r.try, runner: r.runner?.login ?? null, claimedAt: r.claimedAt, endedAt: r.endedAt, transcript: run === undefined ? null : link(`/agents/${run}/transcript`) };
+  });
+}
+
+/**
+ * `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a viewer its state only. Operators and
+ * maintainers, who may read transcripts, also get the shown task's tries with their transcript links (`link` makes a dashboard
+ * path a URL), and the running try's link in the header. Staff also get `runners`: for each queued model task, whether each Task
+ * Runner login its route considers takes it now and why not.
+ */
+export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (path: string) => string }): Promise<{ header: string; data: Record<string, unknown> } | null> {
+  const v = await view(db, item, { waits: true });
   const ref = refOf(item);
   if (!v) return null;
   const staff = user.role === "operator" || user.role === "maintainer";
   if (!staff && (await loadQuiet(db, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
   const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
-  return { header: `${ref}: ${v.line}${ask}`, data: viewData(v, staff) };
+  const runners = staff ? await itemRunnerReasons(db, item) : [];
+  const data = { ...viewData(v, staff), ...(runners.length && { runners }) };
+  const wait = v.wait ? ` ${v.wait.text}${staff ? ` ${v.wait.order}` : ""}` : "";
+  if (!staff || !v.task) return { header: `${ref}: ${v.line}${wait}${ask}`, data };
+  const tries = await triesOf(db, v.task.id, o.link);
+  const live = tries.findLast((x) => x.endedAt === null && x.transcript !== null);
+  const transcript = live ? `\n${t("Transcript of try {n} (live): {url}", { n: live.try, url: live.transcript! })}` : "";
+  return { header: `${ref}: ${v.line}${wait}${ask}${transcript}`, data: { ...data, task: { ...v.task, tries } } };
 }
 
 /** `my_items`: the open questions addressed to the user, the notes to them they have not read, and the user's own open items, newest first. */
@@ -105,8 +136,13 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
   return { ok: true, text: lines.join("\n") };
 }
 
-/** The options of an agent's request: its user's write check, and a `do` no runner can take soon is refused at once. */
-const agentOptions = (user: User, ro: RequestOptions): RequestOptions => ({ ...ro, canWrite: (repo) => user.canWrite(repo), refuseWithoutRunner: true });
+/**
+ * The options of an agent's request: its user's write check and why that check could not read the permission, and a `do` no
+ * runner can take soon is refused at once.
+ */
+const agentOptions = (user: User, ro: RequestOptions): RequestOptions => ({
+  ...ro, canWrite: (repo) => user.canWrite(repo), permissionError: async (repo) => (await user.permissionError?.(repo)) ?? null, refuseWithoutRunner: true,
+});
 
 /** `ro`: tests replace the store. */
 async function agentRequest(db: Db, user: User, req: Request, ro: RequestOptions = {}): Promise<string> {

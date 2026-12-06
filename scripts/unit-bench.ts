@@ -1,6 +1,7 @@
 // Counts the round trips and times of the runner's and the Task Runners' units of work on a Postgres database with
 // synthetic data, through the latency proxy: the runner tick, the claim (with and without a lease), the caller poll, the
-// runner snapshot, the queue view, the sync, a job's start and a classify chunk. Dev only; it never reads a real database.
+// runner snapshot, the queue view, the sync, a job's start, the effects job and a classify chunk. Dev only; it never
+// reads a real database.
 //
 //   node --no-warnings scripts/unit-bench.ts <postgres admin url> [--delay MS] [--only SUBSTR] [--sql] [--dump FILE]
 //
@@ -55,7 +56,7 @@ async function insertAll(db: Db, table: string, rows: Record<string, unknown>[])
 
 async function seed(db: Db): Promise<{ callers: Caller[]; calls: number[]; running: number[] }> {
   const q = queryDb(db);
-  // The repos a new database tracks by default.
+  // Start from no repos, whatever the database held before.
   await q.run(q.k.deleteFrom("tracked_repos"));
   await q.run(q.k.deleteFrom("repos"));
   await insertAll(db, "repos", repos.map((name) => ({ name, visibility: "public", synced_at: iso(5), high_water: iso(10) })));
@@ -221,6 +222,42 @@ try {
       const r = await q.get(q.k.selectFrom("jobs").select(["state", "summary", "db_round_trips", "db_statements"]).where("id", "=", id));
       if (i === 3) console.log(`${"job start and end, step does nothing".padEnd(34)} ${Math.round(runs.sort((a, b) => a - b)[1]!)} ms (connection included), ${r!.db_round_trips} trips and ${r!.db_statements} statements in the metered part; ${r!.summary}`);
     }
+  }
+
+  // ---- the effects job ----
+  // A status comment and a merge check due for each of EFFECT_PRS started PRs queued in one repo whose merge check is on, sent by
+  // the effects step through the real writers on a fake GitHub; no CI read, no merge pass.
+  if (!only || "effects job".includes(only)) {
+    const EFFECT_PRS = 10, effectRepo = repos[1]!;
+    const { effectsStep } = await import("../src/runner/core-steps.ts");
+    const { installEffectWriters } = await import("../src/effects/outbox.ts");
+    const { writeStatusComment } = await import("../src/prstatus/write.ts");
+    const { writeMergeCheck } = await import("../src/merge/check.ts");
+    let made = 0;
+    const exec = async (_cmd: string, args: string[]) => ({ code: 0, stderr: "", stdout: args.some((a) => a.includes("check-runs")) ? JSON.stringify({ id: ++made }) : `https://github.com/storytold/${effectRepo}/pull/1#issuecomment-${++made}\n` });
+    const mint = async () => "bench-token";
+    installEffectWriters({
+      "status-comment": (d, e, row) => writeStatusComment(d, e, row, { exec: exec as never, mint }),
+      "merge-check": (d, e, row, batch) => writeMergeCheck(d, e, row, { exec: exec as never, mint, ...(batch && { batch }) }),
+    });
+    const prs = Array.from({ length: PRS }, (_, i) => i).filter((i) => repoOf(i) === effectRepo && i >= 20).slice(0, EFFECT_PRS);
+    const q = queryDb(seedDb);
+    await insertAll(seedDb, "settings", [{ key: "core_v2", value: "1" }, { key: `merge_check:${effectRepo}`, value: "on" }]);
+    await insertAll(seedDb, "item_state", prs.map((i) => ({ repo: effectRepo, number: 1000 + i, kind: "pr", state: "waiting", goal: "merge", started_by: "mt1", started_at: iso(50), started_via: "dashboard",
+      approved_by: "mt1", approved_at: iso(50), accepted_head: `h${i}`, wait_kind: "ci", wait_ref: `queue:${effectRepo}`, wait_since: iso(40), merge_head: `h${i}`, merge_mode: "direct", merge_queued_at: iso(40), updated_at: iso(40) })));
+    const effects = async (): Promise<void> => {
+      await q.run(q.k.deleteFrom("effects"));
+      await q.run(q.k.deleteFrom("merge_checks"));
+      await q.run(q.k.deleteFrom("pr_status_comments"));
+      const at = new Date().toISOString();
+      await insertAll(seedDb, "effects", prs.flatMap((i) => {
+        const item = { repo: effectRepo, number: 1000 + i };
+        const status = { item, as: null, key: `bench-status:${i}:${at}`, kind: "status-comment", line: `Waiting ${at}`, body: `Waiting ${at}` };
+        const check = { item, as: null, key: null, kind: "merge-check", head: `h${i}`, status: "in_progress", text: "In the merge queue" };
+        return [status, check].map((e) => ({ repo: effectRepo, number: item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: null, state: "pending", tries: 0, next_at: at, created_at: at }));
+      }));
+    };
+    await unit(`effects job: ${EFFECT_PRS * 2} writes`, () => quiet(() => effectsStep(db, new Date().toISOString(), { querier: null, merge: { run: async () => ({ events: [], batches: [] }) } as never })), { before: effects, runs: 3 });
   }
 
   // ---- classify ----

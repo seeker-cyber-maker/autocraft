@@ -28,6 +28,8 @@ export type NewCall = {
   lane?: CallLane;
   /** The workspace whose tools the call uses (remote_calls.workspace_id). */
   workspaceId?: number;
+  /** The repos a Task Runner's user needs write permission on, stored for the call (remote_calls.repos); absent: its items' repos and its job's repo. */
+  repos?: string[];
 };
 /**
  * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the Task Runner login and credential
@@ -112,10 +114,14 @@ export type RunnerSnapshot = {
 };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;
+  /** The repos the call names for eligibility (callRepos): its stored list, else its items' repos and its job's repo. */
+  repos: string[];
   secretHash: string; tokenId: number | null; tier: Tier; model: string | null; askedModel: string; step: string; attempt: number; maxAttempts: number;
   leasedAt: number | null; parentId: number | null; forLogin: string | null; refusals: number; setupRetries: number;
   /** The lease's own time limit when it was cut below the call's (LeaseRequest.timeoutMs), and when its run started. */
   leaseTimeoutMs: number | null; startedAt: number | null;
+  /** The call's own time limit (`timeout_ms`, the bundle's cap). */
+  timeoutMs: number;
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;
@@ -139,7 +145,7 @@ export type LeaseSource = {
   bundle: string; baseStdin: string | null; jobId: number | null; step: string; stage: number; promptId: string; promptVersion: string; askedModel: string; items: ItemRef[];
 };
 /** What a lease records of the claim. */
-export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean };
+export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean; /** The lease can be steered (remote_calls.steer). */ steer?: boolean };
 export type LeaseRequest = {
   id: number; caller: ClaimCaller; claim: LeaseClaim; model: string; now: number;
   /** Leases the calling runner may hold outside the own lane (null: no limit), and its user's interactive-lane leases. A lane lease counts toward no limit but its own. */

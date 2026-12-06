@@ -4,7 +4,10 @@
 // size: a diff GitHub does not serve is read from git, and one over a read's size gets a file index in the prompt
 // (src/task/review/prompts.ts). Commits that cannot be told apart from the rest of the PR are judged in the whole diff.
 import type { Db } from "../../db/index.ts";
-import type { KindContext, RunEnd, Task } from "../contract.ts";
+import { HeadMovedError, isIssueReview, type KindContext, type RunEnd, type Task } from "../contract.ts";
+import { issueOfPr } from "../../data/item/index.ts";
+import { tasksOf } from "../../data/task/index.ts";
+import { investigationLines, latestInvestigation } from "../investigate.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { mergedVia, splitDiff, type DiffResult, type MergedFetcher } from "./diff.ts";
@@ -31,7 +34,20 @@ export type ReviewContextDeps = {
   upstreams(db: Db, repo: string): Promise<string[]>;
   /** The diff of a merge train car's CI fix, `commit` against the car tip it was made on (own-diffs.ts carFixDiff when absent). */
   carFixDiff?: (repo: string, tip: string, commit: string) => Promise<DiffResult>;
+  /** The confirmed investigation of the bug the PR implements, as text (bugInvestigation when absent); null when there is none. */
+  investigation?: (db: Db, task: Task) => Promise<string | null>;
 };
+
+/**
+ * The newest confirmed investigation of the issue a pull request implements (issueOfPr), as the review reads it: the root cause
+ * and the test that failed before the fix. Null for a PR that implements no issue, or an issue with no confirmed investigation.
+ */
+export async function bugInvestigation(db: Db, task: Task): Promise<string | null> {
+  const issue = await issueOfPr(db, task.item);
+  if (!issue) return null;
+  const found = latestInvestigation(await tasksOf(db, issue, { limit: 500 }));
+  return found ? [`From the investigation of ${issue.repo}#${issue.number} (task ${found.taskId}):`, ...investigationLines(found.investigation)].join("\n") : null;
+}
 
 /**
  * The tracked repos a repo with guidance depends on (repo_deps), by name. A public repo's list leaves out upstreams that are not
@@ -63,36 +79,48 @@ const short = (sha: string): string => sha.slice(0, 8);
 const filesLine = (paths: string[]): string =>
   paths.length > INDEX_FILES_MAX ? `${paths.slice(0, INDEX_FILES_MAX).join(", ")} and ${paths.length - INDEX_FILES_MAX} more (\`grep '^diff --git' ${DELTA_PATH}\` lists them all)` : paths.join(", ");
 
-type Delta = { from: string; to: string; base: string; delta: string };
+export type Delta = { from: string; to: string; base: string; delta: string };
 /** The commits after the accepted head could not be told apart from the PR's own diff (`error` says why). */
-type Unseparated = { from: string; to: string; unseparated: string };
+export type Unseparated = { from: string; to: string; unseparated: string };
 
 /**
- * What the commits after the accepted head changed in the PR's own diff (empty when nothing); null for a delta with no
- * accepted head. Own diffs neither git nor GitHub can give are `Unseparated`: the review judges the whole diff instead.
+ * What the commits from `from` up to `to` changed in the PR's own diff of the task's item (empty when nothing): each head's diff
+ * against its merge base with the PR's base branch. Own diffs neither git nor GitHub can give are `Unseparated`. A base branch
+ * the mirror does not know yet is an infra failure of layer github.
  */
-async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Delta | Unseparated | null> {
-  const ref = `${task.item.repo}#${task.item.number}`;
-  const from = task.trigger.from, to = task.headAtStart;
-  if (!from || !to) return null;
+export async function ownDelta(db: Db, task: Task, from: string, to: string, deps: ReviewContextDeps = reviewContextDeps): Promise<Delta | Unseparated> {
   const base = await deps.baseRef(db, task);
-  if (!base) throw new InfraError("github", `the base branch of ${ref} is not known yet`);
+  if (!base) throw new InfraError("github", `the base branch of ${task.item.repo}#${task.item.number} is not known yet`);
   const own = await deps.ownDiffs(task.item.repo, task.item.number, base, from, to);
   if (!own.ok) return { from, to, unseparated: own.error };
   return { from, to, base, delta: changedHunks(own.before, own.after) };
 }
 
 /**
+ * What the commits after the accepted head changed in the PR's own diff (empty when nothing); null for a delta with no
+ * accepted head. Own diffs neither git nor GitHub can give are `Unseparated`: the review judges the whole diff instead.
+ */
+async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Delta | Unseparated | null> {
+  const from = task.trigger.from, to = task.headAtStart;
+  if (!from || !to) return null;
+  return await ownDelta(db, task, from, to, deps);
+}
+
+/**
  * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that
- * neither GitHub nor git gives ends the run as UnreadEnd (the item's named wait, then a `cannot` question). For a delta review,
+ * neither GitHub nor git gives at the head ends the run as UnreadEnd (the item's named wait, then a `cannot` question). A head that
+ * moved since the task started is no unread diff: the read throws HeadMovedError. When the head-moved event cancelled the task,
+ * runTask rethrows its stop and no try is counted; otherwise it ends the run as headMovedEnd's github-layer end, on which the
+ * reducer cancels a review of a head the PR has left. For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
  * 11-26). Every other review runs, whatever the size of its change.
  */
 export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<{ task: Task } | { end: RunEnd }> {
   const head = task.headAtStart;
   // An issue review judges the issue against the default branch at `head`: there is no pull request diff to read.
-  if (head && task.scope !== "issue") {
+  if (head && !isIssueReview(task)) {
     const r = task.scope === "post-merge" ? await deps.merged(task.item.repo, task.item.number) : await deps.prDiff(db, task);
+    if (r && !r.ok && "moved" in r && typeof r.moved === "string") throw new HeadMovedError(head, r.moved);
     if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };
   }
   if (task.scope !== "delta") return { task };
@@ -135,8 +163,8 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
     return { ...(await carFixesLanded(task, deps)), diff: m.text };
   }
   if (task.scope === "full" || task.scope === "final") {
-    const upstreams = await deps.upstreams(db, task.item.repo);
-    return { text: null, files: [], ...(upstreams.length && { upstreams }) };
+    const [upstreams, investigation] = await Promise.all([deps.upstreams(db, task.item.repo), (deps.investigation ?? bugInvestigation)(db, task)]);
+    return { text: null, files: [], ...(upstreams.length && { upstreams }), ...(investigation && { investigation }) };
   }
   if (task.scope !== "delta" || !task.headAtStart) return { text: null, files: [] };
   const d = await deltaOf(db, task, deps);

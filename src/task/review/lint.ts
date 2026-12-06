@@ -1,5 +1,6 @@
 // The posted-text lint of a review's report: every text AutoCraft would post from it (the summary, findings, the recommendation,
-// the question and its options, and the conflicts the item page shows) may not name the reference folder, the maintainers'
+// the question and its options, an investigation's root cause, fix, steps tried, question and reasons, and the conflicts the item
+// page shows) may not name the reference folder, the maintainers'
 // documents or a reference page, quote the repo's reference documentation, repeat an owner statement the prompt showed, or (for a
 // repo with reference documentation) refer to outside documentation, which Jev and then Haiku judge. Problems go back to the
 // session as one fix turn; what is left after it is removed from the report (src/task/session.ts).
@@ -25,6 +26,13 @@ export function reportTexts(report: SessionReport): PublicText[] {
   add("question.text", q?.text);
   list(q?.options).forEach((o, i) => add(`question.options.${i}.label`, obj(o)?.label));
   list(r.conflicts).forEach((c, i) => add(`conflicts.${i}.reason`, obj(c)?.reason));
+  // An investigation's words are posted with the review and in the status comment; its commands, outputs and test are code.
+  const inv = obj(r.investigation);
+  const cause = obj(inv?.rootCause);
+  add("investigation.rootCause.text", cause?.text);
+  list(cause?.locations).forEach((l, i) => add(`investigation.rootCause.locations.${i}.evidence`, obj(l)?.evidence));
+  for (const k of ["fix", "question", "fixedBy", "reason"]) add(`investigation.${k}`, inv?.[k]);
+  list(inv?.tried).forEach((s, i) => add(`investigation.tried.${i}`, s));
   return out;
 }
 
@@ -76,5 +84,15 @@ export function stripReview(report: SessionReport, problems: TextProblem[]): Ses
     } as SessionReport["question"];
   }
   if (Array.isArray(r.conflicts)) r.conflicts = (r.conflicts as unknown[]).filter((_c, i) => !bad.has(`conflicts.${i}.reason`));
+  // An investigation's refused text is emptied: one its verdict needs then fails the try, as a question without text does.
+  for (const field of bad) if (field.startsWith("investigation.")) emptyAt(r, field.split("."));
   return r;
+}
+
+/** Empties the text at `path` (field names and list indexes) of a report, when it is there. */
+function emptyAt(r: Raw, path: string[]): void {
+  let at: unknown = r;
+  for (const k of path.slice(0, -1)) at = Array.isArray(at) ? at[Number(k)] : obj(at)?.[k];
+  const last = path.at(-1)!;
+  if (Array.isArray(at)) { if (typeof at[Number(last)] === "string") at[Number(last)] = ""; } else if (obj(at) && typeof obj(at)![last] === "string") obj(at)![last] = "";
 }

@@ -194,15 +194,6 @@ export async function loadRecentRefs(db: Db, repos: readonly string[], limit: nu
   return rows.map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
-/** Merged PRs of `repos` whose title starts with "Revert", with their title and body, for finding which PRs they revert. 1 statement. */
-export async function loadRevertPrs(db: Db, repos: readonly string[]): Promise<{ repo: string; number: number; title: string; body: string }[]> {
-  if (!repos.length) return [];
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.items").select(["repo", "number", "title", "body"])
-    .where(kx.inList(db, "repo", [...repos])).where("kind", "=", "pr").where("state", "=", "MERGED").where("title", "like", "Revert%"));
-  return rows.map((r) => ({ repo: r.repo, number: Number(r.number), title: r.title ?? "", body: r.body ?? "" }));
-}
-
 /** Which of `titles` an open issue of `repo` has, exactly. 1 statement. */
 export async function openIssueTitles(db: Db, repo: string, titles: readonly string[]): Promise<Set<string>> {
   if (!titles.length) return new Set();

@@ -199,9 +199,23 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         return ok();
       }
       case "merge-base": {
-        if (a[1] !== "--is-ancestor") return miss("git merge-base");
-        return reaches(state, a[3]!, a[2]!, r) ? ok() : { code: 1, stdout: "", stderr: "" };
+        if (a[1] === "--is-ancestor") return reaches(state, a[3]!, a[2]!, r) ? ok() : { code: 1, stdout: "", stderr: "" };
+        if (a.length !== 3) return miss("git merge-base");
+        // The nearest commit of the second's history that the first reaches (the stale-CI read, src/merge/train/risk.ts).
+        const mine = new Set<string>();
+        for (const todo = [a[1]!]; todo.length;) { const c = todo.pop()!; if (mine.has(c)) continue; mine.add(c); todo.push(...(state.graph.get(c)?.parents ?? [])); }
+        const seen = new Set<string>();
+        for (const todo = [a[2]!]; todo.length;) {
+          const c = todo.shift()!;
+          if (mine.has(c)) return ok(`${c}\n`);
+          if (seen.has(c)) continue;
+          seen.add(c);
+          todo.push(...(state.graph.get(c)?.parents ?? []));
+        }
+        return { code: 1, stdout: "", stderr: "" };
       }
+      // The simulated trees hold no files (a name-only diff lists none), so no path history either: only that form is answered.
+      case "rev-list": return a[1] === "-1" && a[2]?.includes("..") && a[3] === "--" ? ok("") : miss("git rev-list");
       case "merge-tree": {
         const [x, y] = a.slice(-2) as [string, string];
         const cx = contentOf(x), cy = contentOf(y);
@@ -252,6 +266,9 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     const del = a.includes("DELETE") ? a.map((x) => /^repos\/[^/]+\/([^/]+)\/git\/refs\/heads\/(.+)$/.exec(x)).find((m) => m) : null;
     if (del) { branches.delete(`${del[1]}:${del[2]}`); return ok(); }
     if (a[0] === "pr" && a[1] === "list") return ok("");
+    // The check runs of a commit as redmain.ts passedOnRoot reads them (a `--jq` line per run; any other read of the endpoint is an unknown call): one per job of its latest run, named as the car's log names it.
+    const runsOf = a[0] === "api" && a.includes("--jq") ? a.find((x) => x.includes("/check-runs")) : undefined;
+    if (runsOf) return ok(checkRunsAt(runsOf.split("/commits/")[1]?.split("/")[0] ?? ""));
     return miss(`gh ${a.slice(0, 2).join(" ")}`);
   };
   const exec = (repo: string): Exec => async (cmd, args) => {
@@ -286,15 +303,27 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     if (bad) return { state: "failed", first: { runId: bad.run.id, job: bad.job.name, at: iso(bad.at) } };
     return runs.some((run) => run.jobs.some((j) => gh.jobState(run, j) === "running")) ? { state: "pending", first: null } : { state: "green", first: null };
   };
+  /** One check run of a job in state `st`, as a line of that read. */
+  const checkRunLine = (job: string, st: string): string => {
+    const ended = st !== "running";
+    const row: Record<string, string | null> = {};
+    row.name = `ci / ${job}`;
+    row.status = ended ? "completed" : "queued";
+    row.conclusion = ended ? st : null;
+    return JSON.stringify(row);
+  };
+  /** The check runs of commit `at` as the REST read lists them, one line each (a job still going has no conclusion yet). */
+  const checkRunsAt = (at: string): string => latest(at).flatMap((run) => run.jobs.map((job) => checkRunLine(job.name, gh.jobState(run, job)))).join("\n");
   const failingOf = (at: string): FailingTest[] => badJobs(at).flatMap((b) => (b.state === "cancelled" ? [{ id: `check:ci / ${b.job.name}`, check: `ci / ${b.job.name}` }] : b.job.failing));
 
   const carCi = (db: Db, repo: string): CarCi => {
     const stamp = () => clock.now();
     const prKey = (car: Car): ItemKey | null => (car.pr ? { repo, number: car.pr.number } : null);
-    const cancel = async (car: Car): Promise<void> => {
+    const cancel = async (car: Car): Promise<boolean> => {
       const going = latest(car.tip).filter((run) => run.cancelledAt === null && run.jobs.some((j) => gh.jobState(run, j) === "running"));
       gh.cancelRuns(car.tip);
       if (going.length) await recordCarRuns(db, repo, car.id, going.map(carRun));
+      return true;
     };
     return {
       async start(car) {
@@ -336,12 +365,12 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         return failingOf(car.tip);
       },
       async rerunFailed(car, runIds) {
-        if (!runIds.length) return false;
+        if (!runIds.length) return "used";
         const at = stamp();
         await updateCars(db, repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null } }]);
-        let all = true;
-        for (const id of runIds) all = (await gh.rerunFailed(id)) && all;
-        return all;
+        let started = 0;
+        for (const id of runIds) if (await gh.rerunFailed(id)) started++;
+        return started ? "started" : "used";
       },
       cancel,
       async close(car, _reason) {

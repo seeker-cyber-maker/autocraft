@@ -145,8 +145,8 @@ export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Pro
 
 /**
  * What a comparison reads of the AutoCraft CI run behind a check (src/mainci/no-new.ts): the run whose check run is `checkId`, else
- * the newest ended run at the head. `stoppedAt`: the step its build stopped at, the failed one or else the first that has no result
- * (the steps after it never ran); `failed`: the failed step and the end of its log, at most `maxBytes`. Null when no ended run with
+ * the newest ended run at the head. `stoppedAt`: the step its build stopped at, the first failed one in plan order or else the first
+ * that has no result (no step after it, or after its parallel run, ran); `failed`: that failed step and the end of its log, at most `maxBytes`. Null when no ended run with
  * a build is known there. 3 statements.
  */
 export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; failed: { step: string; text: string; cut: boolean } | null } | null> {

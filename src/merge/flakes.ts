@@ -4,7 +4,8 @@
 // for `flake_forget_days` is forgotten.
 //
 // Only named entries count: a check whose log names no test or location is never a flake, and a failure with such a check is
-// never only known flakes.
+// never only known flakes. node:test failures do not count either: they are neither learned nor rerun as flakes.
+import { isNodeTest } from "../core/failure-locations.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { loadFlakes, recordFlakes, type FlakeSeen } from "../data/merge/index.ts";
 import type { Db } from "../db/index.ts";
@@ -34,8 +35,8 @@ export function testsOf(per: HeadFailures, names: readonly string[]): FailingTes
   });
 }
 
-/** An entry a log named (a test or a location), not a check standing as itself. */
-const named = (t: FailingTest): boolean => !!t.location || t.id !== t.check;
+/** An entry a log named (a location or a test, not a node:test one), not a check standing as itself. */
+const named = (t: FailingTest): boolean => !!t.location || (t.id !== t.check && !isNodeTest(t.id));
 
 /** `tests` when there are some and every one is a named entry in `known`; else null. */
 export function onlyKnown(tests: readonly FailingTest[], known: ReadonlySet<string>): FailingTest[] | null {

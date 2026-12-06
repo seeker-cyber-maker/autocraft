@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { namedKeys, type Ref } from "../keys.ts";
 import { loadAuditMax } from "../control/audit.ts";
 import { loadShown } from "../mirror/items.ts";
-import { RUNNER_STOPPED } from "./fragments.ts";
+import { NEWER_STATE_FAILED, RUNNER_STOPPED } from "./fragments.ts";
 import { loadLogTail } from "./logs.ts";
 import { hasFilter, numberOf, repoVisible } from "./sql.ts";
 import type { ActiveJob, DeadlineStop, FailedJob, HiddenRepos, ItemsByBucket, JobDetail, JobItemRow, JobRow, JobState, JobStamp, LiveBoard, RefKey, StageState, StepRun } from "./types.ts";
@@ -212,7 +212,7 @@ export async function loadStepRuns(db: Db, o: { requestedBy: string; sinceDays: 
   const runs = q.k.selectFrom("jobs").select((eb) => ["id", "step", "repo", "state", "error", "ended_at", eb.fn.agg<number>("row_number").over((w) => w.partitionBy(["step", "repo"]).orderBy("id", "desc")).as("rn")])
     .where("id", ">", (eb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", o.window))
     .where("requested_by", "=", o.requestedBy).where("state", "in", ["done", "failed"]).where("ended_at", ">", since)
-    .where((eb) => eb.or([eb("error", "is", null), eb("error", "<>", RUNNER_STOPPED)]));
+    .where((eb) => eb.or([eb("error", "is", null), eb.and([eb("error", "<>", RUNNER_STOPPED), eb("error", "<>", NEWER_STATE_FAILED)])]));
   const counted = q.k.selectFrom(runs.as("r")).selectAll("r")
     .select((eb) => eb.fn.sum<number>(eb.case().when(eb.and([eb("r.rn", "<=", o.last), eb("r.state", "=", "failed")])).then(1).else(0).end()).over((w) => w.partitionBy(["r.step", "r.repo"])).as("failed"));
   return await q.all(q.k.selectFrom(counted.as("c")).select(["c.id", "c.step", "c.repo", "c.state", "c.error", "c.ended_at"]).$narrowType<{ state: JobState }>()
