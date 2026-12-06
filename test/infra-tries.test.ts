@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { endRun, insertRun, insertTask, itemRunCost, markStop, moveTask, noteRun, runsOf, taskStops, triesAt } from "../src/data/task/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
-import type { RunEnd } from "../src/task/contract.ts";
+import { GIVEN_BACK, type RunEnd } from "../src/task/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -74,4 +74,21 @@ test("a turn that reported no cost is counted apart from the reported costs, for
   const [run] = await runsOf(db, task.id);
   assert.deepEqual([run?.cost, run?.costUnreported], [0.5, 1]);
   assert.deepEqual(await itemRunCost(db, item), { cost: 0.5, costUnreported: 1 });
+});
+
+test("a call given back after an infra failure leaves that failure the newest end the infra hold reads", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "check it", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  const key = `do:${task.id}` as const;
+  const run = async (min: number, end: RunEnd) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+    await endRun(db, r.id, end, { at: at(min) });
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min) });
+  };
+  await run(1, { end: "infra", layer: "pod", error: "pod lost" });
+  const failed = (await triesAt(db, item, "h1", null))[key];
+  await run(2, { end: "infra", layer: "runner", error: `${GIVEN_BACK} the Task Runner can no longer take it (login-refresh)` });
+  const after = (await triesAt(db, item, "h1", null))[key];
+  assert.deepEqual([after?.lastLayer, after?.lastEndedAt, after?.infra], [failed?.lastLayer, failed?.lastEndedAt, failed?.infra]);
 });

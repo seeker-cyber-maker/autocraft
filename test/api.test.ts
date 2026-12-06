@@ -39,6 +39,7 @@ before(async () => {
   await db.run(db.k.insertInto("comments").values({ repo: "photocraft", number: 1, id: "c1", kind: "comment", author: "alice", created_at: now, body: "looks good" }));
   await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number: 1, kind: "pr", state: "idle", updated_at: now } as never));
   await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "filmcraft", visibility: "public" }]);
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "filmcraft" }]));
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);

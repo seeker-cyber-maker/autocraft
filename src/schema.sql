@@ -137,6 +137,18 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 -- since 1970) lies ahead and renews it every few seconds; a standby takes an expired lease and moves `epoch`, which fences
 -- the writes of every earlier holder (src/db/fence.ts). Unused on SQLite.
 CREATE TABLE IF NOT EXISTS leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
+-- The job worker processes (src/jobworker/main.ts), one row each, written by the worker at every beat and removed at its stop:
+-- `id` its lease holder (src/build/holder.ts), its release `version` and the saved-state version it reads (saved_version), when
+-- it started and last beat, its running jobs (`active`) of `room`, its resident memory and event-loop delay, and whether it
+-- drains (claims nothing new). A row whose beat is old belongs to a worker that is gone; the next beat of any worker removes it.
+CREATE TABLE IF NOT EXISTS job_workers (
+  id TEXT PRIMARY KEY,
+  version TEXT, saved_version INTEGER,
+  started_at TEXT, beat_at TEXT,
+  active INTEGER, room INTEGER,
+  rss_mb INTEGER, lag_ms INTEGER,
+  draining INTEGER NOT NULL DEFAULT 0
+);
 -- Never holds a row: on Postgres every write transaction of `pg_write_mode` serializable takes it ROW EXCLUSIVE before its
 -- snapshot, and lock-mode and truly global writes take it SHARE or EXCLUSIVE, so the two kinds never run at once and a
 -- serializable write that waited for a global one reads what it committed (src/db/write-mode.ts). Unused on SQLite.
@@ -546,37 +558,7 @@ CREATE TABLE IF NOT EXISTS ever_tracked_repos (name TEXT PRIMARY KEY) WITHOUT RO
 CREATE TRIGGER IF NOT EXISTS tracked_repos_ever AFTER INSERT ON tracked_repos BEGIN
   INSERT OR IGNORE INTO ever_tracked_repos (name) VALUES (NEW.name);
 END;
--- Seeded once; the flag keeps the seed from returning after an operator empties the list.
-INSERT INTO tracked_repos (name, added_by, added_at)
-SELECT column1, 'seed', strftime('%Y-%m-%dT%H:%M:%SZ', 'now') FROM (VALUES
-  ('photocraft'),
-  ('pdfcraft'),
-  ('wordcraft'),
-  ('filmcraft'),
-  ('gridcraft'),
-  ('lightcraft'),
-  ('cadcraft'),
-  ('vectorcraft'),
-  ('effectcraft'),
-  ('designcraft'),
-  ('deckcraft'),
-  ('artcraft'),
-  ('soundcraft'),
-  ('figcraft'),
-  ('texturecraft'),
-  ('materialcraft'),
-  ('stencilcraft'),
-  ('craft-libs'),
-  ('craft-launcher'),
-  ('craft-anything'),
-  ('craft-i18n'),
-  ('craft-fonts'),
-  ('font-preview-service'),
-  ('artcraft-services'),
-  ('egui'),
-  ('winit')
-) WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'tracked_seeded')
-  AND NOT EXISTS (SELECT 1 FROM tracked_repos);
+-- Keep older releases from seeding the repo list on rollback.
 INSERT OR IGNORE INTO settings VALUES ('tracked_seeded', '1');
 
 -- Pipeline jobs: the only channel from the dashboard to the runner
@@ -970,6 +952,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   state TEXT NOT NULL,                -- queued | leased | done | failed
   items TEXT NOT NULL DEFAULT '[]',   -- JSON [{repo, number}]: eligibility and the lease title
   repo TEXT,                          -- the job's repo: queue fairness and eligibility
+  repos TEXT,                         -- a discord.* call: JSON list of the repos a Task Runner's user needs write permission on (the private repos its data comes from); NULL: its items' repos and its job's repo
   class INTEGER NOT NULL DEFAULT 0,   -- queue class, as model_waits
   level INTEGER NOT NULL DEFAULT 2,   -- urgency band, as model_waits
   since INTEGER NOT NULL,             -- when the call was made
@@ -1013,13 +996,28 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   consumed_at INTEGER,                -- when the caller read the end (a done reply or a failure); a done call not yet read can still be adopted
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
-  refused_token INTEGER               -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
+  refused_token INTEGER,              -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
+  sched_score REAL,                   -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
+  steer INTEGER NOT NULL DEFAULT 0    -- whether the latest lease could be steered (protocol Claim.steer; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry the call's steer messages (remote_steers)
 );
 CREATE INDEX IF NOT EXISTS remote_calls_state ON remote_calls(state, tier);
 CREATE INDEX IF NOT EXISTS remote_calls_ended ON remote_calls(state, ended_at);
 CREATE INDEX IF NOT EXISTS remote_calls_seen ON remote_calls(state, seen_at);
 CREATE INDEX IF NOT EXISTS remote_calls_job ON remote_calls(job_id) WHERE job_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS remote_calls_secret ON remote_calls(lease_secret_hash) WHERE lease_secret_hash IS NOT NULL;
+
+-- Messages for a running call (src/remote/steer.ts): queued for the lease they were sent to, handed to its Task Runner in each heartbeat
+-- reply until a heartbeat acknowledges them (protocol Heartbeat.steerAck). A message of a lease that ended unacknowledged was not delivered.
+CREATE TABLE IF NOT EXISTS remote_steers (
+  call_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL,               -- 1, 2, ... per call
+  lease_secret_hash TEXT NOT NULL,    -- the lease it was sent to: a later lease of the call never gets it
+  text TEXT NOT NULL,
+  sent_by TEXT NOT NULL,              -- who or what sent it
+  created_at INTEGER NOT NULL,        -- ms since epoch
+  delivered_at INTEGER,               -- when a heartbeat acknowledged it
+  PRIMARY KEY (call_id, seq)
+);
 
 -- `check` calls of a remote call's harness, relayed from the dashboard to the job process that holds the call's CheckTool
 -- (src/remote/check-relay.ts): the dashboard inserts a request and polls for its result, the job's awaitCall loop runs it.
@@ -1223,7 +1221,9 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
   log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
   image TEXT,                         -- the AutoCraft image of every pod of the run, fixed when its first pod is created; null on runs of before it
-  restarts INTEGER NOT NULL DEFAULT 0 -- times the run started again from its first stage on a new volume because its volume's node had no room for a later stage
+  restarts INTEGER NOT NULL DEFAULT 0, -- times the run started again from its first stage on a new volume because its volume's node had no room for a later stage
+  waited_ms INTEGER NOT NULL DEFAULT 0, -- time its pods waited, unscheduled, for room on a node: the task's deadline does not count it
+  waiting_since TEXT                  -- since when its current pod waits for room; null while none does
 );
 
 -- What an operator set, or an OOM kill taught, for a repository's build step pods (src/build/sizing.ts); without a row
@@ -1275,9 +1275,26 @@ CREATE TABLE IF NOT EXISTS workspaces (
   warm TEXT,                          -- layout 2: JSON WorkspaceWarm, how the current volume's target started
   warm_commit TEXT,                   -- the warm version the target was copied from; null when it started cold
   fail_kind TEXT,                     -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
-  toolchain TEXT NOT NULL DEFAULT 'rust-stable' -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
+  toolchain TEXT NOT NULL DEFAULT 'rust-stable', -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
+  sched_score REAL                    -- while requested: the scheduler's score of the workspace's task (src/sched/score.ts), for the workspace launcher; NULL: not scored
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
+
+-- The agent build share (src/build/agent-build-slots.ts): one row per build pod a heavy command of an agent workspace (owner
+-- `agent:<login>`) asks for, waiting in line or granted a slot. Deleted when the command ends, when it never got its pod, and
+-- by the workspace launcher's pass once a granted row's pod ended or never came.
+CREATE TABLE IF NOT EXISTS agent_build_slots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id INTEGER NOT NULL,
+  n INTEGER NOT NULL,                 -- the command's `ws run` call number
+  env_id TEXT NOT NULL,               -- the workspace's environment, whose launcher pass checks the granted rows' pods
+  login TEXT NOT NULL COLLATE NOCASE, -- the workspace's owner
+  state TEXT NOT NULL,                -- waiting | granted
+  created_at TEXT NOT NULL,           -- when the command first asked: its place among its login's commands
+  granted_at TEXT,
+  seen_at TEXT NOT NULL,              -- the waiter's last ask: a waiting row not seen for a minute lost its waiter
+  UNIQUE (workspace_id, n)
+);
 
 -- When each pod of a build task's stages and of a workspace reached each phase, as its status showed (src/build/pod-phases.ts):
 -- written once per pod and phase, read by the self-evaluation's slow-start and slow-build detectors. Pruned with the build tasks.
@@ -1703,9 +1720,13 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
   split_of INTEGER,                   -- the red car this one is a split part of
+  rebuild_reason TEXT,                -- superseded by a rebuild: outside (the default branch moved outside the queue), left (a PR left),
+                                      -- ejected (after an ejection), silent (no check reported), below (the car below ended, or failed and was split);
+                                      -- unlanded (it did not land) and cutover (the train's cut-over ended it) are not rebuilds; null otherwise
   fix_at TEXT,                        -- when the car's triage was asked (a ci-fix of the car); null: none
   fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
-  car_fixes TEXT                      -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
+  car_fixes TEXT,                     -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
+  moved INTEGER NOT NULL DEFAULT 0    -- 1: a red car's PRs moved to the top of the train while its failure is diagnosed; never moved again
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -2239,7 +2260,7 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('postmerge_since', strftime(
 INSERT OR IGNORE INTO settings (key, value) VALUES ('postmerge_unscoped_since', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 
 -- CI on the default branch of every synced repo, one row per head commit seen. Written by the main-ci step.
--- state: green | red | optional | running | none (src/mainci/classify.ts).
+-- state: green | red | optional | running | superseded | none (src/mainci/classify.ts).
 CREATE TABLE IF NOT EXISTS main_ci (
   repo TEXT NOT NULL,
   head_sha TEXT NOT NULL,
@@ -3589,6 +3610,37 @@ CREATE TABLE IF NOT EXISTS eval_causes (
   note TEXT
 ) WITHOUT ROWID;
 
+-- The grooming of AutoCraft's own open issues (groom, src/groom): one row per issue and reference that landed on the default
+-- branch, a merged pull request (`pr:<n>`) or a commit the default branch contains (`commit:<sha>`). A row with no checked_at is
+-- a new reference the next run sends to the model with every reference of the issue; the verdict and what was written are kept,
+-- so a rerun neither asks again nor writes twice.
+CREATE TABLE IF NOT EXISTS groom_refs (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  ref_key TEXT NOT NULL,              -- pr:<number> | commit:<sha>
+  ref_at TEXT,                        -- a pull request's merge time; for a commit, when GitHub recorded its reference to the issue
+  title TEXT NOT NULL DEFAULT '',     -- the pull request's or the commit's title, as it was when the reference was found
+  found_at TEXT NOT NULL,
+  checked_at TEXT,                    -- the check that judged it; NULL: due
+  verdict TEXT,                       -- done | partly | not-done
+  evidence TEXT,                      -- JSON [{path, line, change}]
+  missing TEXT,                       -- JSON [text], partly only
+  model TEXT,
+  failures INTEGER NOT NULL DEFAULT 0, -- checks in a row without a valid answer, or writes of a verdict that failed; GROOM_MAX_FAILURES stop them until a new reference
+  acted TEXT NOT NULL DEFAULT 'none', -- none | commented | closed
+  comment_url TEXT,
+  PRIMARY KEY (repo, number, ref_key)
+) WITHOUT ROWID;
+-- Per repo: when the grooming last read the timelines of its own open issues for commit references (the daily sweep), and the
+-- latest merge time of a pull request into the default branch its last run saw and how many such pull requests the mirror held
+-- then (a later merge, or one the mirror syncs late with an older merge time, makes the next run due).
+CREATE TABLE IF NOT EXISTS groom_marks (
+  repo TEXT PRIMARY KEY,
+  swept_at TEXT,
+  merged_seen TEXT,
+  merged_count INTEGER
+) WITHOUT ROWID;
+
 -- The issue reviews a maintainer asked for (`review` on an issue, src/issuereview): one row per review of an issue's workflow.
 -- state: queued (due), posting (the review is stored, its comment waits to be posted), done (the comment is posted, or its tries are
 -- final), failed (no valid review after ISSUE_REVIEW_TRIES calls), ask (the reporter's question waits to be posted), reporter (the
@@ -3964,7 +4016,9 @@ CREATE TABLE IF NOT EXISTS pr_deps (
 
 -- Item-to-item relations the mirror found (src/deps/links.ts): the item (repo, number) waits on (on_repo, on_number) until
 -- that one merges or closes. source: manifest (the PR head pins a commit or branch of the other PR; head and pin say which) |
--- body (the PR's text says it depends on the other). A person's `ignore` is kept on the item's row (item_state.ignored).
+-- body (the item's text says it depends on the other). hold (added column, src/db.ts): 1 when the text states it on a line of its
+-- own (`Depends on #N`, `Blocked by owner/repo#N`, a `## Depends on` list), which holds the item's work until the other item lands
+-- (a PR merged, an issue closed as completed), not only its merge. A person's `ignore` is kept on the item's row (item_state.ignored).
 CREATE TABLE IF NOT EXISTS item_links (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
@@ -3977,3 +4031,32 @@ CREATE TABLE IF NOT EXISTS item_links (
   PRIMARY KEY (repo, number, on_repo, on_number, source)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);
+
+-- What a task's stage needs, per (resource, repo, kind, stage) of src/task/contract.ts KIND_STAGES, measured over the last days
+-- by the hourly `estimates` job (src/sched/estimates.ts), which replaces every row. repo '*': every repo's samples of the kind.
+-- n: samples; p50, p90: their percentiles, in ms for workspace, inference and build stages and in writes per task for github.
+-- cpu_millicores (the median run's average cores) and memory_bytes (the 90th percentile of the runs' peak memory): build
+-- rows only. The reader (src/data/sched/estimates.ts) takes a row only with at least AUTO_MIN_BUILDS samples.
+CREATE TABLE IF NOT EXISTS resource_estimates (
+  resource TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  p50 REAL NOT NULL,
+  p90 REAL NOT NULL,
+  cpu_millicores INTEGER,
+  memory_bytes INTEGER,
+  computed_at TEXT NOT NULL,
+  PRIMARY KEY (resource, repo, kind, stage)
+) WITHOUT ROWID;
+
+-- How often work at each merge stage of the scheduler's score (src/sched/score.ts MergeStage) ended in a merge, over the pull
+-- request tasks that ended in the last days on items merged or closed since; the hourly `estimates` job replaces every row. The
+-- score takes merged / n in place of its fixed table only with at least MIN_ODDS_SAMPLES samples.
+CREATE TABLE IF NOT EXISTS merge_odds (
+  stage TEXT PRIMARY KEY,
+  n INTEGER NOT NULL,
+  merged INTEGER NOT NULL,
+  computed_at TEXT NOT NULL
+) WITHOUT ROWID;

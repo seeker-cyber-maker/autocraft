@@ -10,7 +10,8 @@ import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
 import { PROBE_HEADERS } from "./health.ts";
 import { CALLER_STALE_MS } from "./remote/room.ts";
 import { NO_TAKER_MS } from "./remote/takers.ts";
-import { interactiveSlotsOf } from "./remote/interactive-slots.ts";
+import { slotsOf } from "./remote/interactive-slots.ts";
+import { skipsIn, taskOfStep } from "./remote/my-tasks.ts";
 import { acceptedModels, familyOf } from "./remote/mode.ts";
 import { envVar } from "./env.ts";
 import type { Db } from "./db/index.ts";
@@ -20,7 +21,8 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
-import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { freshWorker, JOB_WORKER_FRESH_MS } from "./data/jobs/index.ts";
+import { loadHealthFacts, loadTakerRows, START_DEADLINE_WINDOW_MS, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
@@ -53,6 +55,10 @@ export const THRESHOLDS = {
   /** A Discord (interactive) call is withdrawn after a few seconds without a taker; one queued this long means claims are failing. */
   interactiveWaitMs: 60_000,
   remoteTierWaitMs: { top: 30 * 60_000, mid: 20 * 60_000, small: 5 * 60_000 },
+  /** A job worker whose event-loop delay or memory has stayed at or over its limit this long (it claims nothing meanwhile). */
+  jobWorkerOverMs: 60_000,
+  /** A dispatched job no fresh job worker can read the saved state of, waiting this long. */
+  jobWorkerVersionWaitMs: 10 * 60_000,
 } as const;
 
 export type CheckState = "ok" | "warn" | "fail";
@@ -171,6 +177,21 @@ async function leaderChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out;
 }
 
+/**
+ * Workspace tool calls that hit a start deadline in the last hour (HealthFacts.startDeadlines): their exec into the workspace pod
+ * did not start in either try (the cluster's exec), or the relay had no result by the call's deadline. Warns with the count of
+ * each; ok with none. The model was told each time, so the sessions went on.
+ */
+async function workspaceStartCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const { exec, relay } = f.startDeadlines;
+  if (!exec && !relay) return [ok("workspace-start", "/envs")];
+  const parts = [...(exec ? [`${exec} did not start their exec into the workspace pod (cluster exec)`] : []), ...(relay ? [`${relay} had no result by their deadline (relay)`] : [])];
+  return [{
+    id: "workspace-start", state: "warn", count: exec + relay, to: "/envs", since: new Date(nowMs - START_DEADLINE_WINDOW_MS).toISOString(), brief: "Workspace tool calls are failing to start",
+    text: `Workspace tool calls hit a start deadline in the last ${minutes(START_DEADLINE_WINDOW_MS)}: ${parts.join("; ")}`,
+  }];
+}
+
 /** The leader's latest check of the worker API's EndpointSlice, when it has named something else for too long. */
 function wrongEndpoint(f: HealthFacts, nowMs: number): { text: string; since: string } | null {
   const e = f.endpoint;
@@ -181,6 +202,21 @@ function wrongEndpoint(f: HealthFacts, nowMs: number): { text: string; since: st
 
 const seenRecently = (e: HealthEnv, nowMs: number): boolean => e.last_seen_at !== null && nowMs - Date.parse(e.last_seen_at) <= THRESHOLDS.workerStaleMs;
 
+type StoredHealth = { state?: unknown; text?: unknown; since?: unknown; volumes?: unknown };
+const healthOf = (e: HealthEnv): StoredHealth | null => {
+  try {
+    return e.health ? (JSON.parse(e.health) as StoredHealth) : null;
+  } catch {
+    return null;
+  }
+};
+/** The stalled volume provisioner a stored health names (src/build/volumes.ts VolumeStall), or null. */
+function volumesOf(h: StoredHealth): { provisioner: string; claims: number; since: string; namespace: string } | null {
+  const v = h.volumes as Record<string, unknown> | null | undefined;
+  if (!v || typeof v !== "object" || typeof v.provisioner !== "string" || typeof v.claims !== "number" || typeof v.since !== "string" || typeof v.namespace !== "string") return null;
+  return { provisioner: v.provisioner, claims: v.claims, since: v.since, namespace: v.namespace };
+}
+
 /** A kubernetes environment: the runner's pod launcher reports for it each pass (src/build/launcher.ts). */
 function kubeCheck(e: HealthEnv, nowMs: number): Check {
   const id = `worker:${e.id}`;
@@ -189,14 +225,9 @@ function kubeCheck(e: HealthEnv, nowMs: number): Check {
     const text = Number.isNaN(at) ? `The runner has not started build pods for ${e.label} yet` : `The runner has not checked the build pods of ${e.label} for ${minutes(nowMs - at)}`;
     return { id, state: "fail", text, brief: "A build environment is not reporting", since: e.health_at ?? e.created_at, to: "/envs", group: "workers" };
   }
-  const h = ((): { state?: unknown; text?: unknown; since?: unknown } | null => {
-    try {
-      return e.health ? (JSON.parse(e.health) as { state?: unknown }) : null;
-    } catch {
-      return null;
-    }
-  })();
-  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string") return ok(id, "/envs", { group: "workers" });
+  const h = healthOf(e);
+  // A stalled volume provisioner is the `build-volumes` check's, so the header shows it once.
+  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string" || volumesOf(h)) return ok(id, "/envs", { group: "workers" });
   return { id, state: h.state, text: `${e.label}: ${clip(h.text, 300)}`, brief: "A build environment has a problem", since: typeof h.since === "string" ? h.since : null, to: "/envs", group: "workers" };
 }
 
@@ -208,6 +239,27 @@ async function workerChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const text = e.last_seen_at ? `Build worker ${e.label} has not reported for ${minutes(nowMs - Date.parse(e.last_seen_at))}` : `Build worker ${e.label} has never reported`;
     return { id, state: "fail", text, brief: "A build worker is not reporting", since: e.last_seen_at ?? e.created_at, to: "/envs", group: "workers" };
   });
+}
+
+/**
+ * `build-volumes`: fails while a kubernetes environment's fresh health (src/build/launcher.ts) says its volume claims have waited
+ * on the volume provisioner for over VOLUME_STALL_MS (src/build/volumes.ts), so no build or workspace pod can start; `since` is
+ * when the oldest claim was made. Ok otherwise; a stale health is the `worker:<env id>` check's.
+ */
+async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const out: Check[] = [];
+  for (const e of f.envs) {
+    if (e.kind !== "kubernetes" || !e.health_at || nowMs - Date.parse(e.health_at) > THRESHOLDS.workerStaleMs) continue;
+    const h = healthOf(e);
+    const v = h?.state === "fail" ? volumesOf(h) : null;
+    if (!v) continue;
+    const claims = v.claims === 1 ? "1 volume claim" : `${v.claims} volume claims`;
+    const text = `${claims} in ${v.namespace} ${v.claims === 1 ? "has" : "have"} waited on the volume provisioner ${v.provisioner}, the oldest for ${minutes(nowMs - Date.parse(v.since))}; it is not creating volumes, so build and workspace pods cannot start`;
+    out.push({ id: "build-volumes", state: "fail", text: clip(text, 300), brief: "Build and workspace volumes are not being created", since: v.since, count: v.claims, to: "/envs" });
+  }
+  // One entry: the oldest stall names the outage.
+  out.sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""));
+  return out.length ? [out[0]!] : [ok("build-volumes", "/envs")];
 }
 
 async function queueCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
@@ -525,19 +577,26 @@ async function remoteNoTakerCheck({ f }: CheckCtx): Promise<Check[]> {
 
 const READINESS_WORDS: Record<string, string> = { "quota-held": "holding for its reserve", paused: "paused", "cooled-off": "cooling off", "sandbox-failed": "failing its sandbox check", "version-refused": "too old to run calls", "harness-missing": "missing its model tool", failing: "failing", "login-refresh": "waiting for its Claude login to refresh" };
 
-/** Whether a Task Runner can take Discord calls now, from the operators' runner rows, and when not, why. */
+/**
+ * Whether a Task Runner can take Discord calls now, from the runner rows of maintainers and operators, and when not, why. A runner
+ * counts when its user has Interactive slots (slotsOf) and settings that let it take a Discord call: not Manual only, Other ticked
+ * in My tasks (a Discord call's task), every item (a Discord call is about no item, or one nobody started).
+ */
 async function takersOf(db: Db, rows: TakerRow[], nowMs: number): Promise<{ ready: boolean; why: string | null }> {
   const accepted = await acceptedModels(db);
-  const withSlots = rows.filter((r) => interactiveSlotsOf(r.slots ?? undefined, r.role as never) > 0);
+  const withSlots = rows.filter((r) => slotsOf(r.settings, r.role) > 0);
+  const setting = (r: TakerRow): string | null => r.settings.manualOnly ? "set to Manual only"
+    : skipsIn(r.settings.skipTasks).has(taskOfStep("discord-signal")) ? "set to skip Other tasks"
+    : r.settings.taskItems !== "all" ? "set to take only some items" : null;
   const offersSmall = (models: string | null): boolean => {
     try { const m = JSON.parse(models ?? "{}") as Record<string, unknown>; return typeof m.small === "string" && familyOf(m.small, accepted.small) !== null; } catch { return false; }
   };
-  const state = (r: TakerRow): string => r.reported_at === null || Number(r.reported_at) < nowMs - STATUS_FRESH_MS ? "not connected"
+  const state = (r: TakerRow): string => setting(r) ?? (r.reported_at === null || Number(r.reported_at) < nowMs - STATUS_FRESH_MS ? "not connected"
     : r.cooled ? READINESS_WORDS["cooled-off"]! : r.readiness !== "ready" ? (READINESS_WORDS[r.readiness ?? ""] ?? "not ready") + (r.readiness === "quota-held" && r.until ? ` until ${r.until.slice(11, 16)} UTC` : "")
-    : !offersSmall(r.models) ? "offering no small-tier model" : "ready";
+    : !offersSmall(r.models) ? "offering no small-tier model" : "ready");
   const states = withSlots.map(state);
   if (states.includes("ready")) return { ready: true, why: null };
-  const why = !withSlots.length ? "no operator's Task Runner has Interactive slots"
+  const why = !withSlots.length ? "no Task Runner has Interactive slots"
     : `${withSlots.length} Task Runner${withSlots.length === 1 ? " has" : "s have"} Interactive slots, ${states.length === 1 ? "and it is" : "but they are"} ${[...new Set(states)].join(" / ")}`;
   return { ready: false, why };
 }
@@ -549,8 +608,8 @@ export async function interactiveTakers(db: Db, nowMs: number): Promise<{ applie
 }
 
 /**
- * With Discord configured, Discord calls run only in operators' Interactive slots (src/remote/interactive-slots.ts)
- * on a Task Runner that is ready and offers the small tier. Warns when none can take them now, or when a Discord call has waited
+ * With Discord configured, Discord calls run in the Interactive slots (src/remote/interactive-slots.ts) of any maintainer's or
+ * operator's Task Runner whose settings take them (takersOf), when it is ready and offers the small tier. Warns when none can take them now, or when a Discord call has waited
  * past THRESHOLDS.interactiveWaitMs (claims failing although a taker looks ready). The text names no login.
  */
 async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
@@ -639,15 +698,48 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
     for (const n of names) e.checks.add(n);
   }
   const out: Check[] = [...byRepo].map(([repo, e]) => ({
-    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/queue",
+    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/merge-train",
     text: `The merge train in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
     brief: "A merge train waits for a required check",
   }) satisfies Check);
-  return out.length ? out : [ok("train-checks", "/queue", { group: "steps" })];
+  return out.length ? out : [ok("train-checks", "/merge-train", { group: "steps" })];
+}
+
+/**
+ * The job workers (src/jobworker/main.ts, src/data/jobs/workers.ts): warns while job_host is `workers` and jobs are queued but no worker
+ * has beat within JOB_WORKER_FRESH_MS; when a fresh worker's event-loop delay or memory has stayed over its limit for
+ * THRESHOLDS.jobWorkerOverMs; and when a dispatched job has waited THRESHOLDS.jobWorkerVersionWaitMs while no fresh worker reads its
+ * saved-state version (a rollback, or workers of an older release). Ok otherwise, with the fresh workers and their room.
+ */
+async function jobWorkersCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const w = f.jobWorkers;
+  const fresh = w.workers.filter((r) => freshWorker(r, nowMs));
+  const out: Check[] = [];
+  if (w.host === "workers" && w.queued > 0 && !fresh.length) {
+    const last = w.workers.map((r) => r.beat_at).filter((b): b is string => !!b).sort().at(-1) ?? null;
+    const brief = "No job worker is running";
+    out.push({ id: "job-workers", state: "warn", brief, since: last, count: w.queued, to: "/pipeline",
+      text: `${w.queued} job${w.queued === 1 ? " is" : "s are"} queued while job_host is workers, and no job worker has reported in the last ${Math.round(JOB_WORKER_FRESH_MS / 1000)} s` });
+  }
+  const over = fresh.filter((r) => r.over_since && nowMs - Date.parse(r.over_since) >= THRESHOLDS.jobWorkerOverMs).sort((a, b) => a.over_since!.localeCompare(b.over_since!));
+  if (over.length) {
+    const r = over[0]!;
+    out.push({ id: "job-workers", state: "warn", brief: "A job worker is overloaded", since: r.over_since, count: over.length, to: "/pipeline",
+      text: `${over.length} job worker${over.length === 1 ? " has" : "s have"} been over the event-loop delay or memory limit for ${minutes(nowMs - Date.parse(r.over_since!))} and claim nothing meanwhile (${r.id}: ${r.lag_ms ?? "-"} ms delay, ${r.rss_mb ?? "-"} MB)` });
+  }
+  const u = w.unreadable;
+  if (u && nowMs - Date.parse(u.dispatched_at) >= THRESHOLDS.jobWorkerVersionWaitMs) {
+    out.push({ id: "job-workers", state: "warn", brief: "A job waits for a newer job worker", since: u.dispatched_at, to: "/pipeline",
+      text: `Job ${u.id} has waited ${minutes(nowMs - Date.parse(u.dispatched_at))} for a job worker that reads its saved state (version ${u.saved_version}); no running worker does` });
+  }
+  // One entry per check id: the first cause names the check, and the texts of all are joined.
+  if (out.length) return [{ ...out[0]!, text: out.map((c) => c.text).join("; "), since: out.map((c) => c.since).filter((x): x is string => !!x).sort()[0] ?? null }];
+  const room = fresh.filter((r) => !r.draining).reduce((n, r) => n + (r.room ?? 0), 0);
+  return [ok("job-workers", "/pipeline", fresh.length ? { text: `${fresh.length} job worker${fresh.length === 1 ? "" : "s"}, room for ${room} jobs`, count: fresh.length } : {})];
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

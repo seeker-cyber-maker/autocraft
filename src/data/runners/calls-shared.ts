@@ -86,7 +86,7 @@ export const DROP_COOLOFF_RESET_MS = scaled(24 * 3600_000);
 export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 
 /** Prompts that judge an item: a lower tier never answers them. */
-const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.review.post-merge", "task.push-check", "classify.haiku", "security.verify", "security.fixcheck"]);
+const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.investigate", "task.review.post-merge", "task.push-check", "classify.haiku", "security.verify", "security.fixcheck"]);
 export const judges = (promptId: string): boolean => JUDGING.has(promptId) || promptId.startsWith("dupes.compare-");
 
 /** The named lock of one login's lease transactions (lowercase). */
@@ -190,6 +190,21 @@ export function takeFromQueueCache(db: Db, id: number): void {
   for (const r of calls) if (m === null || r.id > m) m = r.id;
   c.snapshot = { ...c.snapshot, calls, signature: queueSignature(calls.length, m) };
   for (const h of dropHooks) h(db);
+}
+
+/**
+ * The repos a call names for eligibility (write permission, My repos): the list stored with it (`remote_calls.repos`, a discord.*
+ * call's private repos), else the distinct repos of its items and its job's repo. A stored list that does not parse counts as none
+ * stored. Pure.
+ */
+export function callRepos(c: { repos: string | null; refs: readonly { repo: string }[]; repo: string | null }): string[] {
+  if (c.repos !== null) {
+    try {
+      const v = JSON.parse(c.repos) as unknown;
+      if (Array.isArray(v) && v.every((x) => typeof x === "string")) return [...new Set(v as string[])];
+    } catch { /* the items' repos below */ }
+  }
+  return [...new Set([...c.refs.map((i) => i.repo), ...(c.repo ? [c.repo] : [])])];
 }
 
 /** The parsed texts of queued calls by id; they never change. */

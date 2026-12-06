@@ -9,6 +9,7 @@ import { noteDrops } from "./cooloffs.ts";
 import { deleteOrphanHelpers } from "./cross.ts";
 import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_COOLOFF_RESET_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, seenAfterRequeue, sha256hex } from "./calls-shared.ts";
 import { bury, finishCalls } from "./calls-unlease.ts";
+import { pruneSteers } from "./steers.ts";
 import type { ClaimFacts, ExpiryResult } from "./types.ts";
 
 /** Queued and leased calls whose caller stopped polling. The calls of a resumed job's earlier runs have no caller until the resumed run adopts them. */
@@ -88,7 +89,7 @@ export async function loadLeaseState(db: Db, secret: string): Promise<{ id: numb
   return r ? { id: Number(r.id), live: Number(r.live) === 1 } : null;
 }
 
-/** Deletes old calls, tombstones, drops, checks, passages and cool-offs in one transaction. */
+/** Deletes old calls, their items and steer messages, tombstones, drops, checks, passages and cool-offs in one transaction. */
 export async function pruneRemote(db: Db, now: number): Promise<void> {
   const old = now - KEEP_MS;
   const q = queryDb(db);
@@ -98,6 +99,7 @@ export async function pruneRemote(db: Db, now: number): Promise<void> {
     // Each condition is a range of the (state, ended_at) indexes; a row without ended_at goes by when it began.
     await q.run(q.k.deleteFrom("main.remote_calls").where("state", "in", ["done", "failed"]).where((eb) => eb.or([eb("ended_at", "<", old), eb.and([eb("ended_at", "is", null), eb("since", "<", old)])])));
     await q.run(q.k.deleteFrom("main.remote_call_items").where((eb) => eb.not(eb.exists(q.k.selectFrom("main.remote_calls as c").select(eb.lit(1).as("one")).where("c.id", "=", ref<number>("remote_call_items.call_id"))))));
+    await pruneSteers(db);
     await q.run(q.k.deleteFrom("main.remote_checks").where("state", "=", "done").where((eb) => eb.or([eb("ended_at", "<", old), eb.and([eb("ended_at", "is", null), eb("requested_at", "<", old)])])));
     await q.run(q.k.deleteFrom("main.remote_lease_tombstones").where("at", "<", old));
     await q.run(q.k.deleteFrom("main.remote_passages").where("at", "<", old));

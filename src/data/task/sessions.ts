@@ -5,7 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, Outcome, PassRecord, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
+import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
@@ -54,12 +54,15 @@ export async function updateSession(db: Db, id: number, patch: { workspaceId?: s
   return !!r;
 }
 
-/** Ends a live session once; false when it had ended. 1 statement. */
-export async function endSessionRow(db: Db, id: number, at: string): Promise<boolean> {
+/**
+ * Ends a live session once: the workspace the ended row held (which a workspace request may have set after the caller read
+ * the session), or null when it had ended. 1 statement.
+ */
+export async function endSessionRow(db: Db, id: number, at: string): Promise<{ workspaceId: string | null } | null> {
   const q = queryDb(db);
   const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
-    .where("id", "=", id).where("state", "=", "live").returning("id"))));
-  return !!r;
+    .where("id", "=", id).where("state", "=", "live").returning(["id", "workspace_id"]))));
+  return r ? { workspaceId: str(r.workspace_id) } : null;
 }
 
 /** The item's sessions, oldest first. 1 statement. */
@@ -124,6 +127,40 @@ export async function loadPassRecord(db: Db, runId: number): Promise<PassRecord 
 export async function savePassRecord(db: Db, runId: number, record: PassRecord | null): Promise<void> {
   const q = queryDb(db);
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ pass_record: record === null ? null : JSON.stringify(record) }).where("id", "=", runId).where("ended_at", "is", null))));
+}
+
+/** A review run's steer record (task_runs.steer_record), null when it has none. 1 statement. */
+export async function loadSteerRecord(db: Db, runId: number): Promise<ReviewSteer | null> {
+  const q = queryDb(db);
+  return parse<ReviewSteer>((await q.get(q.k.selectFrom("main.task_runs").select("steer_record").where("id", "=", runId)))?.steer_record);
+}
+
+/** Replaces a live run's steer record; false when the run has ended. 1 statement. */
+export async function saveSteerRecord(db: Db, runId: number, record: ReviewSteer): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.task_runs").set({ steer_record: JSON.stringify(record) }).where("id", "=", runId).where("ended_at", "is", null).returning("id"))));
+  return !!r;
+}
+
+/**
+ * Changes a live run's steer record in place: `change` gets the stored record and returns the new one, or null to leave it. The
+ * write is a compare-and-set on the text read, so two writers (the steer, and the review's executor marking what its calls took)
+ * never overwrite each other; it reads again when another writer got in first. False when nothing was written: no record, the run
+ * has ended, `change` declined, or it kept losing the race.
+ */
+export async function updateSteerRecord(db: Db, runId: number, change: (r: ReviewSteer) => ReviewSteer | null): Promise<boolean> {
+  const q = queryDb(db);
+  for (let i = 0; i < 5; i++) {
+    const row = await q.get(q.k.selectFrom("main.task_runs").select(["steer_record", "ended_at"]).where("id", "=", runId));
+    const cur = row && row.ended_at === null ? parse<ReviewSteer>(row.steer_record) : null;
+    if (!row || !cur) return false;
+    const next = change(cur);
+    if (next === null) return false;
+    const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.task_runs").set({ steer_record: JSON.stringify(next) })
+      .where("id", "=", runId).where("ended_at", "is", null).where("steer_record", "=", row.steer_record).returning("id"))));
+    if (r) return true;
+  }
+  return false;
 }
 
 /** The turns of a task's runs cut by a renewal of their Task Runner's harness login (task_runs.login_cuts). 1 statement. */

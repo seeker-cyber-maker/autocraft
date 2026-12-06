@@ -7,15 +7,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Db } from "../db/index.ts";
 import { assertFence } from "../db/fence.ts";
-import { loadEnvs } from "../data/build/index.ts";
 import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
-import { envSettings, listEnvs, sessionEnvProblem } from "../build/envs.ts";
+import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { startSeedFetch } from "../build/workspace-fetch.ts";
-import { warmOf } from "../build/workspace-layout.ts";
+import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
-import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
+import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive, sourceBytes } from "../build/workspace-launch.ts";
+import { isSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
 import {
   createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
   type WorkspaceStateName,
@@ -40,14 +39,21 @@ export type Seed = ReturnType<KindModule["seed"]>;
 export type WorkspaceRef = { id: string; repo: string; head: string; dependencies?: DependencyFetch; upstreams?: UpstreamClones };
 /** A file the harness writes into the pod for the session (a CI log, the PR diff). */
 export type InputFile = { path: string; text: string };
-/** The dependency fetch at seed: none needed, needed but no crate mirror, or started beside the model call (its `seed` row). */
-export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "started"; row: number; node?: true };
+/**
+ * The dependency fetch at seed: none needed (or it already ended well), needed but no crate mirror, started beside the model call
+ * (its `seed` row), or ended in a failure (`note`, what the session is told).
+ */
+export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "started"; row: number; node?: true } | { state: "failed"; note: string };
 /**
  * What the workspace calls need: the cluster, a log, and a clock for the ready wait. `stop` throws once the task the workspace is
  * for no longer runs (cancelled, superseded): the ready wait and the dependency fetch call it, so a stopped task gives back its
  * claimed run and its workspace slot at once.
  */
-export type WorkspaceEnv = { db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void> };
+export type WorkspaceEnv = {
+  db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void>;
+  /** The size of the source at a commit as the source size limit measures it (default: src/build/workspace-launch.ts sourceBytes). */
+  sourceBytes?: (repo: string, sha: string) => Promise<number>;
+};
 
 /**
  * A task run's own workspace across its job's ends: `own` is the workspace the run noted before (its job parked or restarted
@@ -86,9 +92,12 @@ export async function sessionEnv(db: Db): Promise<string> {
 /**
  * A workspace ready at `seed.ref` for the session, recorded on the session as its workspace and head. The session's live one is
  * resumed when parked and reseeded at the seed, so every task starts from a clean tree (follow-up turns of a task keep theirs,
- * as they call this once); a lost one, or one whose reseed failed, is ended and made again once. A workspace that does not get
+ * as they call this once); the reseed first waits for a seed fetch still running on the workspace (seedFetchSettled). A lost
+ * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
- * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet.
+ * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet. A source over the repo's
+ * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
+ * refused it: no other workspace is made for it.
  */
 export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv, run: RunWorkspace = {}): Promise<WorkspaceRef> {
   const at = seed.ref;
@@ -97,8 +106,23 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const stop = e.stop ?? (async () => {});
   const now = e.now ?? Date.now;
   const repo = session.item.repo;
+  const measure = e.sourceBytes ?? sourceBytes;
+  // A source over the repo's limit gets no workspace: SourceTooLargeError, which the run ends on (src/task/session.ts runTask).
+  // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed).
+  const sizeCheck = async (o: { failed?: true } = {}): Promise<void> => {
+    let bytes: number;
+    try {
+      bytes = await measure(repo, at);
+    } catch (err) {
+      e.log(`item session ${session.id}: the source at ${short(at)} could not be measured${o.failed ? "" : "; the seed checks it"}: ${(err as Error).message}`);
+      return;
+    }
+    const limit = await sourceLimit(db, repo);
+    if (bytes > limit.bytes) throw new SourceTooLargeError(repo, at, bytes, limit);
+  };
   let made = false;
   const make = async (why: string | null): Promise<number> => {
+    await sizeCheck();
     if (session.workspaceId !== null) await endWorkspace(db, Number(session.workspaceId), now());
     const envId = await sessionEnv(db);
     // Under the session's own domain, not the workspace slots' or the item's: the claim that started the run counted its slot as
@@ -129,24 +153,39 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     e.log(`item session ${session.id}: workspace ${cur!.id} goes on for the run that requested it (${cur!.state})`);
   }
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
+  // A seed fetch an earlier task left running on the workspace, in this process or another, ends before the reseed swaps its tree.
+  if (usable && !own) {
+    await seedFetchSettled(db, id, {
+      stop, now, ...(e.pollMs !== undefined && { pollMs: e.pollMs }),
+      onWait: () => e.log(`item session ${session.id}: workspace ${id} waits for its seed fetch to end before the reseed`),
+    });
+  }
   for (;;) {
     const ready = await readyRow(e, id);
     // A workspace a stop ended reads as lost: the stop, never a new workspace.
     await stop();
     if ("lost" in ready) {
+      // A seed refused for the source's size (the limit was lowered since the check, or the check could not measure): measured
+      // again, it is the size's end while the source is still over the limit.
+      if (made && isSourceTooLargeText(ready.lost)) await sizeCheck({ failed: true });
       if (made) throw new InfraError("workspace", ready.lost);
       own = false;
       id = await make(ready.lost);
       continue;
     }
     if (made || own) {
-      seeded = await afterSeed(e, ready, at, seed.upstreams === true);
+      seeded = await afterSeed(e, ready, at, seed.upstreams === true, true);
       break;
     }
+    // The launcher's fetch of the workspace's seed may still run: the reseed replaces the tree under its install, so it ends first.
+    // It runs in the launcher's process, which nothing here can stop.
+    await seedFetchIdle(db, id, { ...(e.now && { now: e.now }), ...(e.pollMs !== undefined && { pollMs: e.pollMs }), stop });
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
     try {
-      r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at), SEED_LIMIT_MS, now);
+      r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at, await sourceLimit(db, repo)), SEED_LIMIT_MS, now);
     } catch (err) {
+      // A new workspace would refuse the same source: the workspace stays as it is, and the run ends on the size.
+      if (err instanceof SourceTooLargeError) throw err;
       r = { ok: false, outdated: false, reason: `ws reseed: ${(err as Error).message}` };
     }
     await stop();
@@ -164,8 +203,8 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
 }
 
 /** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones when the seed asks. */
-async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams: boolean): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
-  const [dependencies, clones] = await Promise.all([fetchIfNeeded(e, w, at), upstreams ? cloneUpstreams(e, w) : undefined]);
+async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams: boolean, asSeeded = false): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
+  const [dependencies, clones] = await Promise.all([fetchIfNeeded(e, w, at, { asSeeded }), upstreams ? cloneUpstreams(e, w) : undefined]);
   return { dependencies, ...(clones && { upstreams: clones }) };
 }
 
@@ -219,21 +258,26 @@ async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
 }
 
 /**
- * Starts the dependency fetch of a tree that changed when its Cargo.lock files differ from those of the warm version the target or
- * CARGO_HOME came from (with no warm version, whenever it has any), through the environment's crate mirror. A Node workspace has no warm
- * version: its packages are fetched into the store and installed offline at every seed (src/build/workspace-fetch.ts). The fetch
- * runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it, and a fetch that
- * fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build pod, which can
- * fetch, stay the check.
+ * The dependency fetch of the tree at `at`. `asSeeded`: the tree is the one the launcher seeded the workspace with, which records
+ * its fetch before the workspace counts as ready (src/build/workspace-launch.ts seed); its latest seed fetch row (the launcher's,
+ * or the one this run started before a restart) is the tree's fetch, and no second fetch runs beside it. Otherwise (a reseed, or a
+ * workspace seeded with no row) the fetch starts when seedFetchNeed asks for one: a Rust tree whose Cargo.lock files differ from
+ * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node tree always, as it
+ * has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
+ * and a fetch that fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build
+ * pod, which can fetch, stay the check.
  */
-export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string): Promise<DependencyFetch> {
+export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string, o: { asSeeded?: boolean } = {}): Promise<DependencyFetch> {
   const db = env.db;
   const node = isNodeToolchain(w.toolchain);
-  if (!node) {
-    if (!await cargoLocksDiffer(w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return { state: "unchanged" };
-    const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
-    if (!s.crateMirror) return { state: "no-mirror" };
+  const last = o.asSeeded ? await latestSeedFetch(db, w.id) : null;
+  if (last && !last.dropped) {
+    if (last.noMirror) return { state: "no-mirror" };
+    if (last.state === "running") return { state: "started", row: last.id, ...(node && { node: true }) };
+    return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node) } : { state: "unchanged" };
   }
+  const need = await seedFetchNeed(db, w, at);
+  if (need !== "fetch") return { state: need };
   await env.stop?.();
   const row = await startSeedFetch(db, env.api, w, SRC, { ...(env.now && { now: env.now }), log: (line) => env.log(`${line} at ${short(at)}`) });
   return { state: "started", row, ...(node && { node: true }) };
@@ -250,7 +294,7 @@ export const REPO_DOC_NAMES = ["AGENTS.txt", "ROADMAP.md"] as const;
  * Writes the inputs into the pod: the files `files` names (CI logs, the PR diff), below INPUT_DIR. A transport failure is infra
  * (layer pod); a refused write is infra too (layer workspace): the session cannot work without its inputs.
  */
-export async function placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[] = [], api?: KubeApi): Promise<void> {
+export async function placeInputs(db: Db, ws: WorkspaceRef, input: Pick<SessionInput, "task">, files: InputFile[] = [], api?: KubeApi): Promise<void> {
   if (!files.length) return;
   const a = api ?? clusterApi(db);
   await usable(db, a, Number(ws.id));
@@ -294,6 +338,13 @@ export async function restoreTree(db: Db, ws: WorkspaceRef, base: string, api?: 
   if (was) await changed?.();
   await run(RESET_SH);
   return was;
+}
+
+/** The commit the workspace's pod holds for its tree: the pod's git does not know the repository sha the archive was cut at. */
+export async function podCommit(db: Db, ws: WorkspaceRef): Promise<string> {
+  const row = await getWorkspace(db, Number(ws.id));
+  if (!row?.base_commit) throw new InfraError("workspace", `workspace ${ws.id} has no base commit, so its tree cannot be put back`);
+  return row.base_commit;
 }
 
 type DiffEntry = GateInput["diff"][number];
@@ -406,7 +457,9 @@ export type WorkspaceDeps = {
   /** The session's workspace as its tree is (`workspaceAsIs`); a fake without it has none to go on in. */
   workspaceAsIs?(db: Db, session: ItemSession, id: string): Promise<WorkspaceRef | null>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
-  /** Puts the tree back at `base` and says whether it had changed (restoreTree); a fake without it has a tree nothing changes. */
+  /** The commit the pod's own git holds for the workspace's tree (its `base_commit`, not the repository sha it was archived from); throws an InfraError when there is none. A fake without it uses the seed's ref. */
+  podCommit?(db: Db, ws: WorkspaceRef): Promise<string>;
+  /** Puts the tree back at `base` (the pod's commit, podCommit) and says whether it had changed (restoreTree); a fake without it has a tree nothing changes. */
   restoreTree?(db: Db, ws: WorkspaceRef, base: string, changed?: () => Promise<void>): Promise<boolean>;
   readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
   /** Whether AutoCraft's clone of `repo` holds `commit` (a change readChange made, in this pod's clone); a fake without it holds every one. */
@@ -417,6 +470,7 @@ export const workspaceDeps: WorkspaceDeps = {
   workspaceFor: (db, s, seed, stop, run) => workspaceFor(db, s, seed, { db, api: clusterApi(db), log: (line) => console.log(line), ...(stop && { stop }) }, run),
   workspaceAsIs: (db, s, id) => workspaceAsIs(db, s, id),
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
+  podCommit: (db, ws) => podCommit(db, ws),
   restoreTree: (db, ws, base, changed) => restoreTree(db, ws, base, undefined, changed),
   readChange: (db, ws, base, message) => readChange(db, ws, base, message),
   hasChange: (repo, commit) => hasChange(repo, commit),

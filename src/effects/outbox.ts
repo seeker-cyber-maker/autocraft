@@ -5,14 +5,38 @@ import { atomically, retryRows } from "../db/rows.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
-import { onRegression } from "./followups.ts";
+import { onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
 import { markChecksRerun } from "../data/mirror/index.ts";
 import { itemDomain } from "../db/domains.ts";
 
-export type EffectSender = (db: Db, row: EffectRow) => Promise<EffectOutcome>;
+/**
+ * What one outbox run shares with the writers it calls for one read of due rows: those rows, and `memo`, which runs a load once
+ * for them under its key (a load that fails is run again by the next writer that asks). A writer reads what must be current for its own write
+ * itself; a shared load is for what the run's rows need alike.
+ */
+export type OutboxBatch = { rows: readonly EffectRow[]; memo<T>(key: string, load: () => Promise<T>): Promise<T> };
+
+export type EffectSender = (db: Db, row: EffectRow, batch?: OutboxBatch) => Promise<EffectOutcome>;
+
+/** The batch of one read of due rows. */
+export function outboxBatch(rows: readonly EffectRow[]): OutboxBatch {
+  const loads = new Map<string, Promise<unknown>>();
+  return {
+    rows,
+    memo<T>(key: string, load: () => Promise<T>): Promise<T> {
+      const known = loads.get(key);
+      if (known) return known as Promise<T>;
+      const p = load();
+      loads.set(key, p);
+      // Not awaited on purpose: the caller awaits `p` and sees its error; this only forgets the failed load.
+      void p.catch(() => { if (loads.get(key) === p) loads.delete(key); });
+      return p;
+    },
+  };
+}
 
 /** Adds effects to the outbox (inside the reducer's transaction); an effect whose key is there already is not added again. */
 export async function enqueue(db: Db, effects: Effect[], at: string): Promise<number[]> {
@@ -34,7 +58,7 @@ export const OUTBOX_BUDGET_MS = 6 * 60_000;
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
-type Tally = { sent: number; failed: number; retried: number; paced: number };
+type Tally = { sent: number; failed: number; retried: number; paced: number; left: number };
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
@@ -42,21 +66,41 @@ type Tally = { sent: number; failed: number; retried: number; paced: number };
  * waits for it (dueEffects). A write GitHub's budget or rate limit held back stays pending until the limit frees and counts no
  * try. A thrown error is retried on the series; only the writer's explicit `retry: false` is final. A failure past the last
  * retry is an `effect-failed` history line; it never changes the item's state. After `budgetMs` it takes no new effect and
- * gives back the claims it did not send. Does nothing while core_v2 is off.
+ * gives back the claims it did not send. `timeUp`, asked before each row after the run's first: once true, the run likewise
+ * starts no other row. The due rows it read and did not reach for either reason stay pending for the next run (`left`). Does
+ * nothing while core_v2 is off.
  */
-export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number }): Promise<Tally> {
-  const out: Tally = { sent: 0, failed: 0, retried: 0, paced: 0 };
+export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number; timeUp?: () => Promise<boolean> }): Promise<Tally> {
+  const out: Tally = { sent: 0, failed: 0, retried: 0, paced: 0, left: 0 };
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return out;
   const send = o?.send ?? sendEffect;
   const started = Date.now();
   // The run's `now` moved on by the time it has run: claims and leases taken late in a long run last their full time.
   const clock = (): string => new Date(Date.parse(now) + Date.now() - started).toISOString();
-  const over = (): boolean => Date.now() - started >= (o?.budgetMs ?? OUTBOX_BUDGET_MS);
+  let begun = false;
+  let late = false;
+  const over = (): boolean => late || Date.now() - started >= (o?.budgetMs ?? OUTBOX_BUDGET_MS);
+  // Asked as each row is about to start; the run's first starts without asking `timeUp`.
+  const stop = async (): Promise<boolean> => {
+    if (over() || !o?.timeUp) return over();
+    if (!begun) {
+      begun = true;
+      return false;
+    }
+    if (await o.timeUp()) late = true;
+    return over();
+  };
   // Rows this run has had: one it tried and left pending, or gave back, waits for the next run.
   const had = new Set<number>();
   while (!over()) {
-    const due = (await dueEffects(db, clock(), o?.limit ?? 50)).filter((r) => !had.has(r.id));
+    // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
+    const waiting = new Set<string>();
+    const due = (await dueEffects(db, clock(), o?.limit ?? 50)).filter((r) => {
+      if (had.has(r.id)) waiting.add(itemId(r.effect.item));
+      return !waiting.has(itemId(r.effect.item));
+    });
     if (!due.length) break;
+    const batch = outboxBatch(due);
     const items = new Map<string, EffectRow[]>();
     for (const r of due) {
       had.add(r.id);
@@ -70,23 +114,25 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
       while (!failure && next < queue.length && !over()) {
         try {
-          await sendItem(db, queue[next++]!, now, clock(), send, over, out);
+          await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out);
         } catch (e) {
           failure ??= { e };
         }
       }
     }));
     if (failure) throw failure.e;
+    // Items no worker took before the time was over: never claimed.
+    out.left += queue.slice(next).reduce((n, rows) => n + rows.length, 0);
   }
   return out;
 }
 
 /**
  * Claims one item's due effects in one statement and sends them in order. A row claimed after one it could not claim (another
- * run holds that one) is given back, and so is the rest once the run's time is over, or an ordered kind (ORDERED_KINDS) after
- * an older one of its kind that stayed pending.
+ * run holds that one) is given back, and so is the rest once the run's time is over (`stop`), or an ordered kind (ORDERED_KINDS)
+ * after an older one of its kind that stayed pending.
  */
-async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, over: () => boolean, out: Tally): Promise<void> {
+async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally): Promise<void> {
   const leaseUntil = new Date(Date.parse(at) + EFFECT_LEASE_MS).toISOString();
   const claimed = await claimEffects(db, rows.map((r) => r.id), at, leaseUntil);
   const gap = rows.findIndex((r) => !claimed.has(r.id));
@@ -97,7 +143,8 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
   try {
     for (; i < mine.length; i++) {
       const row = mine[i]!;
-      if (over() || pendingKinds.has(row.effect.kind)) { giveBack.push(row); continue; }
+      if (pendingKinds.has(row.effect.kind)) { giveBack.push(row); continue; }
+      if (await stop()) { giveBack.push(row); out.left++; continue; }
       if (RUN_KINDS.includes(row.effect.kind)) {
         const it = await loadItemRow(db, row.effect.item);
         if (it && (it.state === "parked" || it.state === "asking")) {
@@ -219,8 +266,9 @@ async function recheckHeld(db: Db, row: EffectRow, now: string): Promise<void> {
 }
 
 /**
- * A filed follow-up: the part it was filed for records the issue number, and a regression starts its automatic fix
- * (src/effects/followups.ts). Safe to repeat. Returns the write's result with what happened to the fix.
+ * A filed follow-up: the part it was filed for records the issue number, and a classed blocking post-merge finding
+ * (`regression`) starts its automatic fix (src/effects/followups.ts onPostMergeFinding). Safe to repeat. Returns the write's
+ * result with what happened to the fix.
  */
 async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-issue" }>, result: unknown, now: string): Promise<unknown> {
   const number = (result as { number?: unknown } | null)?.number;
@@ -228,7 +276,7 @@ async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-iss
   const filedIn = (result as { repo?: unknown }).repo;
   if (effect.part !== undefined) await markFiled(db, effect.item, effect.part, number, typeof filedIn === "string" ? filedIn : effect.repo);
   if (!effect.regression) return result;
-  return { ...(result as object), fix: await onRegression(db, effect.item, number, now) };
+  return { ...(result as object), fix: await onPostMergeFinding(db, effect.item, number, effect.class, now) };
 }
 
 async function markFiled(db: Db, item: ItemKey, part: number, issue: number, repo?: string): Promise<void> {
@@ -248,7 +296,7 @@ async function markFiled(db: Db, item: ItemKey, part: number, issue: number, rep
  * What the one sender calls for each effect kind: the wiring to src/github/write.ts (its grants, queriers and the person it
  * runs as) is installed once at start-up by the code that owns those. A kind with no writer is a failure that no retry helps.
  */
-export type EffectWriters = { [K in EffectKind]?: (db: Db, effect: Extract<Effect, { kind: K }>, row: EffectRow) => Promise<unknown> };
+export type EffectWriters = { [K in EffectKind]?: (db: Db, effect: Extract<Effect, { kind: K }>, row: EffectRow, batch?: OutboxBatch) => Promise<unknown> };
 
 /** Whether the writers were installed in this process (the effects step installs the real ones once). */
 export const effectWritersInstalled = (): boolean => installed;
@@ -281,11 +329,11 @@ export const mayHaveSent = (row: EffectRow): boolean => row.tries > 0 || row.nex
 const MARKED: readonly EffectKind[] = ["comment", "reply", "open-issue", "open-red-main-pr", "ask-author"];
 
 /** The one sender: each effect kind through its writer, as the person it runs as. A missing writer before start-up wiring is retried. */
-export const sendEffect: EffectSender = async (db, row) => {
+export const sendEffect: EffectSender = async (db, row, batch) => {
   const kind = row.effect.kind;
-  const write = writers[kind] as ((db: Db, e: Effect, row: EffectRow) => Promise<unknown>) | undefined;
+  const write = writers[kind] as ((db: Db, e: Effect, row: EffectRow, batch?: OutboxBatch) => Promise<unknown>) | undefined;
   if (!write) return { ok: false, error: installed ? `no writer for ${kind}` : "effect writers are not installed yet", retry: !installed };
   let effect = row.effect;
   if (MARKED.includes(kind) && "body" in effect) effect = { ...effect, body: `${effect.body}\n\n${effectMarker(row)}` } as Effect;
-  return { ok: true, result: (await write(db, effect, row)) ?? null };
+  return { ok: true, result: (await write(db, effect, row, batch)) ?? null };
 };

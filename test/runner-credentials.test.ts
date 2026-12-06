@@ -146,13 +146,15 @@ describe("over HTTP", async () => {
     assert.match(String((noAgent.body.error as { message: string }).message), /tick Agent access/);
   });
 
-  test("with the workspaces permission an operator grants, a tool call of a credential that sends commands may carry a patch of up to 1 MiB, past the dashboard's usual body cap", async () => {
+  test("with the workspaces permission, which a maintainer has by default, a tool call of a credential that sends commands may carry a patch of up to 1 MiB, past the dashboard's usual body cap", async () => {
     const commands = (await createToken(db, "maint", "patcher", { canAnswer: true })).token;
     const large = (token: string) => post("/mcp", { jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "x".repeat(100 * 1024) } }, token);
-    assert.equal((await large(commands)).status, 413, "no permission yet");
     const open = async () => await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspace_open", arguments: { repo: "app", patch: "+".repeat(900 * 1024) } } }, commands);
+    // Turned off, the usual cap holds; turned back on, a credential made before reaches the tool.
+    await setWorkspaces(db, "cli", "maint", false);
+    assert.equal((await large(commands)).status, 413, "turned off");
     assert.equal(await setWorkspaces(db, "cli", "maint", true), true);
-    // The tool refuses the arguments; the point is that the body reaches it instead of a 413, for a credential made before the grant.
+    // The tool refuses the arguments; the point is that the body reaches it instead of a 413.
     const r = await open();
     assert.equal(r.status, 200, JSON.stringify(r.body).slice(0, 300));
     assert.equal((r.body.result as { isError?: boolean }).isError, true);

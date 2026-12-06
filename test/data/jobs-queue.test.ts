@@ -28,8 +28,8 @@ both("claimJob takes a queued job only when no running job does the same work or
     { step: "review", state: "running", repo: "app" }, { step: "review", repo: "app" }, { step: "review", repo: "lib" }, { step: "review", repo: null },
     { step: "security-fix", state: "running", repo: "app", params: { repo: "app", number: 1 } }, { step: "security-fix", repo: "app", params: { repo: "app", number: 2 } },
   ]);
-  const c = (id: number, step: string, repo: string | null, o: { number?: number | null; cap?: number | null; mutexSteps?: string[] } = {}) =>
-    claimJob(db, { id, step, repo, number: o.number ?? null, cap: o.cap ?? null, mutexSteps: o.mutexSteps ?? [], logPath: `/tmp/job-${id}.log` });
+  const c = async (id: number, step: string, repo: string | null, o: { number?: number | null; cap?: number | null; mutexSteps?: string[] } = {}) =>
+    (await claimJob(db, { id, holder: "test:1", step, repo, number: o.number ?? null, cap: o.cap ?? null, mutexSteps: o.mutexSteps ?? [], logPath: `/tmp/job-${id}.log` })) !== null;
   const results = {
     sameRepo: await c(same!, "review", "app"),
     nullRepoBlocked: await c(nullRepo!, "review", null),
@@ -103,7 +103,7 @@ both("claimJob and jobBlock agree on generated running sets (same repo, finding,
     const active = running.map((r, i) => ({ id: i + 1000, step: r.step, state: "running", repo: r.repo, number: r.number, params: JSON.stringify(r.params) }));
     const blocked = await jobBlock(db, steps, wantOf(want.step, want.params), { states: ["running"], mutex: true, active });
     const mutexSteps = names.filter((n) => (steps as Map<string, { exclusive?: string }>).get(n)?.exclusive && (steps as Map<string, { exclusive?: string }>).get(n)!.exclusive === (steps as Map<string, { exclusive?: string }>).get(want.step)?.exclusive);
-    const claimed = await claimJob(db, { id: id!, step: want.step, repo: want.repo, number: want.number, lane: want.lane, cap, mutexSteps, logPath: "/tmp/x.log" });
+    const claimed = (await claimJob(db, { id: id!, holder: "test:1", step: want.step, repo: want.repo, number: want.number, lane: want.lane, cap, mutexSteps, logPath: "/tmp/x.log" })) !== null;
     assert.equal(claimed, blocked === null, `round ${round}: ${JSON.stringify({ cap, running, want, blocked })}`);
     out.push(claimed);
   }

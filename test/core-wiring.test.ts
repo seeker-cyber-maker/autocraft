@@ -15,7 +15,8 @@ import type { Exec } from "../src/github/git.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { effectsOf, ensureItemRow, statusCandidates, writeItemRow } from "../src/data/item/index.ts";
 import { layerHealthy } from "../src/effects/infra.ts";
-import { endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, loadRun, loadTask, moveTask } from "../src/data/task/index.ts";
+import { reduceItem } from "../src/item/reduce.ts";
 import { enqueue, installEffectWriters } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { replyRef } from "../src/discord/request-v2.ts";
@@ -25,6 +26,7 @@ import { effectsStep, itemStep, taskStep } from "../src/runner/core-steps.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
+import { setSourceMaxMib } from "../src/build/source-limit.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -112,6 +114,27 @@ test("a run whose end was written but whose event was lost still ends its task",
   }
 });
 
+test("a late end of a task's older run moves nothing while a newer run of the task is open", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const older = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    assert.ok(await endRun(db, older.id, { end: "outcome", outcome: "failed", why: "the session failed" }, { at: START }));
+    // The task was queued again without that end, and a Task Runner claimed it before the end's event arrived.
+    const at = "2026-12-01T08:40:00.000Z";
+    const newer = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+    await reduceItem(db, { item, at, kind: "run-ended", taskId: task.id, runId: older.id });
+    const after = await loadTask(db, task.id);
+    assert.equal(after?.state, "running", "the newer run's try goes on");
+    assert.equal(after?.tries, task.tries, "the older run's failure is not counted again");
+    assert.equal((await loadRun(db, newer.id))?.endedAt, null);
+  } finally {
+    await t.close();
+  }
+});
+
 test("a task stopped by AutoCraft's own fault waits for a deploy of new code, with no backoff and no try", async () => {
   const t = await testDatabase("", "sqlite");
   try {
@@ -143,6 +166,107 @@ test("a task stopped by AutoCraft's own fault waits for a deploy of new code, wi
     assert.equal((await loadItemRow(next, item))?.wait?.ref, "harness");
     await itemStep(next, "2026-12-01T09:30:00.000Z", { codeVersion: "v2" });
     assert.notEqual((await loadItemRow(next, item))?.wait?.ref, "harness");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a task whose source is over the size limit waits on one named wait, with no backoff, try or new run, until the limit is raised", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    await itemStep(db, START, { codeVersion: "v1" });
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    const at = "2026-12-01T08:05:00.000Z";
+    const MIB = 1024 ** 2;
+    const end = { end: "source-size" as const, head: HEAD, on: "pr" as const, bytes: 991 * MIB, limitBytes: 512 * MIB, setting: "source_max_mib", error: "the source of app@aaaaaaaa is 991 MiB, over the 512 MiB source size limit (setting source_max_mib)" };
+    // The instance's limit is below the source.
+    await setSourceMaxMib(db, null, 512, "test");
+    assert.ok(await endRun(db, run.id, end, { at }));
+    assert.deepEqual((await loadRun(db, run.id))?.end, end, "the end reads back as it was written");
+    await emit(db, { item, at, kind: "run-ended", taskId: task.id, runId: run.id });
+
+    const held = await loadItemRow(db, item);
+    assert.equal(held?.wait?.kind, "paused", JSON.stringify(held?.wait));
+    assert.equal(held?.wait?.ref, "source-size:app");
+    const queued = await loadTask(db, task.id);
+    assert.equal(queued?.state, "queued");
+    assert.equal(queued?.tries, task.tries);
+    assert.equal(queued?.infraFailures, task.infraFailures);
+    assert.equal(queued?.notBefore ?? null, null);
+
+    // Later item steps keep it there and start no run.
+    for (const m of [20, 40, 80]) await itemStep(db, new Date(Date.parse(at) + m * 60_000).toISOString(), { codeVersion: "v1" });
+    assert.equal((await loadItemRow(db, item))?.wait?.ref, "source-size:app");
+    assert.equal((await loadTask(db, task.id))?.state, "queued");
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    assert.equal((await q.all(q.k.selectFrom("main.task_runs").select("id").where("task_id", "=", task.id))).length, 1, "no new run");
+
+    // The repo's own limit, raised above the source, re-checks the item at once.
+    await setSourceMaxMib(db, "app", 2048, "test");
+    assert.notEqual((await loadItemRow(db, item))?.wait?.ref, "source-size:app", JSON.stringify((await loadItemRow(db, item))?.wait));
+  } finally {
+    await t.close();
+  }
+});
+
+test("a task waiting on a cluster failure runs again when the cluster answers, without a deploy; AutoCraft's own fault still waits for one", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 2, kind: "pr", state: "OPEN", title: "Fix another", author: "someone", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "fix2", head_repo: "someone/app", base_ref: "main", created_at: START, updated_at: START }));
+    const other = { repo: "app", number: 2 };
+    const row2 = await ensureItemRow(db, other, "pr", START);
+    assert.ok(await writeItemRow(db, { ...row2, state: "working", goal: "review", started: { login: "maint", at: START, via: "github" } }, row2.version));
+    await itemStep(db, START, { codeVersion: "v1" });
+    const at = (minutes: number) => new Date(Date.parse(START) + minutes * 60_000).toISOString();
+    const spec = { kind: "review" as const, scope: "full" as const, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD };
+    let tryNo = 0;
+    const end = async (on: ItemKey, taskId: number, ended: string, how: { end: "infra"; layer: "cluster"; error: string } | { end: "fault"; error: string }) => {
+      assert.ok(await moveTask(db, taskId, ["queued"], { state: "running", at: ended }));
+      const run = await insertRun(db, { taskId, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: ended });
+      assert.ok(await endRun(db, run.id, how, { at: ended }));
+      await emit(db, { item: on, at: ended, kind: "run-ended", taskId, runId: run.id });
+      tryNo++;
+    };
+    const cluster = { end: "infra" as const, layer: "cluster" as const, error: "POST /api/v1/namespaces/craft/pods: HTTP 503 apiserver not ready" };
+    const task = await insertTask(db, { item, ...spec }, START);
+    for (const m of [1, 3, 5, 7]) await end(item, task.id, at(m), cluster);
+    const faulted = await insertTask(db, { item: other, ...spec }, START);
+    await end(other, faulted.id, at(7), { end: "fault", error: "AutoCraft's own fault: the seed names no commit" });
+    const wait = async (on: ItemKey) => (await loadItemRow(db, on))?.wait;
+    assert.equal((await wait(item))?.kind, "infra", JSON.stringify(await wait(item)));
+    assert.equal((await wait(item))?.ref, "cluster");
+    assert.equal((await wait(other))?.ref, "harness");
+
+    // The cluster's check passes from the first step on, under the same code.
+    const passing = { codeVersion: "v1", probe: async (_db: Db, layers: readonly string[]) => new Map(layers.filter((l) => l === "cluster").map((l) => [l as "cluster", true])) };
+    await itemStep(db, at(10), passing);
+    const early = await wait(item);
+    assert.ok(early?.kind === "infra" && early.ref === "cluster" && early.detail.until !== undefined && early.detail.until > at(10), `the backoff after the failure holds it first: ${JSON.stringify(early)}`);
+    const firstBackoff = Date.parse(early.detail.until!) - Date.parse(at(7));
+    let minute = 10;
+    // Released from the cluster, it goes on to what holds it next (here: no workspace environment in the test database).
+    while ((await wait(item))?.ref === "cluster" && minute < 60) await itemStep(db, at((minute += 6)), passing);
+    assert.notEqual((await wait(item))?.ref, "cluster", `a passing cluster check released it within the hour: ${JSON.stringify(await wait(item))}`);
+    assert.ok(minute < 60);
+    assert.equal((await loadTask(db, task.id))?.infraFailures, 4, "the failure count is kept");
+    assert.equal((await wait(other))?.ref, "harness", "a passing cluster check does not release AutoCraft's own fault");
+
+    // A fifth cluster failure waits again, with a longer backoff.
+    await end(item, task.id, at(minute + 1), cluster);
+    const again = await wait(item);
+    assert.ok(again?.kind === "infra" && again.ref === "cluster" && again.detail.until !== undefined, JSON.stringify(again));
+    assert.ok(Date.parse(again.detail.until!) - Date.parse(at(minute + 1)) > firstBackoff);
+
+    // Only new code releases AutoCraft's own fault.
+    await itemStep(db, at(minute + 6), { ...passing, codeVersion: "v2" });
+    assert.notEqual((await wait(other))?.ref, "harness");
   } finally {
     await t.close();
   }

@@ -6,21 +6,21 @@
 // commit or branch, whatever the other PR's state since: next() repins it once that PR merged, or asks once it closed.
 import type { Db } from "../db/index.ts";
 import { nextTurn } from "../loop-sections.ts";
-import { failPrDeps, findCycle, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openPrsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
+import { failPrDeps, findCycle, itemsAfter, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openItemsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type StoredLink } from "../data/deps/index.ts";
 import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
-import { loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
+import { loadFiles, loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
 import { itemId, OFF_DEFAULT_RECHECK_MS, type ItemEvent, type ItemKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
 import { depFiles, lockField } from "../build/mirror-sources.ts";
 import { perAlias } from "../github/aliased.ts";
 import type { Querier } from "../mirror.ts";
 import { changedFrom, defaultKey, OFF_DEFAULT_MOVES, pinCheck, pinCommit, readOnDefault, tryDue, type DefaultAsk, type Reading } from "./on-default.ts";
-import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, readsDeps, slugsOf } from "./policy.ts";
+import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, pinsInherited, readsDeps, slugsOf } from "./policy.ts";
 import { readDeps, trackedPins, type DepPin, type OnDefault } from "./reader.ts";
-import { bodyRefs, namesDependency, NEEDS } from "./text.ts";
+import { bodyRefs, holdRefs, namesDependency, NEEDS, statesDependency } from "./text.ts";
 
-export { bodyRefs, namesDependency, ownText } from "./text.ts";
+export { bodyRefs, holdRefs, namesDependency, ownText } from "./text.ts";
 
 const SHA = /^[0-9a-f]{40}$/;
 const keyOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
@@ -82,16 +82,34 @@ async function readsHeads(db: Db, items: readonly { item: ItemKey; goal: string 
 }
 
 /**
- * Finds an open PR's links again from what is stored: its head's pins (the stored read of the current head) and its text's
- * references. A manifest link of an older head stays until this head is read: the pins it found may still hold. A person's
- * `ignore` is not applied here; readers leave out what the item row ignores (linkIgnored). Returns the items whose links to
- * it were added or removed. No GitHub read.
+ * The items the mirror has among those an item's text states it depends on, on lines of their own (holdRefs): hold links.
+ * `tracked`: the tracked repos, read here when the caller has none and the text may name one.
+ */
+async function holdLinksOf(db: Db, item: ItemKey, body: string, tracked: readonly string[] | null): Promise<ItemKey[]> {
+  if (!statesDependency(body)) return [];
+  const refs = holdRefs(body, item, tracked ?? [...(await loadTrackedRepos(db)).keys()]);
+  if (!refs.length) return [];
+  const known = await loadItems(db, refs, "ref");
+  return refs.filter((k) => known.has(keyOf(k)));
+}
+
+/**
+ * Finds an open item's links again from what is stored: a PR's head pins (the stored read of the current head) and its text's
+ * references, and the dependencies an issue's or a PR's text states on lines of their own (hold links, holdRefs), on any
+ * item the mirror has. A reference both readers find is one link that holds. A manifest link of an older head stays until this
+ * head is read: the pins it found may still hold. A person's `ignore` is not applied here; readers leave out what the item row
+ * ignores (linkIgnored). Returns the items whose links to it were added or removed. No GitHub read.
  */
 export async function computeLinks(db: Db, item: ItemKey, at: string): Promise<ItemKey[]> {
   const it = (await loadItems(db, [item], "text")).get(keyOf(item));
-  if (!it || it.kind !== "pr" || it.state !== "OPEN" || !it.head_oid) return [];
-  const head = it.head_oid;
+  if (!it || it.state !== "OPEN") return [];
   const body = it.body ?? "";
+  if (it.kind !== "pr") {
+    const holds = await holdLinksOf(db, item, body, null);
+    return await replaceLinks(db, item, ["body"], holds.map((on) => ({ on, source: "body", head: null, pin: null, hold: true })), at);
+  }
+  if (!it.head_oid) return [];
+  const head = it.head_oid;
   const [stored, rows, had] = await db.together(() => Promise.all([loadPrDeps(db, [item]), loadItemRows(db, [item]), loadLinks(db, [item])]));
   const reads = (await readsHeads(db, [{ item, goal: rows.get(keyOf(item))?.goal ?? null }])).has(keyOf(item));
   const read = stored.get(keyOf(item));
@@ -106,11 +124,14 @@ export async function computeLinks(db: Db, item: ItemKey, at: string): Promise<I
   // Only PRs: an issue or an unknown item it names is not something a merge can wait on.
   const named = bodyRefs(body, item.repo, tracked);
   const kinds = named.length ? await loadItems(db, named, "ref") : new Map<string, { kind: string }>();
-  const links: { on: ItemKey; source: Exclude<LinkSource, "command">; head: string | null; pin: string | null }[] = [
+  const held = await holdLinksOf(db, item, body, tracked);
+  const holds = new Set(held.map(keyOf));
+  const texts = new Map<string, ItemKey>([...named.filter((k) => kinds.get(keyOf(k))?.kind === "pr"), ...held].map((k) => [keyOf(k), k]));
+  const links: StoredLink[] = [
     ...pinned.map((p) => ({ on: p.on, source: "manifest" as const, head, pin: p.pin })),
-    ...named.filter((k) => kinds.get(keyOf(k))?.kind === "pr").map((on) => ({ on, source: "body" as const, head: null, pin: null })),
+    ...[...texts.values()].map((on) => ({ on, source: "body" as const, head: null, pin: null, ...(holds.has(keyOf(on)) ? { hold: true } : {}) })),
   ];
-  const sources: Exclude<LinkSource, "command">[] = read?.head === head || !reads ? ["manifest", "body"] : ["body"];
+  const sources: StoredLink["source"][] = read?.head === head || !reads ? ["manifest", "body"] : ["body"];
   return await replaceLinks(db, item, sources, links.filter((l) => sources.includes(l.source)), at);
 }
 
@@ -143,20 +164,26 @@ export async function relinkPinners(db: Db, commits: readonly { repo: string; oi
 }
 
 /**
- * The mirror sees these PRs for the first time: the open PRs whose text names one of them (as `name#n`, `owner/name#n` or its
- * link) find their links again, since a text link is made only to a PR the mirror has.
+ * The mirror sees these items for the first time: the open PRs whose text names one of them (as `name#n`, `owner/name#n` or its
+ * link), and the open items whose text states a dependency on one (holdRefs, `#n` included), find their links again, since a
+ * text link is made only to an item the mirror has.
  */
 export async function relinkNamers(db: Db, seen: readonly ItemKey[], at: string): Promise<void> {
   if (!seen.length) return;
   const repos = new Map<string, string[]>();
   for (const k of seen) repos.set(String(k.number), [...(repos.get(String(k.number)) ?? []), k.repo.toLowerCase()]);
-  // The open PRs' text runs to tens of megabytes: the read leaves out the texts without a seen number, and each text left is
+  const seenKeys = new Set(seen.map(keyOf));
+  // The open items' text runs to tens of megabytes: the read leaves out the texts without a seen number, and each text left is
   // scanned once, in chunks that let the event loop turn.
-  const open = await openPrsNaming(db, seen.length <= NAMERS_NUMBERS_MAX ? seen.map((k) => k.number) : undefined), namers: ItemKey[] = [];
+  const open = await openItemsNaming(db, seen.length <= NAMERS_NUMBERS_MAX ? seen.map((k) => k.number) : undefined), namers: ItemKey[] = [];
+  let tracked: string[] | null = null;
   for (let i = 0; i < open.length; i++) {
     if (i > 0 && i % NAMERS_PER_TURN === 0) await nextTurn();
     const x = open[i]!;
-    if (namesDependency(x.body) && namesSeen(x.body.toLowerCase(), repos)) namers.push(x.item);
+    if (x.kind === "pr" && namesDependency(x.body) && namesSeen(x.body.toLowerCase(), repos)) { namers.push(x.item); continue; }
+    if (!statesDependency(x.body)) continue;
+    tracked ??= [...(await loadTrackedRepos(db)).keys()];
+    if (holdRefs(x.body, x.item, tracked).some((k) => seenKeys.has(keyOf(k)))) namers.push(x.item);
   }
   await relink(db, namers, at, `named:${at}`);
 }
@@ -208,16 +235,43 @@ export async function headsDue(db: Db, nowMs: number): Promise<{ item: ItemKey; 
 
 /** Set once the open PRs' text links were found by the mirror (findTextLinksOnce). */
 const TEXT_LINKS_FOUND = "text_links_found";
+/** Set once the open items' hold links (`Depends on #N` lines, holdRefs) were found by the mirror (findTextLinksOnce). */
+const HOLD_LINKS_FOUND = "hold_links_found";
 
 /**
- * Once per database: the links of every open PR whose text says it depends on something, found from what is stored. Until the
- * mirror found links, only PRs with a goal had them; from here on a PR's text links follow its text as the mirror sees it.
+ * Once per database: the links of every open PR whose text says it depends on something, and of every open issue whose text
+ * states a dependency on a line of its own, found from what is stored. Until the mirror found them, only PRs with a goal had
+ * text links and no item had hold links; from here on an item's text links follow its text as the mirror sees it.
  */
 async function findTextLinksOnce(db: Db, at: string): Promise<void> {
-  if (await setting(db, TEXT_LINKS_FOUND)) return;
-  const open = await openPrsNaming(db);
-  await relink(db, open.filter((x) => NEEDS.test(x.body)).map((x) => x.item), at, `text:${at}`);
-  await writeSetting(db, TEXT_LINKS_FOUND, at);
+  const [prs, holds] = await Promise.all([setting(db, TEXT_LINKS_FOUND), setting(db, HOLD_LINKS_FOUND)]);
+  if (prs && holds) return;
+  const open = await openItemsNaming(db);
+  const due = open.filter((x) => (x.kind === "pr" ? NEEDS.test(x.body) && (!prs || statesDependency(x.body)) : statesDependency(x.body)));
+  await relink(db, due.map((x) => x.item), at, `text:${at}`);
+  if (!prs) await writeSetting(db, TEXT_LINKS_FOUND, at);
+  await writeSetting(db, HOLD_LINKS_FOUND, at);
+}
+
+/**
+ * These items' state changed (opened, closed, merged, or an issue's close reason): the open items that hold their work behind
+ * one of them (a hold link, holdRefs, or a person's `after`, ItemRow.after) hear it with `links-changed`, so a wait on several
+ * dependencies is checked again at each one's end, not only the first one waited on. `why` names the change in the event key,
+ * so a change seen twice is applied once.
+ */
+export async function tellDependants(db: Db, changed: readonly { item: ItemKey; why: string }[], at: string): Promise<void> {
+  if (!changed.length) return;
+  const keys = changed.map((c) => c.item);
+  const [{ to }, after] = await Promise.all([loadLinks(db, keys), itemsAfter(db, keys)]);
+  const afterRows = after.length ? await loadItemRows(db, after) : new Map();
+  const events: ItemEvent[] = [];
+  for (const c of changed) {
+    const dependants = new Map<string, ItemKey>();
+    for (const l of to.get(keyOf(c.item)) ?? []) if (l.hold) dependants.set(keyOf(l.item), l.item);
+    for (const k of after) if ((afterRows.get(keyOf(k))?.after ?? []).some((x: ItemKey) => keyOf(x) === keyOf(c.item))) dependants.set(keyOf(k), k);
+    for (const item of dependants.values()) events.push({ item, at, key: `links:${itemId(c.item)}:${c.why}`, kind: "links-changed", from: c.item });
+  }
+  if (events.length) await emit(db, ...events);
 }
 
 /** Heads read per sync pass; a backlog drains over several passes. */
@@ -333,7 +387,8 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
 }
 
 /**
- * The pins of open PR heads with a goal that the head changes (changedFrom) and whose commit is not known to be on one of its
+ * The pins of open PR heads with a goal that the head changes (changedFrom), unless the head's complete file list touches no
+ * manifest (pinsInherited: its pins come from its base), and whose commit is not known to be on one of its
  * upstream's integration branches, checked again: one found off them once the default branch's head in the mirror moved past
  * the one it was read at (a merge there can bring the commit), or OFF_DEFAULT_RECHECK_MS after its last check (the commit can
  * reach another integration branch, or a pull request holding it merge, with no event the mirror sees), and one with no answer
@@ -351,22 +406,26 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
     return d?.head === x.head && d.pins.some((p) => p.onDefault && p.onDefault.on !== true) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
   });
   if (!heads.length) return 0;
+  // A head whose complete file list touches no manifest only inherits its pins (pinsInherited): none of them is checked.
+  const files = await loadFiles(db, heads.map((x) => x.item));
+  const inherited = new Set(heads.filter((x) => pinsInherited((files.get(keyOf(x.item)) ?? []).map((f) => f.path), x.changedFiles)).map((x) => keyOf(x.item)));
   const u = await upstreamsOf(db);
   const base = new Map<string, DepPin[]>();
   for (const r of await loadRepoDeps(db, { repos: [...new Set(heads.map((x) => x.item.repo))] })) base.set(r.repo, [...(base.get(r.repo) ?? []), ...r.pins]);
-  const dueIn = (repo: string) => (p: DepPin): boolean => {
+  const dueIn = (x: { item: ItemKey }) => (p: DepPin): boolean => {
     const d = p.onDefault;
-    if (!d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
+    const repo = x.item.repo;
+    if (inherited.has(keyOf(x.item)) || !d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
     if (d.on === null) return true;
     if (!d.checkedAt || nowMs - Date.parse(d.checkedAt) >= OFF_DEFAULT_RECHECK_MS) return true;
     const main = u.mains.get(d.upstream);
     return !!main && main !== d.main && main !== d.seen;
   };
-  const due = heads.filter((x) => x.pins.some(dueIn(x.item.repo))).slice(0, DEPS_PER_PASS);
+  const due = heads.filter((x) => x.pins.some(dueIn(x))).slice(0, DEPS_PER_PASS);
   if (!due.length) return 0;
   let got: Map<string, Reading>;
   try {
-    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x.item.repo)), x.item.repo, u)), nowMs);
+    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x)), x.item.repo, u)), nowMs);
   } catch (e) {
     if (limited(e)) return 0;
     got = new Map();
@@ -374,7 +433,7 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
   const view = (d: OnDefault | undefined): string => (d ? `${pinCheck(d)}:${(d.moves ?? 0) >= OFF_DEFAULT_MOVES}:${d.branches?.join(",") ?? ""}:${d.merged?.number ?? ""}` : "");
   let told = 0;
   for (const x of due) {
-    const isDue = dueIn(x.item.repo);
+    const isDue = dueIn(x);
     let changed = false;
     const pins = x.pins.map((p): DepPin => {
       if (!isDue(p)) return p;

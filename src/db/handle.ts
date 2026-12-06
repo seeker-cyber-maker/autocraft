@@ -66,6 +66,8 @@ export interface Tx {
   savepoints?: number;
   /** What `afterCommit` queued, run once the transaction committed. */
   afterCommit?: (() => void | Promise<void>)[];
+  /** What `afterRollback` queued, run if the transaction (or the savepoint of an `attempt` it was queued in) rolls back. */
+  afterRollback?: (() => void)[];
   /** Set by an engine that times its write BEGIN: ms from sending it until its locks were granted. */
   lockWaitMs?: number;
   /** Set by an engine that sends a whole transaction in one round trip (Engine.batch): ms its locks were held, as the server measured. */
@@ -290,6 +292,17 @@ async function runAfterCommit(fn: () => void | Promise<void>): Promise<void> {
     await fn();
   } catch (e) {
     console.warn(`db: afterCommit callback failed: ${(e as Error)?.message ?? String(e)}`);
+  }
+}
+
+/** Runs `afterRollback` callbacks, the last queued first, as undos are; an error is logged, since the caller has the rollback's own error. */
+function runAfterRollback(fns: readonly (() => void)[]): void {
+  for (const fn of [...fns].reverse()) {
+    try {
+      fn();
+    } catch (e) {
+      console.warn(`db: afterRollback callback failed: ${(e as Error)?.message ?? String(e)}`);
+    }
   }
 }
 
@@ -614,6 +627,26 @@ export class Handle implements QueryDb {
 
   #exclusive = new Map<string, Promise<void>>();
 
+  /** The `afterCommit` queues of committed writes that run in the background (WriteOptions.afterCommit), until they end. */
+  readonly #pending = new Set<Promise<void>>();
+
+  /**
+   * Runs a committed write's queue in order without its caller waiting, outside the caller's meter, `together` and shareReads
+   * scopes (the work is not the caller's). Never rejects: runAfterCommit logs each callback's error.
+   */
+  #background(hooks: readonly (() => void | Promise<void>)[]): void {
+    const run = this.#meters.exit(() => this.#together.exit(() => this.#shared.exit(async () => {
+      for (const fn of hooks) await runAfterCommit(fn);
+    })));
+    this.#pending.add(run);
+    void run.finally(() => this.#pending.delete(run));
+  }
+
+  async settled(): Promise<void> {
+    // A callback may commit a background write of its own, which adds to the set.
+    while (this.#pending.size) await Promise.all([...this.#pending]);
+  }
+
   async exclusive<T>(name: string, fn: (held: () => boolean) => Promise<T>, waitMs = 30_000): Promise<T> {
     if (this.#current()) throw new Error(`db.exclusive("${name}") inside a transaction`);
     // One holder per name in this process, then (Postgres) one across processes: a session-level lock alone would let this
@@ -686,6 +719,11 @@ export class Handle implements QueryDb {
     else void runAfterCommit(fn);
   }
 
+  afterRollback(fn: () => void): void {
+    const tx = this.#current();
+    if (tx?.mode === "write") (tx.afterRollback ??= []).push(fn);
+  }
+
   /** For `effect()` (src/db/effects.ts): the transaction or wave open in this async context; `count` counts an effect in its meter. */
   effectScope(count: boolean): string | undefined {
     const m = this.#meters.getStore();
@@ -732,11 +770,14 @@ export class Handle implements QueryDb {
     tx.savepoints = (tx.savepoints ?? 0) + 1;
     const name = `attempt_${tx.savepoints}`;
     await this.#engine.script(`SAVEPOINT ${name}`, tx);
+    const undos = tx.afterRollback?.length ?? 0;
     let r: T;
     try {
       r = await fn();
     } catch (e) {
       await this.#engine.script(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}`, tx);
+      // What the rolled-back part queued is undone now; the transaction goes on without it.
+      if (tx.afterRollback && tx.afterRollback.length > undos) runAfterRollback(tx.afterRollback.splice(undos));
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
       throw e;
     }
@@ -945,6 +986,8 @@ export class Handle implements QueryDb {
     } catch (e) {
       // A rollback that fails too (the connection is gone) replaces the error that ended the transaction; keep that one as its cause.
       if (failure !== undefined && e !== failure && e instanceof Error && e.cause === undefined) e.cause = failure;
+      // Rolled back (unless a batch committed it already): undo what it queued before anything runs it again.
+      if (tx.afterRollback?.length && !tx.committed) runAfterRollback(tx.afterRollback.splice(0));
       throw e;
     } finally {
       tx.state = "closed";
@@ -952,8 +995,13 @@ export class Handle implements QueryDb {
       // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
       if (site && lockedAt !== undefined) this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, performance.now() - lockedAt);
     }
-    // Committed: outside the transaction and its lock now.
-    for (const fn of tx.afterCommit ?? []) await runAfterCommit(fn);
+    // Committed: outside the transaction and its lock now. Only the outermost write gets here, so its mode is the transaction's.
+    const hooks = tx.afterCommit ?? [];
+    if (opts.afterCommit === "background") {
+      if (hooks.length) this.#background(hooks);
+      return value;
+    }
+    for (const fn of hooks) await runAfterCommit(fn);
     return value;
   }
 
@@ -1069,6 +1117,7 @@ export class Handle implements QueryDb {
   }
 
   async close(): Promise<void> {
+    await this.settled();
     const l = this.#listener;
     this.#listener = undefined;
     await l?.close();

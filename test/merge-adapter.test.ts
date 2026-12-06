@@ -38,8 +38,8 @@ function fakes(): { deps: TrainDeps; closed: { car: number; reason: string }[] }
     start: async () => ({ ok: false, error: "not in this test" }),
     read: async () => { throw new Error("not in this test"); },
     failing: async () => [],
-    rerunFailed: async () => false,
-    cancel: async () => {},
+    rerunFailed: async () => "used" as const,
+    cancel: async () => true,
     close: async (car: Car, reason: string) => { closed.push({ car: car.id, reason }); },
     tipGreen: async () => ({ green: false, why: "not in this test", pending: true }),
   };

@@ -8,7 +8,7 @@ import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
 import type { BoundCall, CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
-import { LIVE_STATES } from "./types.ts";
+import { LIVE_STATES, POD_STATES } from "./types.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
 /** A refusal with the HTTP status the dashboard and CLI answer it with. */
@@ -173,6 +173,17 @@ export async function startingWorkspacesOf(db: Db, ids: number[]): Promise<numbe
   const sel = q.k.selectFrom("main.workspaces").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).orderBy("id");
   const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
   return rows.filter((r) => (STARTING as readonly string[]).includes(r.state)).map((r) => Number(r.id));
+}
+
+/**
+ * Every environment's workspaces that hold a pod (starting, seeding or ready): their environment, the node the row records (null
+ * until the pod runs and is ready), the row's warm record (which names the node a warm copy pins the pod to) and the pod's name.
+ * 1 statement.
+ */
+export async function loadWorkspacePlacements(db: Db): Promise<{ envId: string; node: string | null; warm: string | null; pod: string | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.workspaces").select(["env_id", "node", "warm", "pod"]).where("state", "in", POD_STATES).orderBy("id"), { label: "build.loadWorkspacePlacements" });
+  return rows.map((r) => ({ envId: r.env_id, node: r.node, warm: r.warm, pod: r.pod }));
 }
 
 /**

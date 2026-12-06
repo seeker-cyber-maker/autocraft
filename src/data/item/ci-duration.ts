@@ -1,5 +1,6 @@
-// How long a repo's CI takes, for the Delayed bound of a `ci` wait (WAIT_TABLE: twice the median). Read from the mirror's
-// default-branch CI history, the same heads the merge line's CI report bound reads (loadMainCiTimes).
+// How long a repo's CI takes, for the Delayed bound of a `ci` wait (WAIT_TABLE: twice the median) and the settle bound of a
+// PR's CI wait (ciSettleBoundMs: three times the p95). Read from the mirror's default-branch CI history, the same heads the merge
+// line's CI report bound reads (loadMainCiTimes).
 // reads: main.main_ci
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -16,14 +17,24 @@ export function medianMs(times: number[]): number | null {
   return s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
 }
 
-/** The median time (ms) a repo's newest settled default-branch heads took from first seen to settled; null without history. Heads first seen already settled tell nothing. */
-export async function ciMedianMsOf(db: Db, repo: string): Promise<number | null> {
+/** The times (ms) a repo's newest settled default-branch heads took from first seen to settled. Heads first seen already settled tell nothing. */
+export async function ciTimesMsOf(db: Db, repo: string, label = "item.ciTimesMs"): Promise<number[]> {
   const q = queryDb(db);
   const rows = await q.all(
     q.k.selectFrom("main.main_ci as m").where("m.repo", "=", repo).where("m.state", "in", SETTLED).whereRef("m.state_changed_at", ">", "m.first_seen_at")
       .select(["m.first_seen_at", "m.state_changed_at"]).orderBy("m.first_seen_at", "desc").limit(HEADS),
-    { label: "item.ciMedianMs" },
+    { label },
   );
-  const times = rows.map((r) => Date.parse(r.state_changed_at) - Date.parse(r.first_seen_at)).filter((ms) => Number.isFinite(ms) && ms > 0);
-  return medianMs(times);
+  return rows.map((r) => Date.parse(r.state_changed_at) - Date.parse(r.first_seen_at)).filter((ms) => Number.isFinite(ms) && ms > 0);
+}
+
+/** The median time (ms) a repo's newest settled default-branch heads took from first seen to settled; null without history. */
+export async function ciMedianMsOf(db: Db, repo: string): Promise<number | null> {
+  return medianMs(await ciTimesMsOf(db, repo, "item.ciMedianMs"));
+}
+
+/** The nearest-rank 95th percentile of `times`; null without any. */
+export function p95Ms(times: number[]): number | null {
+  const s = [...times].sort((a, b) => a - b);
+  return s.length ? s[Math.ceil(0.95 * s.length) - 1]! : null;
 }

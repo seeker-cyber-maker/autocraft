@@ -3,13 +3,17 @@
 // has no edit tools, and a push it reports ends the try as failed. A person's change runs first on a shared Task Runner whose
 // settings take Fix-up work, in one of its slots; their question on another user's Interactive slots; else either runs on their own
 // Task Runner, outside its calls-at-once limit (src/runner/core-route.ts). The autorepin preset is a push-form do task whose
-// instruction the harness makes exact first.
+// instruction the harness makes exact first. The takeover preset is a push-form do task next() starts for a changes-requested
+// review nobody acted on: its run reads, makes and proves the requested changes (src/task/takeover.ts).
 import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
-import { questionOf, unreadQuestionEnd } from "./report.ts";
+import { followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
 import { turnText } from "./prompt-text.ts";
 import { AUTOREPIN_INSTRUCTION, autorepinInstruction, repinDeps, repinPin, repinTarget, type RepinDeps } from "./autorepin.ts";
+import { runTask } from "../session.ts";
+import { takeoverRun } from "../takeover.ts";
+import { reviewersOf } from "../takeover-text.ts";
 
 export { AUTOREPIN_INSTRUCTION };
 
@@ -32,15 +36,19 @@ function instructionOf(task: Task, input: SessionInput): string {
 /** The turn message of a do task (task.do): who it works for, the tree, the form, the instructions, then the item as information. */
 function prompt(input: SessionInput): string {
   const { task, item } = input;
-  const who = task.requestedBy?.login ?? "a maintainer";
+  const reviewers = task.trigger.preset === "takeover" ? reviewersOf(task.trigger.takeover?.reviews ?? []) || "a maintainer" : null;
+  const who = reviewers ?? task.requestedBy?.login ?? "a maintainer";
   const ref = `${task.item.repo}#${task.item.number}`;
   const out: string[] = [
-    `You are working for ${who}, a maintainer of ${task.item.repo}, on ${isPr(task) ? "pull request" : "issue"} ${ref}.`,
+    reviewers
+      ? `You are working for the maintainers of ${task.item.repo} on pull request ${ref}: ${reviewers} requested changes in a review, and its author did not act on it, so AutoCraft makes the requested changes.`
+      : `You are working for ${who}, a maintainer of ${task.item.repo}, on ${isPr(task) ? "pull request" : "issue"} ${ref}.`,
     `The tree in /work/src is ${isPr(task) ? `the pull request's head ${task.headAtStart!.slice(0, 12)}` : "the default branch"}.`,
     `Form: ${readOnly(task) ? "a question" : "a change"}.`,
     ...(task.trigger.afterUpdate ? ["AutoCraft merged the default branch into the pull request before this task, as the maintainer asked: the head above holds that merge."] : []),
+    ...(reviewers ? ["Make each change below as the review asks, and nothing else. Report nothing-to-do when every one is already made; report needs-decision when one cannot be made as asked."] : []),
     "",
-    `Instructions from ${who}:`,
+    reviewers ? `The changes ${reviewers} requested, as AutoCraft read them from the review:` : `Instructions from ${who}:`,
     "<instructions>",
     instructionOf(task, input),
     "</instructions>",
@@ -72,7 +80,8 @@ function prompt(input: SessionInput): string {
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why });
 
 function end(task: Task, r: SessionReport): RunEnd {
-  const base: TaskResult = { summary: r.summary, ...(r.reply?.trim() && { reply: r.reply }), ...(r.followUps?.length && { followUps: r.followUps }) };
+  const followUps = followUpsOf(r);
+  const base: TaskResult = { summary: r.summary, ...(r.reply?.trim() && { reply: r.reply }), ...(followUps && { followUps }) };
   switch (r.outcome) {
     case "pushed":
       if (readOnly(task)) return failed("a read-only task reported a push");
@@ -100,6 +109,8 @@ export const doKind: KindModule = {
   scopeSentence: (task) => (readOnly(task) ? null : task.instruction),
   end,
   beforeRun: (db, task) => prepareDo(db, task),
+  // A review takeover reads, makes and proves the requested changes around its session; any other do task is its session.
+  run: (db, task, run, deps) => (task.trigger.preset === "takeover" ? takeoverRun(db, task, run, doKind, deps) : runTask(db, task, run, doKind, deps.session)),
 };
 
 /** What a do task needs before its run: the task to run (an autorepin's instruction made exact), or the run's end. */

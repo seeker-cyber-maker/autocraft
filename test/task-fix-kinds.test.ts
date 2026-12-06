@@ -12,6 +12,7 @@ import { openBatch } from "../src/data/merge/index.ts";
 import type { Git } from "../src/github/git.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { runTask, type SessionDeps } from "../src/task/session.ts";
+import type { Effect } from "../src/effects/contract.ts";
 import { testDatabase } from "./test-db.ts";
 
 const item = { repo: "org/app", number: 7 };
@@ -23,14 +24,17 @@ const PARTS: Part[] = [
   { n: 2, title: "Bounds check on empty rows", detail: "decode_rows indexes row 0 of an empty image", source: "review", blocking: true, file: "src/png.rs", line: 3, state: "planned" },
 ];
 
-/** The reducer over an in-memory item: next() starts `kind` with `trigger` at HEAD for as long as the test says the trigger holds. */
-function world(kind: Task["kind"], trigger: TaskTrigger) {
+/**
+ * The reducer over an in-memory item: next() starts `kind` with `trigger` at HEAD for as long as the test says the trigger holds.
+ * `parts`: more parts beside PARTS; `ownPr`: the PR's GitHub author is AutoCraft. The effects it queues are kept.
+ */
+function world(kind: Task["kind"], trigger: TaskTrigger, o: { parts?: Part[]; ownPr?: boolean } = {}) {
   const row: ItemRow = {
     item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: null, weight: 5,
-    parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
+    parts: structuredClone([...PARTS, ...(o.parts ?? [])]), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
     wait: null, parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 0, updatedAt: T0,
   };
-  const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[] };
+  const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[], effects: [] as Effect[] };
   let ids = 0;
   const live = () => [...s.tasks.values()].filter((t) => t.state === "queued" || t.state === "running");
   const add = (spec: TaskSpec, createdAt: string): Task => {
@@ -57,6 +61,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
     insertTask: async (_db, sp, createdAt) => structuredClone(add(sp, createdAt)),
     loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
     loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
+    newestRunOf: async (_db, taskId) => { const r = [...s.runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
     taskStops: async (_db, taskId, ex) => stopsOfRuns([...s.runs.values()].filter((r) => r.taskId === taskId), ex),
     moveTask: async (_db, id, from, patch) => {
       const t = s.tasks.get(id);
@@ -72,7 +77,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
         kind: "pr", item, row: structuredClone(s.row), now, question: null,
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: [] },
         tries: { [kind]: { head: HEAD, since: null, work: counted.length, infra: 0 } }, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true, ...(o.ownPr && { ownPr: true }) },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
@@ -85,7 +90,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
       return q;
     },
     withdraw: async () => {},
-    enqueue: async (_db, effects) => effects.map(() => 0),
+    enqueue: async (_db, effects) => (s.effects.push(...structuredClone(effects)), effects.map(() => 0)),
     followUpEffects: async () => [],
     postMergeReviewDue: async () => false,
     onMainCi: async () => null,
@@ -95,7 +100,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
 }
 
 /** The session seams: each turn takes the next report; the gate passes and records what it was given. */
-function sessionDeps(replies: SessionReport[], prompts: string[], gates: GateInput[]): SessionDeps {
+function sessionDeps(replies: SessionReport[], prompts: string[], gates: GateInput[], parts: Part[] = PARTS): SessionDeps {
   let call = 0;
   return {
     async turn(o) { prompts.push(o.prompt); return { callId: String(++call), report: replies.shift()!, cost: 0 }; },
@@ -110,7 +115,7 @@ function sessionDeps(replies: SessionReport[], prompts: string[], gates: GateInp
     recordGate: async () => {},
     inputs: {
       item: async () => ({ title: "Decode 16-bit PNGs", body: "", comments: [] }),
-      parts: async () => structuredClone(PARTS),
+      parts: async () => structuredClone(parts),
       question: async () => null,
       prDiff: async () => ({ ok: true, text: "diff --git a/src/png.rs b/src/png.rs\n" }),
       ciLogs: async () => [{ check: "gate / test", text: "thread 'decode_empty' panicked at src/png.rs:3" }],
@@ -182,6 +187,71 @@ test("fix: a push marks the trigger's parts; a fix that finds them already made 
   }
 });
 
+test("fix: a part that changes only the description pushes the file parts, asks nothing, and edits AutoCraft's own PR or suggests the wording", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const WORDING: Part = { n: 3, title: "The description says the fix covers 8-bit images too", source: "review", blocking: false, state: "planned" };
+    const all = [...PARTS, WORDING];
+    const description = { parts: [3], title: "Decode 16-bit PNGs only", edits: [{ old: "Also fixes 8-bit images.", new: "Only 16-bit images change; see @lee's note in #12." }] };
+    const pushed: SessionReport = { outcome: "pushed", summary: "Check for empty rows; the description should say only 16-bit images change", description };
+
+    // AutoCraft's own PR: both parts are fixed and the description change goes out once, as an effect.
+    const own = world("fix", { parts: [2, 3] }, { parts: [WORDING], ownPr: true });
+    const prompts: string[] = [];
+    const end = await runAndReduce(db, own, fixKind, own.add(own.spec(), T0), 1, sessionDeps([structuredClone(pushed)], prompts, [], all));
+    assert.ok(prompts[0]!.includes(WORDING.title), "the description-only part is given to the session");
+    assert.ok(end.end === "outcome" && end.outcome === "pushed");
+    assert.deepEqual(own.s.row.parts.filter((p) => p.n > 1).map((p) => p.state), ["fixed", "fixed"]);
+    assert.equal(own.s.asked.length, 0);
+    const edits = own.s.effects.filter((e): e is Extract<Effect, { kind: "pr-description" }> => e.kind === "pr-description");
+    assert.equal(edits.length, 1);
+    assert.deepEqual(edits[0]!.parts, [3]);
+    assert.equal(edits[0]!.edits[0]!.old, description.edits[0]!.old, "the replaced text is kept as written, so it matches the body");
+    assert.ok(!/@lee|#12/.test(edits[0]!.edits[0]!.new), "the new wording mentions and links nobody");
+    assert.ok(!own.s.row.parts.some((p) => p.suggested), "an own PR is edited, not given a suggestion");
+
+    // A contributor's PR: no edit; the wording is kept on the part for the status comment.
+    const theirs = world("fix", { parts: [2, 3] }, { parts: [WORDING] });
+    await runAndReduce(db, theirs, fixKind, theirs.add(theirs.spec(), T0), 1, sessionDeps([structuredClone(pushed)], [], [], all));
+    assert.equal(theirs.s.effects.filter((e) => e.kind === "pr-description").length, 0);
+    assert.equal(theirs.s.asked.length, 0);
+    const part3 = theirs.s.row.parts.find((p) => p.n === 3)!;
+    assert.equal(part3.state, "fixed");
+    assert.equal(part3.suggested?.title, description.title);
+    assert.equal(part3.suggested?.edits.length, 1);
+    assert.equal(theirs.s.row.parts.find((p) => p.n === 2)!.suggested, undefined);
+
+    // Only a description-only part: nothing to push, so a nothing-to-do marks it fixed, asks nothing and starts no second fix.
+    const only = world("fix", { parts: [3] }, { parts: [WORDING] });
+    only.s.row.parts = only.s.row.parts.map((p) => (p.n === 2 ? { ...p, state: "fixed" } : p));
+    const quiet = await runAndReduce(db, only, fixKind, only.add(only.spec(), T0), 1,
+      sessionDeps([{ outcome: "nothing-to-do", summary: "Only the description changes", description }], [], [], all));
+    assert.ok(quiet.end === "outcome" && quiet.outcome === "nothing-to-do" && quiet.result.description);
+    assert.equal(only.s.row.parts.find((p) => p.n === 3)!.state, "fixed");
+    assert.ok(only.s.row.parts.find((p) => p.n === 3)!.suggested);
+    assert.equal(only.s.asked.length, 0);
+    assert.equal([...only.s.tasks.values()].filter((x) => x.state === "queued").length, 0, "no second fix starts");
+
+    // A description that names no part of the task is dropped.
+    const other = world("fix", { parts: [2] }, { parts: [WORDING], ownPr: true });
+    const wrong = await runAndReduce(db, other, fixKind, other.add(other.spec(), T0), 1, sessionDeps([{ ...structuredClone(pushed), description: { ...description, parts: [3] } }], [], [], all));
+    assert.ok(wrong.end === "outcome" && wrong.outcome === "pushed" && !wrong.result.description);
+    assert.equal(other.s.effects.filter((e) => e.kind === "pr-description").length, 0);
+
+    // A part a maintainer dropped while the run went gets no edit, on AutoCraft's own PR or on another.
+    for (const ownPr of [true, false]) {
+      const w = world("fix", { parts: [2, 3] }, { parts: [WORDING], ownPr });
+      w.s.row.parts = w.s.row.parts.map((p) => (p.n === 3 ? { ...p, state: "dropped" } : p));
+      await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, sessionDeps([structuredClone(pushed)], [], [], all));
+      assert.equal(w.s.effects.filter((e) => e.kind === "pr-description").length, 0);
+      assert.ok(!w.s.row.parts.some((p) => p.suggested));
+    }
+  } finally {
+    await t.close();
+  }
+});
+
 test("ci-fix: a push ends pushed; a failure that is not the PR's is no failed try, so its ends ask nobody", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
@@ -210,12 +280,12 @@ test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merg
   const t = await testDatabase();
   const db = await t.open({ app: true });
   try {
-    const BASE = "3".repeat(40), MAIN = "4".repeat(40), BATCH = "5".repeat(40), MERGED = "6".repeat(40);
+    const BASE = "3".repeat(40), MAIN = "4".repeat(40), BATCH = "5".repeat(40), MERGED = "6".repeat(40), MOVED = "8".repeat(40);
     const { id: batch } = await openBatch(db, { repo: item.repo, baseSha: BASE, commitSha: BATCH, parentId: null, taskId: null, members: [{ number: item.number, head_oid: HEAD }], at: T0, build: null, runId: "1", prs: [item.number] });
     const parents: string[][] = [];
     // AutoCraft's clone: the default branch is at MAIN, which holds BASE; the PR head holds neither.
     const git = {
-      git: async (args: string[]) => ({ code: args[1] === "--is-ancestor" && args[2] === BASE && args[3] === MAIN ? 0 : 1, stdout: "", stderr: "" }),
+      git: async (args: string[]) => ({ code: args[1] === "--is-ancestor" && (args[2] === BASE || args[2] === MOVED) && args[3] === MAIN ? 0 : 1, stdout: "", stderr: "" }),
       must: async () => "",
       mergeTreeOf: async () => ({ clean: true, tree: "7".repeat(40), conflicted: [] }),
       commitMerge: async (_tree: string, p: string[]) => (parents.push(p), MERGED),
@@ -232,6 +302,18 @@ test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merg
     });
     assert.equal(seed?.commit, MERGED, "the batch's failure is reproduced on a merge, not at the bare head");
     assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the commit the batch was built on");
+
+    // After a CI fix of the batch ended and the default branch moved past its base: merged with the default-branch commit the
+    // trigger names, not the batch's base.
+    parents.length = 0;
+    const onMain: Task = { ...task, trigger: { ...task.trigger, onMain: MOVED } };
+    const moved = await mergedSeed(db, onMain, {
+      source: async () => ({ git, head: HEAD, defaultBranch: "main", defaultHead: MAIN }),
+      tested: async () => { throw new Error("a batch's failure reads no pull_request run"); },
+      identity: async () => ({ name: "AutoCraft", email: "autocraft@example.invalid" }),
+    });
+    assert.deepEqual(parents, [[HEAD, MOVED]], "the head is merged with the moved default branch");
+    assert.equal(moved?.batch, batch, "the prompt still names the batch");
 
     // A red-main PR whose own CI does not show the failures: seeded at its head merged with the red default-branch head they were read at.
     parents.length = 0;

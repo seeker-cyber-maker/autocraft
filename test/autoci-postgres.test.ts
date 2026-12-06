@@ -1,12 +1,13 @@
 // AutoCraft CI's extra scripts (src/autoci/scripts.ts): a `name@postgres` script becomes a step whose task only an environment
-// with a postgres image takes, and whose pod runs the Postgres sidecar before it with DATABASE_URL in the step's env.
+// with a postgres image takes, and whose pod runs the Postgres sidecar before it with DATABASE_URL in the step's env. A Node run's
+// offline steps run at the same time, as the containers of one pod.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { ciPass } from "../src/autoci/index.ts";
 import { setCiScripts } from "../src/autoci/scripts.ts";
 import { satisfies } from "../src/build/choose.ts";
 import { createEnv } from "../src/build/envs.ts";
-import { DEFAULT_SETTINGS, groupsOf, kubeCapabilities, stepPod, type Prepared } from "../src/build/pods.ts";
+import { DEFAULT_SETTINGS, groupsOf, kubeCapabilities, parallelRun, stepPod, type Prepared } from "../src/build/pods.ts";
 import type { Requires, TaskStep } from "../web/src/api/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 
@@ -35,7 +36,10 @@ test("a @postgres script runs in a pod with the Postgres sidecar before it, on a
   const s = { ...DEFAULT_SETTINGS, toolchainImages: { "node-24": "node-24:test" }, postgresImage: "postgres:18@sha256:" + "0".repeat(64) };
   assert.ok(satisfies(kubeCapabilities(s), requires));
 
+  const offline = plan.map((p, i) => i).filter((i) => plan[i]!.network === "none");
+  assert.ok(offline.length >= 2 && new Set(offline.map((i) => plan[i]!.parallel)).size === 1 && plan[at]!.parallel, "the run's offline steps share one parallel key");
   const group = groupsOf(plan).find((g) => g.steps.includes(at))!;
+  assert.deepEqual(parallelRun(plan, group), offline);
   const prepared: Prepared = { env: {}, mounts: [], packages: [], checkouts: [], cacheVersion: null };
   const pod = stepPod({ s, envId: "pods", taskId: 1, stage: 3, name: "p", pvc: "v", deadlineSec: 600 }, "node-24:test", "autocraft:test", plan, group, prepared, false, "app") as unknown as { spec: { initContainers: Container[]; containers: Container[] } };
   const all = [...pod.spec.initContainers, ...pod.spec.containers];
@@ -45,6 +49,10 @@ test("a @postgres script runs in a pod with the Postgres sidecar before it, on a
   assert.ok(names.indexOf("postgres") < names.indexOf("postgres-wait") && names.indexOf("postgres-wait") < names.indexOf(`step-${at}`), "the step starts after the server is ready");
   const env = Object.fromEntries((all.find((c) => c.name === `step-${at}`)!.env ?? []).map((e) => [e.name, e.value]));
   assert.match(env.DATABASE_URL ?? "", /^postgres:\/\/[^@]+@127\.0\.0\.1:\d+\//);
-  const before = all.find((c) => c.name === `step-${group.steps[0]}`)!;
-  if (group.steps[0] !== at) assert.equal((before.env ?? []).some((e) => e.name === "DATABASE_URL"), false, "a step without the flag gets no database");
+  assert.deepEqual(pod.spec.containers.map((c) => c.name), offline.map((i) => `step-${i}`), "every offline step is a regular container: they start together");
+  assert.ok(pod.spec.initContainers.some((c) => c.name === "postgres-wait"), "the server is ready before any of them starts");
+  for (const i of offline.filter((i) => i !== at)) {
+    const other = all.find((c) => c.name === `step-${i}`)!;
+    assert.equal((other.env ?? []).some((e) => e.name === "DATABASE_URL"), false, "a step without the flag gets no database");
+  }
 });

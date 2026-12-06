@@ -26,6 +26,27 @@ export async function loadFilingReposNamed(db: Db, names: string[]): Promise<Map
   return out;
 }
 
+/**
+ * Of `names`, the repos known to be public: a tracked repo whose GitHub visibility is public, or a filing-only repo that no tracked
+ * repo's name takes (GitHub confirmed it public when it was added). Every other name, unknown ones too, counts as private. One
+ * wave of 2 statements.
+ */
+export async function loadPublicNamesOf(db: Db, names: readonly string[]): Promise<Set<string>> {
+  const want = [...new Set(names)];
+  if (!want.length) return new Set();
+  const q = queryDb(db);
+  const [tracked, filing] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom("main.tracked_repos as t").leftJoin("main.repos as r", "r.name", "t.name").select(["t.name", "r.visibility"])
+      .where((eb) => kx.inList(db, eb.fn("lower", ["t.name"]), want.map((n) => n.toLowerCase()))), { label: "discord.loadPublicNamesOf" }),
+    loadFilingReposNamed(db, want),
+  ]));
+  const trackedVis = new Map(tracked.map((r) => [r.name.toLowerCase(), (r.visibility ?? "").toLowerCase()]));
+  return new Set(want.filter((n) => {
+    const vis = trackedVis.get(n.toLowerCase());
+    return vis !== undefined ? vis === "public" : filing.has(n.toLowerCase());
+  }));
+}
+
 /** Hidden repo names. */
 export async function listHiddenRepos(db: Db): Promise<Set<string>> {
   const q = queryDb(db);

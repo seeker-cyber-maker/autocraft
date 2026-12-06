@@ -7,7 +7,7 @@ import { guardRepo } from "../github/guard.ts";
 import { countPendingFirstPosts, loadStatusRow, saveStatusComments, type StatusRow } from "../data/github/index.ts";
 import { countAudit, loadRepoGuards, loadStageLimits, saveSettingsIfAbsent, setting, SETTINGS } from "../data/control/index.ts";
 import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "./limit.ts";
-import { recentUnstarted, statusCandidates, type UnstartedScope } from "../data/item/index.ts";
+import { loadItemRow, recentUnstarted, statusCandidates, type UnstartedScope } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
@@ -89,7 +89,8 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
   // First posts within the day's limit, those of items a person started or approved first; the rest are queued by a later
   // pass (every item change and the sweep) once the day turns, the count is reset or the limit is raised.
   const effects = [...edits, ...[...firsts.filter((f) => f.person), ...firsts.filter((f) => !f.person)].slice(0, room).map((f) => f.effect)];
-  return effects.length ? (await enqueue(db, effects, at)).length : 0;
+  // One write for all of them: on Postgres the writer lock is taken once, not once per effect.
+  return effects.length ? (await db.write(() => enqueue(db, effects, at))).length : 0;
 }
 
 /**
@@ -130,11 +131,12 @@ export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow
   // Deleted on GitHub (final with no comment id): never posted again.
   if (prev?.final && prev.comment_id === null && prev.line !== null) return { commentId: null };
   const at = (o.now?.() ?? new Date()).toISOString();
-  const v = await view(db, e.item);
+  // The item's row holds all the write reads of it (kind, state, who started and approved it); its view is not built.
+  const it = await loadItemRow(db, e.item);
   // An item a person started or approved needs neither switch for its comment: their start is its approval. The automatic rule is not a person.
-  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(v?.people.startedBy) || byPerson(v?.people.approvedBy) }] });
+  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(it?.started?.login) || byPerson(it?.approved?.login) }] });
   if ("refused" in g) throw new Error(g.refused);
-  const issue = v?.kind === "issue";
+  const issue = it?.kind === "issue";
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}) };
   const run = o.exec ?? realExec;
   const details = { run: o.runId ?? `effect:${row.id}`, line: e.line.split("\n")[0]! };
@@ -151,6 +153,6 @@ export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow
   }
   const commentId = prev?.comment_id ?? commentIdOf(r.stdout);
   const base: StatusRow = prev ?? { repo, number, comment_id: null, author: null, line: null, steps: "[]", final: 0, failures: 0, retry_at: null, updated_at: at, pinged: null, ping_failures: 0 };
-  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: v?.state === "merged" || v?.state === "closed" ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
+  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: it?.state === "merged" || it?.state === "closed" ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
   return { commentId };
 }

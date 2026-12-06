@@ -14,7 +14,7 @@ export type SkillArgs = { instructions?: string; parts?: readonly number[]; appr
 export type SkillCommands = { ok: true; entry: RegistryEntry; commands: Command[]; text: string } | { ok: false; line: string };
 
 /** The entries that take a merge approval on top of what they do: the approval turns them into their `and merge` sequence. */
-const MERGEABLE = new Set(["review", "fix-up", "fix", "implement", "review and implement", "plan", "review and plan"]);
+const MERGEABLE = new Set(["review", "fix-up", "fix", "implement", "review and implement", "investigate and implement", "plan", "review and plan"]);
 
 /** The names run_skill accepts: the runnable entries, in registry order. */
 export const runnableSkillNames = (): string[] => availableEntries().map((e) => e.name);
@@ -54,6 +54,12 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
       break;
     case "implement": case "implement and merge": case "review and implement":
       out.push({ word: "implement", thenMerge: approved, ...(e.id === "review and implement" ? { reviewFirst: true as const } : {}), ...(words ? { instructions: words } : {}) });
+      break;
+    case "investigate":
+      out.push({ word: "review", investigate: true });
+      break;
+    case "investigate and implement": case "investigate and implement and merge":
+      out.push({ word: "implement", thenMerge: approved, reviewFirst: true, investigate: true, ...(words ? { instructions: words } : {}) });
       break;
     case "drop":
       if (!parts) return no(t("drop needs the numbers of the parts to leave out."));
@@ -172,7 +178,10 @@ export function entryOfCommand(c: Command): RegistryEntry | null {
   switch (c.word) {
     case "yes": case "answer": return null;
     case "merge": return entryNamed(c.fullReview ? "review and merge" : "merge");
-    case "implement": return entryNamed(c.reviewFirst ? "review and implement" : c.thenMerge ? "implement and merge" : "implement");
+    case "review": return entryNamed(c.investigate ? "investigate" : "review");
+    case "implement":
+      if (c.investigate) return entryNamed(c.thenMerge ? "investigate and implement and merge" : "investigate and implement");
+      return entryNamed(c.reviewFirst ? "review and implement" : c.thenMerge ? "implement and merge" : "implement");
     case "plan": return entryNamed(c.thenMerge ? "review and plan and merge" : c.reviewFirst ? "review and plan" : "plan");
     case "fix": return entryNamed(c.parts ? "fix" : "fix-up");
     case "do": return entryNamed(c.form === "push" ? "do" : "ask");

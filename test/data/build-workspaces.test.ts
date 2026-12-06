@@ -81,12 +81,12 @@ both("loadCallAccounting reads the bookkeeping in a call's result and the limits
   const [w] = await requestWorkspaces(db, [req("a")], AT);
   const call = (tool: string, args: string, result: string | null, state = "done") => ({ workspace_id: w!, tool, args, state, created_at: AT, run_id: null, n: 1, result, started_at: AT, deadline_at: null, finished_at: null });
   const ids = await addWorkspaceCalls(db, [
-    call("shell", '{"background":true,"timeout_sec":90}', '{"text":"x","acct":{"ms":12.5,"bytes":2147483648,"bg":1,"limit":600,"ref":7,"ended":1,"images":2}}'),
+    call("shell", '{"background":true,"timeout_sec":90}', '{"text":"x","acct":{"ms":12.5,"bytes":2147483648,"bg":1,"limit":600,"ref":7,"ended":1,"images":2,"later":1}}'),
     call("shell", '{"background":false}', "cut off {", "failed"), call("shell", "not json", null, "running"), call("seed", "{}", '{"acct":{"ms":1}}'),
   ]);
-  const none = { ms: null, bytes: null, bg: null, lim: null, ref: null, ended: null, images: null, timeout: null };
+  const none = { ms: null, bytes: null, bg: null, lim: null, ref: null, ended: null, images: null, later: null, timeout: null };
   assert.deepEqual(await loadCallAccounting(db, w!, ["seed"]), [
-    { id: ids[0], n: 1, run_id: null, tool: "shell", state: "done", started_at: AT, ms: 12.5, bytes: 2147483648, bg: 1, lim: 600, ref: 7, ended: 1, images: 2, background: 1, timeout: 90 },
+    { id: ids[0], n: 1, run_id: null, tool: "shell", state: "done", started_at: AT, ms: 12.5, bytes: 2147483648, bg: 1, lim: 600, ref: 7, ended: 1, images: 2, later: 1, background: 1, timeout: 90 },
     { id: ids[1], n: 1, run_id: null, tool: "shell", state: "failed", started_at: AT, ...none, background: 0 },
     { id: ids[2], n: 1, run_id: null, tool: "shell", state: "running", started_at: AT, ...none, background: 0 },
   ]);

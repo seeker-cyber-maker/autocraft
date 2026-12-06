@@ -25,6 +25,7 @@ import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_IN
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { nodePlan } from "../worker/node.ts";
 import { isNodeToolchain, repoToolchain, repoToolchains, setRepoToolchain } from "./toolchain-choice.ts";
+import { setSourceMaxMib, sourceLimit, type SourceLimit } from "./source-limit.ts";
 import { WorkspaceSession } from "./workspace-tools.ts";
 import { LAYOUT_CI, warmOf } from "./workspace-layout.ts";
 import { listHelpers } from "../remote/helpers.ts";
@@ -38,11 +39,11 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs set <id> [--label TEXT] [--enabled yes|no] [--slots N] [--confidential yes|no] [POD SETTINGS]
          POD SETTINGS (kubernetes): --namespace NS  --image REF|runner  --toolchain-image NAME=REF|NAME=none  --worker-url URL
            --cpu-request Q --cpu-limit Q --memory-request Q --memory-limit Q --ephemeral-request Q --ephemeral-limit Q
-           --storage Q --storage-class NAME --deadline-sec N --max-step-sec N --runtime-class NAME|none --arch x86_64|aarch64
+           --storage Q --storage-class NAME --deadline-sec N --max-step-sec N --test-target-sec N --test-cpu-max N --runtime-class NAME|none --arch x86_64|aarch64
            --workspace-slots N --workspace-cpu-request Q --workspace-cpu-limit Q --workspace-memory-request Q --workspace-memory-limit Q
            --workspace-ephemeral-request Q --workspace-ephemeral-limit Q --workspace-storage Q --sccache-url URL|none
            --crate-mirror IP|none  --display yes|no  --warm-writer yes|no --cache-write-url URL|none --writer-secret NAME|none --signing-secret NAME|none
-           --capacity cluster|fixed --priority-class NAME|none --node-reserve-cpu Q --node-reserve-memory Q --max-pod-memory Q
+           --capacity cluster|fixed --priority-class NAME|auto --node-reserve-cpu Q --node-reserve-memory Q --max-pod-memory Q
            --postgres-image REF|none   (the Postgres server a step with @postgres runs beside; none: no such step runs here)
        autocraft-server envs rotate-key <id> (--out FILE | --print)
        autocraft-server envs warm-repos [add|exclude|remove <owner/name>]   (repos the warm producer builds: every pipeline repo once a publish was trimmed; add and exclude override, remove undoes either)
@@ -55,6 +56,8 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
        autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
        autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
+       autocraft-server envs source-max [<MiB>|default] [--repo <repo>]   (the largest source tree a workspace is seeded with and a build
+         pod unpacks; with --repo the repo's own limit, default: the instance's applies. A write re-checks the items it holds)
        autocraft-server tasks list [--state S] [--env ID] [--repo NAME] [--limit N]
        autocraft-server tasks show <id>
        autocraft-server tasks cancel <id>
@@ -128,7 +131,7 @@ function keyFile(opt: Map<string, string>): { write: (key: string) => void; remo
 const POD_OPTIONS: Record<string, keyof KubeSettings> = {
   namespace: "namespace", image: "image", "worker-url": "workerUrl", "cpu-request": "cpuRequest", "cpu-limit": "cpuLimit", "memory-request": "memoryRequest",
   "memory-limit": "memoryLimit", "ephemeral-request": "ephemeralRequest", "ephemeral-limit": "ephemeralLimit", storage: "storage", "storage-class": "storageClass",
-  "deadline-sec": "deadlineSec", "max-step-sec": "maxStepSec", "runtime-class": "runtimeClassName", arch: "arch",
+  "deadline-sec": "deadlineSec", "max-step-sec": "maxStepSec", "test-target-sec": "testTargetSec", "test-cpu-max": "testCpuMax", "runtime-class": "runtimeClassName", arch: "arch",
   "workspace-slots": "workspaceSlots", "workspace-cpu-request": "workspaceCpuRequest", "workspace-cpu-limit": "workspaceCpuLimit",
   "workspace-memory-request": "workspaceMemoryRequest", "workspace-memory-limit": "workspaceMemoryLimit", "workspace-ephemeral-request": "workspaceEphemeralRequest",
   "workspace-ephemeral-limit": "workspaceEphemeralLimit", "workspace-storage": "workspaceStorage", "sccache-url": "sccacheUrl",
@@ -136,7 +139,7 @@ const POD_OPTIONS: Record<string, keyof KubeSettings> = {
   capacity: "capacity", "priority-class": "priorityClassName", "node-reserve-cpu": "nodeReserveCpu", "node-reserve-memory": "nodeReserveMemory", "max-pod-memory": "maxPodMemory",
   "postgres-image": "postgresImage",
 };
-const NULLABLE = new Set<keyof KubeSettings>(["runtimeClassName", "sccacheUrl", "crateMirror", "cacheWriteUrl", "writerSecret", "signingSecret", "priorityClassName", "postgresImage"]);
+const NULLABLE = new Set<keyof KubeSettings>(["runtimeClassName", "sccacheUrl", "crateMirror", "cacheWriteUrl", "writerSecret", "signingSecret", "postgresImage"]);
 
 /** The pod settings given as options, for a kubernetes environment; undefined when none is given. `--toolchain-image` merges into `current`. */
 function podSettings(opt: Map<string, string>, current: KubeSettings | null): Partial<KubeSettings> | undefined {
@@ -145,8 +148,9 @@ function podSettings(opt: Map<string, string>, current: KubeSettings | null): Pa
     if (!opt.has(name)) continue;
     const v = opt.get(name)!;
     if ((key === "warmWriter" || key === "display") && v !== "yes" && v !== "no") die(`--${name} must be yes or no`);
-    out[key] = key === "deadlineSec" || key === "maxStepSec" || key === "workspaceSlots" ? Number(v) : key === "warmWriter" || key === "display" ? v === "yes"
-      : (key === "image" && v === "runner") || (NULLABLE.has(key) && v === "none") ? null : v;
+    if (key === "priorityClassName" && v === "none") die("--priority-class takes a priority class name, or auto for each build pod's own class");
+    out[key] = key === "deadlineSec" || key === "maxStepSec" || key === "testTargetSec" || key === "testCpuMax" || key === "workspaceSlots" ? Number(v) : key === "warmWriter" || key === "display" ? v === "yes"
+      : (key === "image" && v === "runner") || (key === "priorityClassName" && v === "auto") || (NULLABLE.has(key) && v === "none") ? null : v;
   }
   if (opt.has("toolchain-image")) {
     const m = /^([^=]+)=(.+)$/.exec(opt.get("toolchain-image")!) ?? die("--toolchain-image takes NAME=REF or NAME=none");
@@ -160,9 +164,9 @@ function podSettings(opt: Map<string, string>, current: KubeSettings | null): Pa
 
 const settingsLine = (s: KubeSettings): string =>
   `namespace ${s.namespace}, image ${s.image ?? "the runner's own"}, toolchains ${Object.entries(s.toolchainImages).map(([t, i]) => `${t}=${i}`).join(" ") || "none"}, ` +
-  `capacity ${s.capacity}${s.capacity === "cluster" ? ` (node reserve cpu ${s.nodeReserveCpu}, memory ${s.nodeReserveMemory})` : ""}, priority class ${s.priorityClassName ?? "none"}, ` +
+  `capacity ${s.capacity}${s.capacity === "cluster" ? ` (node reserve cpu ${s.nodeReserveCpu}, memory ${s.nodeReserveMemory})` : ""}, priority class ${s.priorityClassName ?? "automatic"}, ` +
   `step cpu ${s.cpuRequest}/${s.cpuLimit}, memory ${s.memoryRequest}/${s.memoryLimit} (at most ${s.maxPodMemory}), ephemeral ${s.ephemeralRequest}/${s.ephemeralLimit}, volume ${s.storage} (${s.storageClass}), ` +
-  `deadline ${s.deadlineSec} s, step limit ${s.maxStepSec} s${s.runtimeClassName ? `, runtime class ${s.runtimeClassName}` : ""}, ` +
+  `deadline ${s.deadlineSec} s, step limit ${s.maxStepSec} s, test target ${s.testTargetSec} s (at most ${s.testCpuMax} cores)${s.runtimeClassName ? `, runtime class ${s.runtimeClassName}` : ""}, ` +
   `workspaces ${s.workspaceSlots} (cpu ${s.workspaceCpuRequest}/${s.workspaceCpuLimit}, memory ${s.workspaceMemoryRequest}/${s.workspaceMemoryLimit}, ` +
   `ephemeral ${s.workspaceEphemeralRequest}/${s.workspaceEphemeralLimit}, volume ${s.workspaceStorage}), display ${s.display ? "yes" : "no"}, compile cache ${s.sccacheUrl ?? "none"}, crate mirror ${s.crateMirror ?? "none"}, postgres ${s.postgresImage ?? "none"}` +
   (s.warmWriter ? `, warm writer (writes ${s.cacheWriteUrl}, credentials ${s.writerSecret}, signing key ${s.signingSecret})` : "");
@@ -267,6 +271,19 @@ async function envs(args: string[]): Promise<void> {
     try { v = await setRepoToolchain(db, repo, name, "cli"); } catch (e) { die((e as Error).message); }
     const c = await repoToolchain(db, repo);
     console.log(`${repo}: ${v === null ? "no override" : `override ${v}`}; builds in ${c.toolchain} (${c.source}: ${safe(c.why)})`);
+  } else if (sub === "source-max") {
+    const { pos, opt } = options(rest);
+    const repo = opt.get("repo") ?? null;
+    if (pos.length > 1 || [...opt.keys()].some((k) => k !== "repo")) die(USAGE);
+    const v = pos[0];
+    if (v !== undefined && v !== "default" && !/^\d+$/.test(v)) die("give the limit as a whole number of MiB, or default");
+    let limit: SourceLimit | null = null;
+    try {
+      limit = v !== undefined ? await setSourceMaxMib(db, repo, v === "default" ? null : Number(v), "cli") : repo !== null ? await sourceLimit(db, repo) : null;
+    } catch (e) { die((e as Error).message); }
+    const instance = (await readConfig(db, [SETTINGS.sourceMaxMib.name])).sourceMaxMib;
+    console.log(`${SETTINGS.sourceMaxMib.name} ${instance} MiB`);
+    if (repo !== null && limit) console.log(`${repo}: ${limit.bytes / 1024 ** 2} MiB (from ${limit.setting})`);
   } else if (sub === "warm-interval") {
     if (rest.length > 1) die(USAGE);
     if (rest[0] !== undefined) await run(async () => await setWarmMinInterval(db, rest[0]!, "cli"));
@@ -299,7 +316,7 @@ const OS = ["linux", "macos", "windows"];
 
 const MEMORY_WHY: Record<RepoSizing["memorySource"], string> = { operator: "override", history: "automatic", oom: "automatic, raised after an OOM kill", environment: "automatic: the environment's" };
 
-/** One repo's effective step memory and warm target, each marked automatic or override, and its steps' typical cores. */
+/** One repo's effective step memory and warm target, each marked automatic or override, its steps' typical cores and CPU-seconds. */
 function sizingLine(r: RepoSizing): string {
   const mem = r.memory ? `${gib(r.memory.requestBytes)} / ${gib(r.memory.limitBytes)}` : "environment's";
   const hist = r.history ? `${r.history.builds} builds: ${gib(r.history.requestBytes)} / ${gib(r.history.limitBytes)}` : "fewer than 3 measured builds";
@@ -307,7 +324,8 @@ function sizingLine(r: RepoSizing): string {
   const version = r.warmBytes ? `${(r.warmBytes / 1e9).toFixed(1)} GB version` : "no version yet";
   const warmWhy = r.warmSource === "operator" ? `override (automatic would be ${r.autoWarmTarget}, ${version})` : `automatic (${version})`;
   const cpu = Object.entries(r.cpu).map(([step, m]) => `${safe(step)} ${(m / 1000).toFixed(1)}`).join(", ");
-  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
+  const secs = Object.entries(r.cpuSeconds).map(([step, sec]) => `${safe(step)} ${Math.round(sec)}`).join(", ");
+  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}${secs ? `CPU-seconds of passing runs ${secs}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
 }
 
 const ago = (at: string | null): string => {
@@ -623,7 +641,7 @@ async function parkWaits(db: Db, args: string[]): Promise<void> {
 }
 
 export const commands = {
-  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto", run: async (args: string[]) => await envs(args) },
+  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto | source-max [<MiB>|default] [--repo <repo>]", run: async (args: string[]) => await envs(args) },
   tasks: { summary: "build tasks: list | show <id> | cancel <id> | mem | sizes list|set|clear | enqueue-test", run: async (args: string[]) => await tasks(args) },
   workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id> | park-waits [on|off]", run: async (args: string[]) => await workspace(args) },
 };
